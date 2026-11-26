@@ -5071,6 +5071,651 @@
                 `}
                 <text x="180" y="147" fill="#7dd3fc" font-size="9" font-family="monospace" text-anchor="middle">CAJÓN SUBTERRÁNEO (${depth} m) · ${psdText} · HVAC + CÁRCAMO</text>
             </svg>`;
+        },
+
+        // --- Primitivas estilo enesozturk/dimensional-drawing (monocromo, variables y cotas) ---
+        _dimH(x1, x2, y, label) {
+            const mx = (x1 + x2) / 2;
+            const bw = Math.max(26, label.length * 5.6 + 8);
+            return `
+                <line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="#767676" stroke-width="0.9"/>
+                <polygon points="${x1},${y} ${x1 + 5},${y - 2.2} ${x1 + 5},${y + 2.2}" fill="#767676"/>
+                <polygon points="${x2},${y} ${x2 - 5},${y - 2.2} ${x2 - 5},${y + 2.2}" fill="#767676"/>
+                <rect x="${mx - bw / 2}" y="${y - 6.5}" width="${bw}" height="13" fill="#ffffff"/>
+                <text x="${mx}" y="${y + 3}" fill="#111111" font-size="8.5" font-weight="700" font-family="monospace" text-anchor="middle">${escapeHtml(label)}</text>
+            `;
+        },
+
+        _dimV(y1, y2, x, label, side = "right") {
+            const my = (y1 + y2) / 2;
+            const tx = side === "right" ? x + 5 : x - 5;
+            const anchor = side === "right" ? "start" : "end";
+            return `
+                <line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="#767676" stroke-width="0.9"/>
+                <polygon points="${x},${y1} ${x - 2.2},${y1 + 5} ${x + 2.2},${y1 + 5}" fill="#767676"/>
+                <polygon points="${x},${y2} ${x - 2.2},${y2 - 5} ${x + 2.2},${y2 - 5}" fill="#767676"/>
+                <text x="${tx}" y="${my + 3}" fill="#111111" font-size="8.5" font-weight="700" font-family="monospace" text-anchor="${anchor}">${escapeHtml(label)}</text>
+            `;
+        },
+
+        renderDimensionalLineArchitectureSvg(archType = "cut_and_cover", station = null) {
+            const defs = `
+                <defs>
+                    <pattern id="dimHatch45" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+                        <line x1="0" y1="0" x2="0" y2="8" stroke="#d4d4d8" stroke-width="1"/>
+                    </pattern>
+                </defs>
+            `;
+            const trackPair = (lx, rx, ry) => [lx, rx].map(tx => `
+                <line x1="${tx}" y1="${ry - 34}" x2="${tx}" y2="${ry + 6}" stroke="#767676" stroke-width="0.8" stroke-dasharray="5 2.5 1.5 2.5"/>
+                <rect x="${tx - 9}" y="${ry - 3}" width="3" height="3" fill="#111111"/>
+                <rect x="${tx + 6}" y="${ry - 3}" width="3" height="3" fill="#111111"/>
+                <rect x="${tx - 15}" y="${ry - 31}" width="30" height="28" rx="3" fill="none" stroke="#444444" stroke-width="1" stroke-dasharray="3 2"/>
+            `).join("");
+
+            let body = "";
+            let meta = {
+                code: "ARQ-01",
+                title: "SUBTERRÁNEO · CAJÓN CORTAR Y CUBRIR (CUT-AND-COVER)",
+                vars: [
+                    ["G0", "1435 mm · Trocha UIC"],
+                    ["W_box", "2·Wt + Wp + 2·tw"],
+                    ["H1", "Hm + Hp + 2·ts"],
+                ]
+            };
+
+            if (archType === "natm_austrian") {
+                meta = {
+                    code: "ARQ-02",
+                    title: "SUBTERRÁNEO · MÉTODO AUSTRIACO (NATM)",
+                    vars: [
+                        ["H_natm", "R1 + R2 + ts"],
+                        ["W_natm", "2·R1 + 2·ts"],
+                        ["tp / Lb", "Shotcrete + Bulones radiales"],
+                    ]
+                };
+                body = `
+                    <line x1="20" y1="26" x2="340" y2="26" stroke="#111111" stroke-width="1.2" stroke-dasharray="5 3"/>
+                    <text x="24" y="20" fill="#52525b" font-size="8" font-family="monospace">ROCK MASS · SEQUENTIAL EXCAVATION</text>
+                    <line x1="95" y1="76" x2="72" y2="54" stroke="#767676" stroke-width="1" stroke-dasharray="3 2"/>
+                    <line x1="180" y1="48" x2="180" y2="30" stroke="#767676" stroke-width="1" stroke-dasharray="3 2"/>
+                    <line x1="265" y1="76" x2="288" y2="54" stroke="#767676" stroke-width="1" stroke-dasharray="3 2"/>
+                    <path d="M 88 122 A 92 72 0 1 1 272 122 L 260 156 Q 180 172 100 156 Z" fill="url(#dimHatch45)" stroke="#111111" stroke-width="1.6"/>
+                    <path d="M 102 122 A 78 58 0 1 1 258 122 L 248 148 Q 180 160 112 148 Z" fill="#ffffff" stroke="#111111" stroke-width="1.4"/>
+                    <rect x="114" y="136" width="132" height="10" fill="#f4f4f5" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="154" y="120" width="52" height="16" fill="#e4e4e7" stroke="#111111" stroke-width="1.1"/>
+                    ${trackPair(132, 228, 136)}
+                    ${this._dimH(88, 272, 182, "W_natm = 2·R1 + 2·ts")}
+                    ${this._dimV(50, 166, 286, "H_natm")}
+                `;
+            } else if (archType === "barcelona_solution") {
+                meta = {
+                    code: "ARQ-03",
+                    title: "SUBTERRÁNEO · SOLUCIÓN BARCELONA (3 ANDENES / 2 VÍAS)",
+                    vars: [
+                        ["W_bcn", "2·W_lat + 2·Wt + W_isl"],
+                        ["FLUJO", "Andén central (Subida) · Laterales (Bajada)"],
+                        ["G0", "1435 mm · Vías centrales"],
+                    ]
+                };
+                body = `
+                    <line x1="20" y1="24" x2="340" y2="24" stroke="#111111" stroke-width="1.2" stroke-dasharray="5 3"/>
+                    <text x="24" y="18" fill="#52525b" font-size="8" font-family="monospace">BARCELONA SOLUTION · SEPARATED BOARDING/ALIGHTING</text>
+                    <rect x="34" y="52" width="292" height="110" rx="14" fill="url(#dimHatch45)" stroke="#111111" stroke-width="1.6"/>
+                    <rect x="46" y="64" width="268" height="86" rx="8" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
+                    <rect x="46" y="132" width="48" height="18" fill="#e4e4e7" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="150" y="132" width="60" height="18" fill="#d4d4d8" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="266" y="132" width="48" height="18" fill="#e4e4e7" stroke="#111111" stroke-width="1.1"/>
+                    <text x="70" y="144" fill="#111111" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">ALIGHT</text>
+                    <text x="180" y="144" fill="#111111" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">BOARD (ISL)</text>
+                    <text x="290" y="144" fill="#111111" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">ALIGHT</text>
+                    ${trackPair(120, 240, 150)}
+                    ${this._dimH(46, 94, 42, "W_lat")}
+                    ${this._dimH(150, 210, 42, "W_isl")}
+                    ${this._dimH(34, 326, 180, "W_bcn = 2·W_lat + 2·Wt + W_isl")}
+                `;
+            } else if (archType === "deep_tunnel" || archType === "tunel_profundo") {
+                meta = {
+                    code: "ARQ-04",
+                    title: "TÚNEL PROFUNDO · ESCUDO TBM + LUMBRERA",
+                    vars: [
+                        ["De", "Di + 2·ts"],
+                        ["S2", "Cárcamo pluvial bajo solera"],
+                        ["COTA", `${station?.depth_meters ?? -48} m · Lumbrera S_v`],
+                    ]
+                };
+                body = `
+                    <line x1="20" y1="22" x2="340" y2="22" stroke="#111111" stroke-width="1.2" stroke-dasharray="5 3"/>
+                    <text x="24" y="16" fill="#52525b" font-size="8" font-family="monospace">GRADE ±0.00 · DEEP TBM SHIELD</text>
+                    <rect x="162" y="22" width="36" height="44" fill="#f4f4f5" stroke="#111111" stroke-width="1.1"/>
+                    <text x="204" y="42" fill="#52525b" font-size="7.5" font-family="monospace">SHAFT S_v</text>
+                    <circle cx="180" cy="116" r="56" fill="url(#dimHatch45)" stroke="#111111" stroke-width="1.6"/>
+                    <circle cx="180" cy="116" r="47" fill="#ffffff" stroke="#111111" stroke-width="1.4"/>
+                    <rect x="136" y="136" width="88" height="8" fill="#f4f4f5" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="164" y="148" width="32" height="12" fill="#e4e4e7" stroke="#111111" stroke-width="1"/>
+                    <text x="180" y="157" fill="#111111" font-size="6.8" font-family="monospace" font-weight="700" text-anchor="middle">SUMP S2</text>
+                    ${trackPair(156, 204, 136)}
+                    ${this._dimH(124, 236, 184, "De = Di + 2·ts")}
+                    ${this._dimV(60, 172, 248, "De")}
+                `;
+            } else if (archType === "surface" || archType === "superficial") {
+                meta = {
+                    code: "ARQ-05",
+                    title: "SUPERFICIAL · VÍA CONFINADA + PASARELA PEATONAL",
+                    vars: [
+                        ["W_row", "2·Wt + 2·W_lat + 2·S1"],
+                        ["Hc", "Gálibo catenaria + pasarela PMR"],
+                        ["Hb", "Capa de balasto / losa"],
+                    ]
+                };
+                body = `
+                    <rect x="66" y="34" width="228" height="14" fill="#f4f4f5" stroke="#111111" stroke-width="1.3"/>
+                    <text x="180" y="44" fill="#111111" font-size="7.5" font-family="monospace" font-weight="700" text-anchor="middle">PEDESTRIAN OVERPASS · PMR LIFT</text>
+                    <rect x="78" y="48" width="12" height="94" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
+                    <rect x="270" y="48" width="12" height="94" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
+                    <rect x="52" y="112" width="8" height="30" fill="#d4d4d8" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="300" y="112" width="8" height="30" fill="#d4d4d8" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="64" y="124" width="38" height="18" fill="#ffffff" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="258" y="124" width="38" height="18" fill="#ffffff" stroke="#111111" stroke-width="1.1"/>
+                    <line x1="22" y1="142" x2="338" y2="142" stroke="#111111" stroke-width="1.8"/>
+                    <rect x="22" y="142" width="316" height="14" fill="url(#dimHatch45)"/>
+                    ${trackPair(144, 216, 134)}
+                    ${this._dimH(52, 308, 174, "W_row = 2·Wt + 2·W_lat + 2·S1")}
+                    ${this._dimV(48, 134, 316, "Hc")}
+                `;
+            } else if (archType === "elevated_viaduct" || archType === "elevado") {
+                meta = {
+                    code: "ARQ-06",
+                    title: "VIADUCTO ELEVADO · TRABE CAJÓN + PILA SÍSMICA",
+                    vars: [
+                        ["W_v", "2·Wt + 2·W_lat + 2·tw"],
+                        ["H_clear", "Gálibo vial ≥ +5.50 m"],
+                        ["PILA", "Columna + aislador elastomérico"],
+                    ]
+                };
+                body = `
+                    <polyline points="68,36 180,20 292,36" fill="none" stroke="#111111" stroke-width="1.4"/>
+                    <line x1="82" y1="34" x2="82" y2="86" stroke="#444444" stroke-width="1"/>
+                    <line x1="278" y1="34" x2="278" y2="86" stroke="#444444" stroke-width="1"/>
+                    <rect x="52" y="86" width="256" height="10" fill="#ffffff" stroke="#111111" stroke-width="1.4"/>
+                    <rect x="58" y="74" width="36" height="12" fill="#e4e4e7" stroke="#111111" stroke-width="1"/>
+                    <rect x="266" y="74" width="36" height="12" fill="#e4e4e7" stroke="#111111" stroke-width="1"/>
+                    ${trackPair(142, 218, 86)}
+                    <polygon points="104,96 256,96 232,124 128,124" fill="#e4e4e7" stroke="#111111" stroke-width="1.5"/>
+                    <rect x="162" y="124" width="36" height="6" fill="#111111"/>
+                    <rect x="166" y="130" width="28" height="36" fill="url(#dimHatch45)" stroke="#111111" stroke-width="1.4"/>
+                    <line x1="24" y1="166" x2="336" y2="166" stroke="#111111" stroke-width="1.8"/>
+                    ${this._dimH(52, 308, 184, "W_v = 2·Wt + 2·W_lat + 2·tw")}
+                    ${this._dimV(124, 166, 214, "H_clear")}
+                `;
+            } else {
+                // Default: Cut-and-Cover
+                body = `
+                    <line x1="20" y1="24" x2="340" y2="24" stroke="#111111" stroke-width="1.2" stroke-dasharray="5 3"/>
+                    <text x="24" y="18" fill="#52525b" font-size="8" font-family="monospace">GRADE ±0.00 · OVERBURDEN S1</text>
+                    <rect x="64" y="44" width="232" height="118" fill="url(#dimHatch45)" stroke="#111111" stroke-width="1.6"/>
+                    <rect x="76" y="54" width="208" height="98" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
+                    <rect x="76" y="92" width="208" height="9" fill="#e4e4e7" stroke="#111111" stroke-width="1.1"/>
+                    <text x="180" y="75" fill="#111111" font-size="7.5" font-family="monospace" font-weight="700" text-anchor="middle">MEZZANINE CONCOURSE · Hm</text>
+                    <rect x="176" y="101" width="8" height="51" fill="#e4e4e7" stroke="#111111" stroke-width="1.1"/>
+                    <rect x="76" y="138" width="32" height="14" fill="#e4e4e7" stroke="#111111" stroke-width="1"/>
+                    <rect x="252" y="138" width="32" height="14" fill="#e4e4e7" stroke="#111111" stroke-width="1"/>
+                    ${trackPair(136, 224, 152)}
+                    ${this._dimH(64, 296, 178, "W_box = 2·Wt + Wp + 2·tw")}
+                    ${this._dimV(24, 162, 310, "H1")}
+                    ${this._dimV(101, 152, 52, "Hp", "left")}
+                `;
+            }
+
+            const rowsHtml = meta.vars.map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${escapeHtml(v)}</td></tr>`).join("");
+            return `
+                <div class="dim-drawing-sheet">
+                    <div style="display:flex; justify-content:space-between; align-items:center; padding:2px 4px 6px; border-bottom:1px solid #e4e4e7; margin-bottom:4px; font-family:monospace; font-size:9.5px; color:#111111;">
+                        <strong>${escapeHtml(meta.code)} · ${escapeHtml(meta.title)}</strong>
+                        <span style="color:#71717a;">DIMENSIONAL-DRAWING</span>
+                    </div>
+                    <svg viewBox="0 0 360 196" width="100%" aria-label="${escapeHtml(meta.title)}" style="display:block; background:#ffffff;">
+                        ${defs}
+                        <rect width="360" height="196" fill="#ffffff"/>
+                        ${body}
+                    </svg>
+                    <table class="dim-var-table"><tbody>${rowsHtml}</tbody></table>
+                </div>
+            `;
+        },
+
+        renderTechnicalStationPlanSvg(station = null) {
+            const stName = station ? station.name : "ESTACIÓN CENTRAL INTERMODAL";
+            const depth = station ? station.depth_meters : -13.5;
+            return `
+                <div class="dim-drawing-sheet">
+                    <div style="display:flex; justify-content:space-between; align-items:center; padding:2px 4px 6px; border-bottom:1px solid #e4e4e7; margin-bottom:4px; font-family:monospace; font-size:9.5px; color:#111111;">
+                        <strong>EST-PLN-01 · PLANTA TÉCNICA: ${escapeHtml(stName.toUpperCase())}</strong>
+                        <span style="color:#52525b;">COTA ${depth} m</span>
+                    </div>
+                    <svg viewBox="0 0 480 240" width="100%" aria-label="Plano técnico de estación ${escapeHtml(stName)}" style="display:block; background:#ffffff;">
+                        <defs>
+                            <pattern id="stGrid" width="20" height="20" patternUnits="userSpaceOnUse">
+                                <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#f1f5f9" stroke-width="0.8"/>
+                            </pattern>
+                        </defs>
+                        <rect width="480" height="240" fill="url(#stGrid)"/>
+                        <!-- Accesos Nivel Calle -->
+                        <line x1="16" y1="26" x2="464" y2="26" stroke="#64748b" stroke-width="1" stroke-dasharray="5 3"/>
+                        <text x="20" y="18" fill="#475569" font-size="8" font-family="monospace" font-weight="700">NIVEL CALZADA (±0.00 m) · ACCESOS Y ASCENSORES PMR</text>
+                        <rect x="86" y="14" width="64" height="16" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
+                        <text x="118" y="25" fill="#111111" font-size="7.5" font-family="monospace" font-weight="700" text-anchor="middle">ACCESO A1</text>
+                        <rect x="330" y="14" width="64" height="16" fill="#ffffff" stroke="#111111" stroke-width="1.2"/>
+                        <text x="362" y="25" fill="#111111" font-size="7.5" font-family="monospace" font-weight="700" text-anchor="middle">ACCESO A2</text>
+
+                        <!-- Cajón principal estación -->
+                        <rect x="44" y="34" width="392" height="182" fill="#f8fafc" stroke="#111111" stroke-width="1.8"/>
+                        <!-- Vestíbulo / Mezzanine -->
+                        <rect x="56" y="42" width="368" height="44" fill="#ffffff" stroke="#475569" stroke-width="1.1"/>
+                        <text x="64" y="54" fill="#0f172a" font-size="7.5" font-family="monospace" font-weight="700">VESTÍBULO (-4.8 m) · TVM · TORNIQUETES</text>
+                        ${Array.from({ length: 8 }, (_, i) => `<rect x="${112 + i * 22}" y="62" width="5" height="14" fill="#111111"/>`).join("")}
+                        <rect x="304" y="58" width="28" height="22" rx="2" fill="#dbeafe" stroke="#0055a4" stroke-width="1.3"/>
+                        <text x="318" y="72" fill="#0055a4" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">PMR</text>
+                        <rect x="360" y="58" width="54" height="22" fill="#e2e8f0" stroke="#111111" stroke-width="1"/>
+                        <text x="387" y="72" fill="#111111" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">PCCO</text>
+
+                        <!-- Escaleras fijas y mecánicas -->
+                        ${[98, 174, 276, 350].map((ex, i) => `
+                            <rect x="${ex}" y="90" width="32" height="20" fill="#f1f5f9" stroke="#111111" stroke-width="1"/>
+                            <line x1="${ex + 2}" y1="95" x2="${ex + 30}" y2="95" stroke="#64748b" stroke-width="0.7"/>
+                            <line x1="${ex + 2}" y1="100" x2="${ex + 30}" y2="100" stroke="#64748b" stroke-width="0.7"/>
+                            <line x1="${ex + 2}" y1="105" x2="${ex + 30}" y2="105" stroke="#64748b" stroke-width="0.7"/>
+                            <text x="${ex + 16}" y="103" fill="#111111" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">${i % 2 === 0 ? "EM" : "E"}${i + 1}</text>
+                        `).join("")}
+
+                        <!-- Vía 1 -->
+                        <rect x="54" y="114" width="372" height="20" fill="#e2e8f0" stroke="#475569" stroke-width="0.9"/>
+                        <line x1="54" y1="120" x2="426" y2="120" stroke="#111111" stroke-width="1.3"/>
+                        <line x1="54" y1="128" x2="426" y2="128" stroke="#111111" stroke-width="1.3"/>
+                        <text x="64" y="126" fill="#0055a4" font-size="7.5" font-family="monospace" font-weight="700">VÍA 1 · SENTIDO A ◀</text>
+
+                        <!-- Andén Central Isla con PSD y Ascensor -->
+                        <rect x="54" y="136" width="372" height="36" fill="#ffffff" stroke="#111111" stroke-width="1.5"/>
+                        <line x1="60" y1="139" x2="420" y2="139" stroke="#0055a4" stroke-width="2" stroke-dasharray="10 4"/>
+                        <line x1="60" y1="169" x2="420" y2="169" stroke="#0055a4" stroke-width="2" stroke-dasharray="10 4"/>
+                        <text x="180" y="157" fill="#0f172a" font-size="8" font-family="monospace" font-weight="700" text-anchor="middle">ANDÉN CENTRAL ISLA (PSD / PODOTÁCTIL)</text>
+                        <rect x="304" y="143" width="28" height="22" rx="2" fill="#dbeafe" stroke="#0055a4" stroke-width="1.3"/>
+                        <text x="318" y="157" fill="#0055a4" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">ASC</text>
+
+                        <!-- Vía 2 -->
+                        <rect x="54" y="174" width="372" height="20" fill="#e2e8f0" stroke="#475569" stroke-width="0.9"/>
+                        <line x1="54" y1="180" x2="426" y2="180" stroke="#111111" stroke-width="1.3"/>
+                        <line x1="54" y1="188" x2="426" y2="188" stroke="#111111" stroke-width="1.3"/>
+                        <text x="416" y="186" fill="#0055a4" font-size="7.5" font-family="monospace" font-weight="700" text-anchor="end">▶ VÍA 2 · SENTIDO B</text>
+
+                        <!-- Conexiones y Emergencia -->
+                        <rect x="56" y="197" width="120" height="15" rx="2" fill="#fee2e2" stroke="#dc2626" stroke-width="1"/>
+                        <text x="116" y="207" fill="#991b1b" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">SALIDA EMERGENCIA SE-1</text>
+                        <rect x="276" y="197" width="148" height="15" rx="2" fill="#fef3c7" stroke="#d97706" stroke-width="1"/>
+                        <text x="350" y="207" fill="#92400e" font-size="7" font-family="monospace" font-weight="700" text-anchor="middle">PASILLO CORRESPONDENCIA ⇄</text>
+                        ${this._dimH(44, 436, 229, "L_EST = 160.0 m · ANDÉN 140.0 m")}
+                    </svg>
+                </div>
+            `;
+        },
+
+        renderRedesignedTrainsComparisonSvg() {
+            return `
+                <div class="dim-drawing-sheet">
+                    <div style="display:flex; justify-content:space-between; align-items:center; padding:2px 4px 6px; border-bottom:1px solid #e4e4e7; margin-bottom:6px; font-family:monospace; font-size:9.5px; color:#111111;">
+                        <strong>MAT-ROD-01 / 02 · COMPARATIVA DE MATERIAL RODANTE REDISEÑADO</strong>
+                        <span style="color:#52525b;">M-900 vs AL-450</span>
+                    </div>
+                    <svg viewBox="0 0 680 215" width="100%" aria-label="Trenes rediseñados lado a lado" style="display:block; background:#ffffff;">
+                        <!-- VARIANTE A: METRO PESADO M-900 -->
+                        <text x="16" y="16" fill="#0f172a" font-size="9.5" font-family="sans-serif" font-weight="700">VARIANTE A · SERIE M-900 (CAJA METÁLICA + BANDA CONTINUA)</text>
+                        <rect x="18" y="36" width="234" height="54" rx="5" fill="#e2e8f0" stroke="#111111" stroke-width="1.4"/>
+                        <line x1="19" y1="74" x2="251" y2="74" stroke="#0055a4" stroke-width="2.4"/>
+                        <!-- Banda horizontal continua de ventanas -->
+                        <rect x="20" y="48" width="230" height="20" rx="2" fill="#1e293b"/>
+                        ${[50, 108, 166, 214].map(dx => `
+                            <rect x="${dx}" y="46" width="22" height="42" fill="none" stroke="#334155" stroke-width="1"/>
+                            <line x1="${dx + 11}" y1="46" x2="${dx + 11}" y2="88" stroke="#0f172a" stroke-width="0.8"/>
+                        `).join("")}
+                        <circle cx="58" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
+                        <circle cx="76" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
+                        <circle cx="194" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
+                        <circle cx="212" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
+                        <line x1="12" y1="103" x2="322" y2="103" stroke="#111111" stroke-width="1.4"/>
+                        <!-- Perfil frontal M-900 -->
+                        <rect x="266" y="36" width="48" height="54" rx="6" fill="#e2e8f0" stroke="#111111" stroke-width="1.4"/>
+                        <rect x="270" y="48" width="40" height="20" rx="2" fill="#1e293b"/>
+                        <line x1="268" y1="74" x2="312" y2="74" stroke="#0055a4" stroke-width="2.4"/>
+                        ${this._dimH(18, 252, 119, "L1 = 21 600 mm · Vmax 90 km/h")}
+
+                        <line x1="340" y1="10" x2="340" y2="200" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 3"/>
+
+                        <!-- VARIANTE B: ALTA VELOCIDAD / METRO LIGERO AL-450 -->
+                        <text x="356" y="16" fill="#0f172a" font-size="9.5" font-family="sans-serif" font-weight="700">VARIANTE B · SERIE AL-450 (PERFIL AERODINÁMICO)</text>
+                        <polyline points="486,38 498,27 482,22" fill="none" stroke="#111111" stroke-width="1.2"/>
+                        <line x1="474" y1="22" x2="492" y2="22" stroke="#111111" stroke-width="1.6"/>
+                        <polygon points="354,84 360,72 384,48 412,38 594,38 594,88 358,88" fill="#f1f5f9" stroke="#111111" stroke-width="1.4"/>
+                        <polygon points="368,66 388,48 416,48 416,68" fill="#0f172a"/>
+                        <rect x="418" y="48" width="172" height="18" rx="2" fill="#1e293b"/>
+                        <polyline points="358,76 394,72 592,72" fill="none" stroke="#e11d48" stroke-width="2.4"/>
+                        <rect x="484" y="39" width="8" height="48" fill="#475569" stroke="#111111" stroke-width="0.9"/>
+                        <circle cx="404" cy="95" r="5.5" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
+                        <circle cx="488" cy="95" r="5.5" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
+                        <circle cx="564" cy="95" r="5.5" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
+                        <line x1="350" y1="103" x2="668" y2="103" stroke="#111111" stroke-width="1.4"/>
+                        <!-- Perfil frontal AL-450 -->
+                        <polygon points="614,88 608,64 618,42 628,38 644,38 654,42 664,64 658,88" fill="#f1f5f9" stroke="#111111" stroke-width="1.4"/>
+                        <polygon points="618,48 654,48 658,64 636,68 614,64" fill="#0f172a"/>
+                        ${this._dimH(354, 594, 119, "L2 = 24 800 mm · θn 24° · Vmax 130 km/h")}
+
+                        <!-- Tabla comparativa inferior -->
+                        <rect x="16" y="136" width="308" height="68" rx="3" fill="#f8fafc" stroke="#cbd5e1"/>
+                        <text x="26" y="152" fill="#111111" font-size="8.2" font-family="monospace" font-weight="700">M-900 · METRO PESADO METÁLICO</text>
+                        <text x="26" y="168" fill="#475569" font-size="8" font-family="sans-serif">• Caja metálica cepillada + banda continua rasante</text>
+                        <text x="26" y="182" fill="#475569" font-size="8" font-family="sans-serif">• 4 puertas (Dw = 1400 mm) · CBTC GoA4 · 1480 pax</text>
+                        <text x="26" y="196" fill="#475569" font-size="8" font-family="sans-serif">• Alimentación 1500 V CC · Piso alto Hf = 1120 mm</text>
+
+                        <rect x="356" y="136" width="308" height="68" rx="3" fill="#f8fafc" stroke="#cbd5e1"/>
+                        <text x="366" y="152" fill="#111111" font-size="8.2" font-family="monospace" font-weight="700">AL-450 · ALTA VELOCIDAD / METRO LIGERO</text>
+                        <text x="366" y="168" fill="#475569" font-size="8" font-family="sans-serif">• Morro parabólico Cx = 0.28 + carenado de bogies</text>
+                        <text x="366" y="182" fill="#475569" font-size="8" font-family="sans-serif">• Articulación Jacobs + pantógrafo monobrazo</text>
+                        <text x="366" y="196" fill="#475569" font-size="8" font-family="sans-serif">• Bitensión 25 kV / 1500 V · Expreso Aeropuerto</text>
+                    </svg>
+                </div>
+            `;
+        }
+    };
+
+    // =========================================================================
+    // 5B. PLANIFICADOR DE TRAYECTOS (JOURNEY PLANNER) Y LÁMINA TÉCNICA MAESTRA
+    // =========================================================================
+    const JourneyPlannerEngine = {
+        init() {
+            const originSel = document.getElementById("plannerOriginSelect");
+            const destSel = document.getElementById("plannerDestSelect");
+            if (!originSel || !destSel) return;
+
+            const sorted = NetworkStore.getSortedStations();
+            const optsHtml = sorted.map(s => `<option value="${s.id}">${escapeHtml(s.name)} (${escapeHtml((s.lines || []).join("/") || "Indep.")})</option>`).join("");
+            originSel.innerHTML = optsHtml;
+            destSel.innerHTML = optsHtml;
+
+            if (sorted.length >= 2) {
+                const stA = sorted.find(s => /Santa Mónica/i.test(s.name)) || sorted[0];
+                const stB = sorted.find(s => /Ciudad Azteca|Tlacotepec/i.test(s.name) && s.id !== stA.id) || sorted[Math.min(18, sorted.length - 1)];
+                originSel.value = String(stA.id);
+                destSel.value = String(stB.id);
+                this.renderPlan(stA.id, stB.id, "plannerResultContainer");
+            }
+
+            document.getElementById("btnPlannerSwap")?.addEventListener("click", () => {
+                const tmp = originSel.value;
+                originSel.value = destSel.value;
+                destSel.value = tmp;
+                this.renderPlan(Number(originSel.value), Number(destSel.value), "plannerResultContainer");
+            });
+
+            document.getElementById("btnPlannerCalculate")?.addEventListener("click", () => {
+                this.renderPlan(Number(originSel.value), Number(destSel.value), "plannerResultContainer");
+            });
+        },
+
+        findShortestRoute(originId, destId) {
+            if (!originId || !destId || originId === destId) return null;
+            const adj = new Map();
+            const addEdge = (u, v, lineCode, isCorridor = false) => {
+                if (!adj.has(u)) adj.set(u, []);
+                adj.get(u).push({ to: v, lineCode, isCorridor });
+            };
+
+            for (const ln of NetworkStore.lines) {
+                if (ln.operational_status === "suspended") continue;
+                const stops = ln.stops || [];
+                for (let i = 0; i < stops.length - 1; i++) {
+                    const a = stops[i];
+                    const b = stops[i + 1];
+                    if (a.segment_status === "closed_permanent" || b.segment_status === "closed_permanent") continue;
+                    addEdge(a.station_id, b.station_id, ln.code, false);
+                    addEdge(b.station_id, a.station_id, ln.code, false);
+                }
+            }
+            for (const c of (NetworkStore.transferCorridors || [])) {
+                addEdge(c.from_station_id, c.to_station_id, "CORR", true);
+                addEdge(c.to_station_id, c.from_station_id, "CORR", true);
+            }
+
+            // BFS sobre (estación, línea) o BFS con coste de transbordo reducido (0-1 / Dijkstra ligero)
+            const dist = new Map();
+            const prev = new Map();
+            const queue = [{ id: originId, line: null, cost: 0 }];
+            dist.set(`${originId}|null`, 0);
+
+            let bestEndKey = null;
+            let bestCost = Infinity;
+
+            while (queue.length > 0) {
+                queue.sort((a, b) => a.cost - b.cost);
+                const cur = queue.shift();
+                const curKey = `${cur.id}|${cur.line}`;
+                if (cur.cost > (dist.get(curKey) ?? Infinity)) continue;
+                if (cur.id === destId && cur.cost < bestCost) {
+                    bestCost = cur.cost;
+                    bestEndKey = curKey;
+                    break;
+                }
+
+                const neighbors = adj.get(cur.id) || [];
+                for (const nb of neighbors) {
+                    const transferPenalty = cur.line && cur.line !== nb.lineCode ? 4 : 0;
+                    const stepCost = (nb.isCorridor ? 3 : 1) + transferPenalty;
+                    const nxtCost = cur.cost + stepCost;
+                    const nxtKey = `${nb.to}|${nb.lineCode}`;
+                    if (nxtCost < (dist.get(nxtKey) ?? Infinity)) {
+                        dist.set(nxtKey, nxtCost);
+                        prev.set(nxtKey, { prevKey: curKey, fromId: cur.id, toId: nb.to, lineCode: nb.lineCode, isCorridor: nb.isCorridor });
+                        queue.push({ id: nb.to, line: nb.lineCode, cost: nxtCost });
+                    }
+                }
+            }
+
+            if (!bestEndKey) return null;
+            const edges = [];
+            let trace = bestEndKey;
+            while (prev.has(trace)) {
+                const step = prev.get(trace);
+                edges.push(step);
+                trace = step.prevKey;
+            }
+            edges.reverse();
+
+            // Agrupar tramos continuos por línea
+            const segments = [];
+            for (const e of edges) {
+                const last = segments[segments.length - 1];
+                if (last && last.lineCode === e.lineCode) {
+                    last.toId = e.toId;
+                    last.stopsCount += 1;
+                } else {
+                    segments.push({
+                        lineCode: e.lineCode,
+                        isCorridor: e.isCorridor,
+                        fromId: e.fromId,
+                        toId: e.toId,
+                        stopsCount: 1,
+                    });
+                }
+            }
+            return {
+                segments,
+                totalStops: edges.filter(e => !e.isCorridor).length,
+                transfers: Math.max(0, segments.filter(s => !s.isCorridor).length - 1),
+                etaMinutes: Math.max(2, Math.round(edges.length * 1.9 + Math.max(0, segments.length - 1) * 3)),
+            };
+        },
+
+        renderPlan(originId, destId, containerId) {
+            const box = document.getElementById(containerId);
+            if (!box) return;
+            if (!originId || !destId || originId === destId) {
+                box.innerHTML = `<p class="form-hint">Selecciona dos estaciones distintas para calcular el itinerario.</p>`;
+                return;
+            }
+            const route = this.findShortestRoute(originId, destId);
+            if (!route) {
+                box.innerHTML = `<div class="itinerary-summary" style="color:var(--status-crit);">No se encontró ruta comercial abierta entre las estaciones seleccionadas.</div>`;
+                return;
+            }
+
+            const stepsHtml = route.segments.map(seg => {
+                const fromSt = NetworkStore.stationsById.get(seg.fromId);
+                const toSt = NetworkStore.stationsById.get(seg.toId);
+                if (seg.isCorridor) {
+                    return `
+                        <div class="itinerary-step" style="border-left-color:#d97706;">
+                            <span style="font-size:13px;">🚶</span>
+                            <div>
+                                <strong>Pasillo de Correspondencia</strong>
+                                <div style="color:var(--text-secondary); font-size:11px;">${escapeHtml(fromSt?.name || "")} ⇄ ${escapeHtml(toSt?.name || "")} · ~3 min a pie</div>
+                            </div>
+                        </div>
+                    `;
+                }
+                const ln = NetworkStore.linesByCode.get(seg.lineCode);
+                const col = ln?.color || "#0055A4";
+                const txt = ln?.text_color || "#FFFFFF";
+                return `
+                    <div class="itinerary-step" style="border-left-color:${col};">
+                        <span class="line-badge-sm" style="background:${col}; color:${txt};">${escapeHtml(seg.lineCode)}</span>
+                        <div>
+                            <strong>${escapeHtml(fromSt?.name || "")} → ${escapeHtml(toSt?.name || "")}</strong>
+                            <div style="color:var(--text-secondary); font-size:11px;">${escapeHtml(ln?.name || ("Línea " + seg.lineCode))} · ${seg.stopsCount} tramo(s) · Frec. ${ln?.frequency_seconds || 180} s</div>
+                        </div>
+                    </div>
+                `;
+            }).join("");
+
+            box.innerHTML = `
+                <div class="itinerary-summary">
+                    <span>⏱ ${route.etaMinutes} min estimados</span>
+                    <span>${route.totalStops} tramos · ${route.transfers} transbordo(s)</span>
+                </div>
+                ${stepsHtml}
+            `;
+        }
+    };
+
+    const TechBoardController = {
+        activeArch: "cut_and_cover",
+
+        render() {
+            const grid = document.getElementById("techboardGrid");
+            if (!grid) return;
+
+            const sampleStation = NetworkStore.stationsById.get(NetworkStore.selectedStationId)
+                || NetworkStore.stations.find(s => /Santa Mónica/i.test(s.name))
+                || NetworkStore.stations[0]
+                || null;
+
+            const activeLinesPreview = NetworkStore.lines.slice(0, 8).map(ln => {
+                const stColor = ln.operational_status === "operational" ? "#16a34a" : (ln.operational_status === "partial" ? "#d97706" : "#0284c7");
+                const stLabel = ln.operational_status === "operational" ? `Normal · ${ln.frequency_seconds} s` : (ln.operational_status === "partial" ? "Parcial / Reg." : "En Obra");
+                return `
+                    <div style="display:flex; align-items:center; justify-content:space-between; padding:5px 8px; border:1px solid var(--border-hairline); border-radius:4px; background:var(--bg-elevated); font-size:11px;">
+                        <div style="display:flex; align-items:center; gap:6px; min-width:0;">
+                            <span class="line-badge-sm" style="background:${ln.color}; color:${ln.text_color};">${escapeHtml(ln.code)}</span>
+                            <span style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:600;">${escapeHtml(ln.name)}</span>
+                        </div>
+                        <span class="tabular" style="color:${stColor}; font-weight:700; font-size:10px; flex-shrink:0;">● ${stLabel}</span>
+                    </div>
+                `;
+            }).join("");
+
+            const archButtons = [
+                ["cut_and_cover", "01 · Cajón Cut-and-Cover"],
+                ["natm_austrian", "02 · Método Austriaco (NATM)"],
+                ["barcelona_solution", "03 · Solución Barcelona"],
+                ["deep_tunnel", "04 · Túnel Profundo TBM"],
+                ["surface", "05 · Superficial"],
+                ["elevated_viaduct", "06 · Viaducto Elevado"],
+            ].map(([k, lbl]) => `
+                <button type="button" class="dim-arch-btn ${this.activeArch === k ? "active" : ""}" data-tb-arch="${k}">${lbl}</button>
+            `).join("");
+
+            grid.innerHTML = `
+                <article class="tb-panel">
+                    <div class="tb-panel-head">
+                        <span class="tb-panel-code">PANEL 01</span>
+                        <h3 class="tb-panel-title">Material Rodante · Dos Variantes Lado a Lado</h3>
+                        <span class="tabular" style="font-size:10px; color:var(--text-muted);">M-900 / AL-450</span>
+                    </div>
+                    <div class="tb-panel-body">
+                        ${BlueprintRenderer.renderRedesignedTrainsComparisonSvg()}
+                    </div>
+                </article>
+
+                <article class="tb-panel">
+                    <div class="tb-panel-head">
+                        <span class="tb-panel-code">PANEL 02 &amp; 03</span>
+                        <h3 class="tb-panel-title">Red Esquemática 45°/90° &amp; Estado Operativo en Línea</h3>
+                        <button type="button" class="btn-secondary btn-xs" id="btnTbOpenSchematic">Abrir Mapa Interactivo</button>
+                    </div>
+                    <div class="tb-panel-body" style="display:grid; grid-template-columns: 1.15fr 1fr; gap:10px; align-items:start;">
+                        <div>
+                            <a href="cartografia/lamina_rediseno_metro.svg" target="_blank" rel="noopener" title="Abrir lámina vectorial completa">
+                                <img src="cartografia/lamina_rediseno_metro.png" alt="Lámina técnica maestra SIMMA" style="width:100%; border:1px solid #cbd5e1; border-radius:4px; display:block;">
+                            </a>
+                            <div style="margin-top:6px; display:flex; justify-content:space-between; font-size:10.5px; color:var(--text-secondary);">
+                                <span>Mapa estilo London Tube (45°/90°) · Clic para ampliar</span>
+                                <button type="button" class="text-link-btn" id="btnTbJumpPlanner">Ir al Planificador →</button>
+                            </div>
+                        </div>
+                        <div style="display:flex; flex-direction:column; gap:5px;">
+                            <div style="font-family:var(--font-mono); font-size:10px; font-weight:700; color:var(--text-muted);">ESTADO DE LÍNEAS EN VIVO (${NetworkStore.lines.length} LÍNEAS)</div>
+                            ${activeLinesPreview}
+                        </div>
+                    </div>
+                </article>
+
+                <article class="tb-panel">
+                    <div class="tb-panel-head">
+                        <span class="tb-panel-code">PANEL 04</span>
+                        <h3 class="tb-panel-title">Plano Técnico de Estación Intermodal</h3>
+                        <span class="tabular" style="font-size:10px; color:var(--text-muted);">${escapeHtml(sampleStation?.name || "Central")}</span>
+                    </div>
+                    <div class="tb-panel-body">
+                        ${BlueprintRenderer.renderTechnicalStationPlanSvg(sampleStation)}
+                    </div>
+                </article>
+
+                <article class="tb-panel">
+                    <div class="tb-panel-head">
+                        <span class="tb-panel-code">PANEL 05</span>
+                        <h3 class="tb-panel-title">Arquitectura de Línea · Estilo <code>dimensional-drawing</code></h3>
+                        <span class="tabular" style="font-size:10px; color:var(--text-muted);">6 TIPOLOGÍAS</span>
+                    </div>
+                    <div class="tb-panel-body">
+                        <div class="dim-arch-tabs">${archButtons}</div>
+                        <div id="tbDimArchCanvas">
+                            ${BlueprintRenderer.renderDimensionalLineArchitectureSvg(this.activeArch, sampleStation)}
+                        </div>
+                    </div>
+                </article>
+            `;
+
+            document.getElementById("btnTbOpenSchematic")?.addEventListener("click", () => {
+                document.getElementById("btnViewSchematic")?.click();
+            });
+            document.getElementById("btnTbJumpPlanner")?.addEventListener("click", () => {
+                ControlCenterUI.switchRightTab("planner");
+            });
+            grid.querySelectorAll("[data-tb-arch]").forEach(btn => {
+                btn.addEventListener("click", () => {
+                    this.activeArch = btn.dataset.tbArch;
+                    grid.querySelectorAll("[data-tb-arch]").forEach(b => b.classList.toggle("active", b === btn));
+                    const host = document.getElementById("tbDimArchCanvas");
+                    if (host) host.innerHTML = BlueprintRenderer.renderDimensionalLineArchitectureSvg(this.activeArch, sampleStation);
+                });
+            });
         }
     };
 
@@ -5086,6 +5731,7 @@
             this.populateEditorSelects();
             this.bindUIEvents();
             this.seedInitialTicker();
+            JourneyPlannerEngine.init();
             ContextMenuManager.init();
         },
 
@@ -5167,6 +5813,7 @@
             });
             const mapPanels = {
                 pcco: "panelPcco",
+                planner: "panelPlanner",
                 inspector: "panelInspector",
                 metrics: "panelMetrics",
                 editor: "panelEditor"
@@ -5522,7 +6169,16 @@
                             <span>PLANO DE INGENIERÍA Y ARQUITECTURA</span>
                             <span>COTA: ${st.depth_meters} m</span>
                         </div>
-                        ${blueprintSvg}
+                        <div class="blueprint-mode-tabs" id="stationBlueprintTabs">
+                            <button type="button" class="bp-mode-btn active" data-bpmode="dimensional">Corte Dimensional</button>
+                            <button type="button" class="bp-mode-btn" data-bpmode="plan">Plano de Estación</button>
+                            <button type="button" class="bp-mode-btn" data-bpmode="natm">NATM</button>
+                            <button type="button" class="bp-mode-btn" data-bpmode="barcelona">Sol. Barcelona</button>
+                            <button type="button" class="bp-mode-btn" data-bpmode="cad">CAD Operativo</button>
+                        </div>
+                        <div id="stationBlueprintCanvas">
+                            ${BlueprintRenderer.renderDimensionalLineArchitectureSvg(st.infrastructure_type || "cut_and_cover", st)}
+                        </div>
                     </div>
 
                     <div class="spec-grid">
@@ -5556,6 +6212,25 @@
             `;
 
             this.updateStationArrivalsLive(stationId);
+            document.getElementById("stationBlueprintTabs")?.addEventListener("click", (ev) => {
+                const btn = ev.target.closest(".bp-mode-btn");
+                if (!btn) return;
+                document.querySelectorAll("#stationBlueprintTabs .bp-mode-btn").forEach(b => b.classList.toggle("active", b === btn));
+                const host = document.getElementById("stationBlueprintCanvas");
+                if (!host) return;
+                const mode = btn.dataset.bpmode;
+                if (mode === "plan") {
+                    host.innerHTML = BlueprintRenderer.renderTechnicalStationPlanSvg(st);
+                } else if (mode === "natm") {
+                    host.innerHTML = BlueprintRenderer.renderDimensionalLineArchitectureSvg("natm_austrian", st);
+                } else if (mode === "barcelona") {
+                    host.innerHTML = BlueprintRenderer.renderDimensionalLineArchitectureSvg("barcelona_solution", st);
+                } else if (mode === "cad") {
+                    host.innerHTML = blueprintSvg;
+                } else {
+                    host.innerHTML = BlueprintRenderer.renderDimensionalLineArchitectureSvg(st.infrastructure_type || "cut_and_cover", st);
+                }
+            });
             animateInspectorCard(contentEl);
         },
 
@@ -5713,6 +6388,10 @@
                     <div class="spec-item tabular">
                         <span>Geometría del Tramo Actual</span>
                         <strong>Radio R = ${currStop?.curve_radius_m || 1800} m · Sobreelevación = ${currStop?.superelevation_deg || 0}° · Tangente = ${currStop?.tangent_length_m || 450} m</strong>
+                    </div>
+
+                    <div class="blueprint-box" style="margin-top:8px;">
+                        ${BlueprintRenderer.renderRedesignedTrainsComparisonSvg()}
                     </div>
                 </div>
             `;
@@ -6160,23 +6839,26 @@
                 });
             });
 
-            // Alternar Vista Esquemática SVG vs Vista Geográfica Leaflet
-            document.getElementById("btnViewSchematic")?.addEventListener("click", () => {
-                NetworkStore.viewMode = "schematic";
-                document.getElementById("btnViewSchematic").classList.add("active");
-                document.getElementById("btnViewGeo").classList.remove("active");
-                document.getElementById("schematicViewport").classList.remove("hidden");
-                document.getElementById("geoViewport").classList.add("hidden");
-            });
+            // Alternar Vista Esquemática SVG vs Vista Geográfica Leaflet vs Lámina Técnica Maestra
+            const setMainViewMode = (mode) => {
+                NetworkStore.viewMode = mode;
+                document.getElementById("btnViewSchematic")?.classList.toggle("active", mode === "schematic");
+                document.getElementById("btnViewGeo")?.classList.toggle("active", mode === "geo");
+                document.getElementById("btnViewTechBoard")?.classList.toggle("active", mode === "techboard");
+                document.getElementById("schematicViewport")?.classList.toggle("hidden", mode !== "schematic");
+                document.getElementById("geoViewport")?.classList.toggle("hidden", mode !== "geo");
+                document.getElementById("techboardViewport")?.classList.toggle("hidden", mode !== "techboard");
+                document.getElementById("mapLegend")?.classList.toggle("hidden", mode === "techboard");
+                if (mode === "geo") {
+                    GeoMapEngine.renderGeoNetwork();
+                } else if (mode === "techboard") {
+                    TechBoardController.render();
+                }
+            };
 
-            document.getElementById("btnViewGeo")?.addEventListener("click", () => {
-                NetworkStore.viewMode = "geo";
-                document.getElementById("btnViewGeo").classList.add("active");
-                document.getElementById("btnViewSchematic").classList.remove("active");
-                document.getElementById("schematicViewport").classList.add("hidden");
-                document.getElementById("geoViewport").classList.remove("hidden");
-                GeoMapEngine.renderGeoNetwork();
-            });
+            document.getElementById("btnViewSchematic")?.addEventListener("click", () => setMainViewMode("schematic"));
+            document.getElementById("btnViewGeo")?.addEventListener("click", () => setMainViewMode("geo"));
+            document.getElementById("btnViewTechBoard")?.addEventListener("click", () => setMainViewMode("techboard"));
 
             // Modo de color: Color oficial de línea vs Ingeniería de Tramo
             document.getElementById("btnColorByLine")?.addEventListener("click", () => {

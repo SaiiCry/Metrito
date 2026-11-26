@@ -43,7 +43,14 @@ def build_github_pages_bundle():
     cartografia_dest = DOCS_DIR / "cartografia"
     cartografia_dest.mkdir(parents=True, exist_ok=True)
     src_cartografia = BASE_DIR / "cartografia"
-    for filename in ["logo_metro.svg", "red_metro.svg", "red_metro.json"]:
+    for filename in [
+        "logo_metro.svg",
+        "red_metro.svg",
+        "red_metro.json",
+        "lamina_rediseno_metro.svg",
+        "lamina_rediseno_metro.png",
+        "lamina_rediseno_metro.html",
+    ]:
         src_file = src_cartografia / filename
         if src_file.exists():
             shutil.copy2(src_file, cartografia_dest / filename)

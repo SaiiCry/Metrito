@@ -37,6 +37,10 @@
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
                     Vista Geográfica
                 </button>
+                <button type="button" class="seg-btn" id="btnViewTechBoard" data-view="techboard" title="Abrir Lámina Maestra de Rediseño Técnico (Trenes, Mapa, Interfaz, Estación y Cortes Dimensionales)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="18" rx="2"/><line x1="2" y1="9" x2="22" y2="9"/><line x1="12" y1="9" x2="12" y2="21"/></svg>
+                    Lámina Técnica &amp; Rediseño
+                </button>
             </div>
 
             <div class="segmented-control" role="group" aria-label="Simbología de vía">
@@ -353,6 +357,27 @@
                 <div id="leafletGeoMap"></div>
             </div>
 
+            <!-- Vista 3 (Rediseño Integral): Lámina Técnica Maestra e Ingeniería Dimensional -->
+            <div class="techboard-viewport hidden" id="techboardViewport" aria-label="Lámina técnica maestra de rediseño">
+                <div class="techboard-header">
+                    <div class="techboard-title-group">
+                        <span class="techboard-badge">SIMMA-TD-2026-01</span>
+                        <div>
+                            <h2>Lámina Técnica Maestra · Rediseño del Sistema de Metro</h2>
+                            <p>Estética de dibujo técnico ISO-128 &amp; <code>dimensional-drawing</code> · Material Rodante, Cartografía 45°/90°, Interfaz, Estación y Cortes Constructivos</p>
+                        </div>
+                    </div>
+                    <div class="techboard-actions">
+                        <a class="btn-secondary btn-xs" href="cartografia/lamina_rediseno_metro.html" target="_blank" rel="noopener">Abrir Lámina Autónoma</a>
+                        <a class="btn-secondary btn-xs" href="cartografia/lamina_rediseno_metro.svg" download>Descargar SVG</a>
+                        <a class="btn-primary btn-xs" href="cartografia/lamina_rediseno_metro.png" download>Descargar PNG</a>
+                    </div>
+                </div>
+                <div class="techboard-grid" id="techboardGrid">
+                    <!-- Poblado dinámicamente por TechBoardController en app.js -->
+                </div>
+            </div>
+
             <!-- Leyenda Técnica de Simbología e Infraestructura -->
             <div class="map-legend" id="mapLegend" aria-label="Leyenda técnica de la red">
                 <div class="legend-header">
@@ -419,6 +444,9 @@
                 <button type="button" class="rtab-btn active" data-rtab="pcco" role="tab" aria-selected="true">
                     PCCO y Alertas
                 </button>
+                <button type="button" class="rtab-btn" data-rtab="planner" role="tab" aria-selected="false" id="tabBtnPlanner">
+                    Ruta A→B
+                </button>
                 <button type="button" class="rtab-btn" data-rtab="inspector" role="tab" aria-selected="false" id="tabBtnInspector">
                     Inspector / Plano
                 </button>
@@ -429,6 +457,29 @@
                     Editor de Datos
                 </button>
             </nav>
+
+            <!-- TAB 1B: Planificador de Trayectos (Journey Planner) -->
+            <div class="rtab-panel hidden" id="panelPlanner" role="tabpanel">
+                <div class="planner-card">
+                    <span class="section-eyebrow">PLANIFICADOR DE TRAYECTOS EN RED</span>
+                    <h3 style="font-size:14px; margin:4px 0 10px;">Calculador de Rutas e Intercambios</h3>
+                    <div class="form-group">
+                        <label for="plannerOriginSelect">Estación Origen</label>
+                        <select id="plannerOriginSelect" class="form-control"></select>
+                    </div>
+                    <div class="form-group">
+                        <label for="plannerDestSelect">Estación Destino</label>
+                        <select id="plannerDestSelect" class="form-control"></select>
+                    </div>
+                    <div class="form-row-2" style="margin-bottom:10px;">
+                        <button type="button" class="btn-secondary btn-xs" id="btnPlannerSwap">⇄ Invertir</button>
+                        <button type="button" class="btn-primary btn-xs" id="btnPlannerCalculate">Calcular Ruta Óptima</button>
+                    </div>
+                    <div id="plannerResultContainer" class="planner-result-box">
+                        <p class="form-hint">Selecciona origen y destino para calcular el itinerario óptimo con transbordos y tiempos reales.</p>
+                    </div>
+                </div>
+            </div>
 
             <!-- TAB 1: PCCO (Alertas, Simulación de Incidencias y Registro de Eventos) -->
             <div class="rtab-panel active" id="panelPcco" role="tabpanel">

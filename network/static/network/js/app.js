@@ -144,6 +144,9 @@
             if (typeof ApiClient !== "undefined" && typeof ApiClient.applyStoredEditsToStore === "function") {
                 ApiClient.applyStoredEditsToStore();
             }
+            if (typeof ApiClient !== "undefined" && typeof ApiClient.autoCircularizeLineAIfNeeded === "function") {
+                ApiClient.autoCircularizeLineAIfNeeded();
+            }
             return data;
         },
 
@@ -309,6 +312,61 @@
     // =========================================================================
     // 1B. CLIENTE DE API CON PERSISTENCIA DUAL (ONLINE / BACKEND + OFFLINE / GITHUB PAGES)
     // =========================================================================
+    function fitCircleKasa(pts) {
+        const n = Array.isArray(pts) ? pts.length : 0;
+        if (n === 0) return { cx: 2120.0, cy: 1860.0, R: 1100.0 };
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        let sx = 0, sy = 0;
+        for (const p of pts) {
+            const x = Number(p[0]) || 0;
+            const y = Number(p[1]) || 0;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            sx += x;
+            sy += y;
+        }
+        const bbCx = 0.5 * (minX + maxX);
+        const bbCy = 0.5 * (minY + maxY);
+        const bbSpan = Math.max(1.0, maxX - minX, maxY - minY);
+        if (n < 3) {
+            const meanR = Math.max(40.0, pts.reduce((acc, p) => acc + Math.hypot(Number(p[0]) - bbCx, Number(p[1]) - bbCy), 0) / n);
+            return { cx: bbCx, cy: bbCy, R: meanR };
+        }
+        const mx = sx / n;
+        const my = sy / n;
+        let suu = 0, suv = 0, svv = 0, suuu = 0, svvv = 0, suvv = 0, svuu = 0;
+        for (const p of pts) {
+            const u = Number(p[0]) - mx;
+            const v = Number(p[1]) - my;
+            suu += u * u;
+            suv += u * v;
+            svv += v * v;
+            suuu += u * u * u;
+            svvv += v * v * v;
+            suvv += u * v * v;
+            svuu += v * u * u;
+        }
+        const det = suu * svv - suv * suv;
+        let cx = bbCx;
+        let cy = bbCy;
+        if (Math.abs(det) >= 1e-6) {
+            const rhs1 = 0.5 * (suuu + suvv);
+            const rhs2 = 0.5 * (svvv + svuu);
+            const uc = (rhs1 * svv - rhs2 * suv) / det;
+            const vc = (suu * rhs2 - suv * rhs1) / det;
+            const candX = mx + uc;
+            const candY = my + vc;
+            if (Number.isFinite(candX) && Number.isFinite(candY) && Math.hypot(candX - bbCx, candY - bbCy) <= 0.6 * bbSpan) {
+                cx = candX;
+                cy = candY;
+            }
+        }
+        const sumR = pts.reduce((acc, p) => acc + Math.hypot(Number(p[0]) - cx, Number(p[1]) - cy), 0);
+        return { cx, cy, R: sumR / n };
+    }
+
     // Helper: Distancia mínima punto-segmento y punto-polilínea para inserción topológica por cercanía
     function pointToSegmentDist(px, py, ax, ay, bx, by) {
         const dx = bx - ax;
@@ -728,6 +786,22 @@
                 }
             }
 
+            // Resincronizar coordenadas y nombres de paradas con las estaciones canónicas tras aplicar edits.lines
+            for (const ln of NetworkStore.lines) {
+                if (Array.isArray(ln.stops)) {
+                    for (const sp of ln.stops) {
+                        const st = NetworkStore.stationsById.get(sp.station_id);
+                        if (st) {
+                            sp.x = st.x;
+                            sp.y = st.y;
+                            sp.lat = st.lat;
+                            sp.lng = st.lng;
+                            if (st.name) sp.station_name = st.name;
+                        }
+                    }
+                }
+            }
+
             // 5. Polígonos urbanos
             if (edits.cityOutlines && typeof edits.cityOutlines === "object") {
                 for (const [idStr, patch] of Object.entries(edits.cityOutlines)) {
@@ -753,6 +827,55 @@
             }
             this.updateConnectionStatusBadge();
             return applied;
+        },
+
+        autoCircularizeLineAIfNeeded() {
+            const flagKey = "simma_line_a_auto_circularized_v2";
+            try {
+                if (typeof localStorage !== "undefined" && localStorage.getItem(flagKey) === "1") {
+                    return false;
+                }
+            } catch (e) {}
+
+            const lineA = NetworkStore.linesByCode.get("A");
+            if (!lineA || !Array.isArray(lineA.stops)) return false;
+
+            const mainStops = lineA.stops
+                .filter(s => (s.branch || "main") === "main")
+                .sort((a, b) => Number(a.sequence) - Number(b.sequence));
+            if (mainStops.length < 10) return false;
+
+            const coords = mainStops.map(sp => {
+                const st = NetworkStore.stationsById.get(sp.station_id) || sp;
+                return [Number(st.x) || 0, Number(st.y) || 0];
+            });
+            const hasWaypoints = mainStops.some(sp => Array.isArray(sp.waypoints) && sp.waypoints.length > 0);
+            const fit = fitCircleKasa(coords);
+            const isPerfect = Boolean(lineA.is_circular) && !hasWaypoints && fit.R >= 40.0 && coords.every(
+                ([x, y]) => Math.abs(Math.hypot(x - fit.cx, y - fit.cy) - fit.R) <= 2.5
+            );
+
+            if (!isPerfect) {
+                this.applyLocalMutation("/api/lines/A/circularize/", { morph_neighbors: true, adapt_branches: true }, true);
+                if (this.isServerAvailable) {
+                    const apiBase = this.getApiBase();
+                    const fullUrl = apiBase ? `${apiBase}/api/lines/A/circularize/` : "/api/lines/A/circularize/";
+                    if (typeof fetch === "function") {
+                        fetch(fullUrl, {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ morph_neighbors: true, adapt_branches: true })
+                        }).catch(() => {});
+                    }
+                }
+            }
+
+            try {
+                if (typeof localStorage !== "undefined") {
+                    localStorage.setItem(flagKey, "1");
+                }
+            } catch (e) {}
+            return !isPerfect;
         },
 
         async post(endpoint, payload) {
@@ -1892,7 +2015,7 @@
                 }
             }
 
-            // J0) Proyectar línea circular estilo Metro de Moscú preservando orden de paradas
+            // J0) Proyectar línea circular estilo Metro de Moscú preservando orden de paradas y adaptando ramales
             if (endpoint.includes("/lines/") && endpoint.includes("/circularize/")) {
                 const match = endpoint.match(/\/lines\/([^\/]+)\/circularize\//);
                 const lineCode = match ? decodeURIComponent(match[1]) : payload?.code;
@@ -1912,22 +2035,33 @@
                 });
 
                 const isLineA = String(lineCode).trim().toUpperCase() === "A";
-                const cx = Array.isArray(payload?.center) && payload.center.length >= 2
-                    ? Number(payload.center[0])
-                    : (isLineA ? 2120.0 : (origCoords.reduce((acc, p) => acc + p[0], 0) / origCoords.length));
-                const cy = Array.isArray(payload?.center) && payload.center.length >= 2
-                    ? Number(payload.center[1])
-                    : (isLineA ? 1860.0 : (origCoords.reduce((acc, p) => acc + p[1], 0) / origCoords.length));
+                const fit = fitCircleKasa(origCoords);
+                const nearDefaultOrigin = Math.hypot(fit.cx - 2120.0, fit.cy - 1860.0) <= 120.0;
 
-                const rawRadii = origCoords.map(([x, y]) => Math.hypot(x - cx, y - cy));
+                const hasExplicitCenter = Array.isArray(payload?.center) && payload.center.length >= 2;
+                const cx = hasExplicitCenter
+                    ? Number(payload.center[0])
+                    : (isLineA && nearDefaultOrigin ? 2120.0 : Math.round(fit.cx * 10) / 10);
+                const cy = hasExplicitCenter
+                    ? Number(payload.center[1])
+                    : (isLineA && nearDefaultOrigin ? 1860.0 : Math.round(fit.cy * 10) / 10);
+
+                const minCircR = (origCoords.length * 28.0) / (Math.PI * 2);
                 const radius = payload?.target_radius != null
                     ? Number(payload.target_radius)
-                    : (isLineA ? 1100.0 : Math.max(120.0, Math.round((rawRadii.reduce((a, b) => a + b, 0) / rawRadii.length) * 10) / 10));
-                const innerPreserveR = Math.min(680.0, radius * 0.62);
-                const morphNeighbors = payload?.morph_neighbors !== false;
+                    : ((isLineA && !hasExplicitCenter && nearDefaultOrigin && fit.R <= 1100.0 * 1.15)
+                        ? 1100.0
+                        : Math.max(120.0, Math.round(fit.R * 10) / 10, Math.round(minCircR * 10) / 10));
 
-                // Mantener ángulos originales si avanzan de forma estrictamente monótona; sino distribuir por arco
+                const origRadii = origCoords.map(([x, y]) => Math.max(1.0, Math.hypot(x - cx, y - cy)));
+                const minOrigR = Math.min(...origRadii);
+                const innerPreserveR = Math.min(680.0, minOrigR * 0.58, radius * 0.62);
+                const morphNeighbors = payload?.morph_neighbors !== false;
+                const adaptBranches = payload?.adapt_branches !== false;
+
+                // Desenvolver ángulos y aplicar regresión isotónica circular (PAVA) preservando orden exacto
                 const n = origCoords.length;
+                const twoPi = Math.PI * 2;
                 const rawAngles = origCoords.map(([x, y]) => Math.atan2(y - cy, x - cx));
                 let area2 = 0;
                 for (let i = 0; i < n; i++) {
@@ -1936,85 +2070,310 @@
                     area2 += (x1 * y2) - (x2 * y1);
                 }
                 const winding = area2 >= 0 ? 1 : -1;
-                const twoPi = Math.PI * 2;
-                const deltas = [];
-                for (let i = 0; i < n; i++) {
-                    const diff = ((((rawAngles[(i + 1) % n] - rawAngles[i]) * winding) % twoPi) + twoPi) % twoPi;
-                    deltas.push(diff);
+
+                let u = [0.0];
+                const stepDeltas = [];
+                for (let i = 1; i < n; i++) {
+                    const d = ((((rawAngles[i] - rawAngles[i - 1] + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
+                    const step = d * winding;
+                    stepDeltas.push(step);
+                    u.push(u[u.length - 1] + step);
                 }
+                const dClose = ((((rawAngles[0] - rawAngles[n - 1] + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
+                const closeStep = dClose * winding;
+                stepDeltas.push(closeStep);
+                const totalTurn = u[u.length - 1] + closeStep;
+
                 const maxStep = Math.PI / 3;
-                const deltaSum = deltas.reduce((a, b) => a + b, 0);
-                const isMonotonic = deltas.every(d => d > 0 && d < maxStep) && Math.abs(deltaSum - twoPi) < 0.08;
+                const alreadyMonotonic = stepDeltas.every(d => d > 0.001 && d < maxStep) && Math.abs(totalTurn - twoPi) < 0.08;
 
                 let ringAngles = rawAngles;
-                if (!isMonotonic) {
-                    const segLens = [];
-                    let totalLen = 0;
-                    for (let i = 0; i < n; i++) {
-                        const seg = Math.max(1, Math.hypot(
-                            origCoords[(i + 1) % n][0] - origCoords[i][0],
-                            origCoords[(i + 1) % n][1] - origCoords[i][1]
-                        ));
-                        segLens.push(seg);
-                        totalLen += seg;
+                if (!alreadyMonotonic) {
+                    if (Math.abs(totalTurn - twoPi) > 0.6) {
+                        const segLens = [];
+                        let totalLen = 0;
+                        for (let i = 0; i < n; i++) {
+                            const seg = Math.max(1, Math.hypot(
+                                origCoords[(i + 1) % n][0] - origCoords[i][0],
+                                origCoords[(i + 1) % n][1] - origCoords[i][1]
+                            ));
+                            segLens.push(seg);
+                            totalLen += seg;
+                        }
+                        u = [0.0];
+                        let acc = 0;
+                        for (let i = 0; i < n - 1; i++) {
+                            acc += segLens[i];
+                            u.push(twoPi * (acc / totalLen));
+                        }
                     }
-                    ringAngles = [rawAngles[0]];
-                    let acc = 0;
-                    for (let i = 0; i < n - 1; i++) {
-                        acc += segLens[i];
-                        ringAngles.push(rawAngles[0] + winding * twoPi * (acc / totalLen));
+
+                    const minGap = Math.min((twoPi / n) * 0.35, 0.04);
+                    const z = u.map((val, idx) => val - idx * minGap);
+                    const blocks = [];
+                    for (const val of z) {
+                        blocks.push([val, 1]);
+                        while (blocks.length >= 2) {
+                            const b1 = blocks[blocks.length - 2];
+                            const b2 = blocks[blocks.length - 1];
+                            if ((b1[0] / b1[1]) > (b2[0] / b2[1])) {
+                                blocks.pop();
+                                b1[0] += b2[0];
+                                b1[1] += b2[1];
+                            } else {
+                                break;
+                            }
+                        }
                     }
+                    const zIso = [];
+                    for (const [s, c] of blocks) {
+                        const avg = s / c;
+                        for (let k = 0; k < c; k++) zIso.push(avg);
+                    }
+                    let uMon = zIso.map((val, idx) => val + idx * minGap);
+                    const maxSpan = twoPi - minGap;
+                    const span = uMon[n - 1] - uMon[0];
+                    if (span > maxSpan) {
+                        const floorStep = minGap * 0.85;
+                        const diffs = [];
+                        const slacks = [];
+                        let totalSlack = 0;
+                        for (let i = 0; i < n - 1; i++) {
+                            const d = uMon[i + 1] - uMon[i];
+                            const sl = Math.max(0, d - floorStep);
+                            diffs.push(d);
+                            slacks.push(sl);
+                            totalSlack += sl;
+                        }
+                        const excess = span - maxSpan;
+                        if (totalSlack >= excess && totalSlack > 1e-9) {
+                            const scale = (totalSlack - excess) / totalSlack;
+                            const uScaled = [uMon[0]];
+                            for (let i = 0; i < n - 1; i++) {
+                                const step = diffs[i] > floorStep ? floorStep + slacks[i] * scale : diffs[i];
+                                uScaled.push(uScaled[uScaled.length - 1] + step);
+                            }
+                            uMon = uScaled;
+                        } else {
+                            uMon = Array.from({ length: n }, (_, i) => uMon[0] + maxSpan * (i / Math.max(1, n - 1)));
+                        }
+                    }
+                    const offset = u.reduce((acc, val, i) => acc + (val - uMon[i]), 0) / n;
+                    ringAngles = uMon.map(val => rawAngles[0] + winding * (val + offset));
                 }
 
-                const polyRel = origCoords.map(([x, y]) => [x - cx, y - cy]);
-                const rayPolyR = (dx, dy) => {
-                    for (let i = 0; i < n; i++) {
-                        const [x1, y1] = polyRel[i];
-                        const [x2, y2] = polyRel[(i + 1) % n];
-                        const ex = x2 - x1, ey = y2 - y1;
-                        const det = dx * (-ey) - dy * (-ex);
-                        if (Math.abs(det) < 1e-9) continue;
-                        const t = (x1 * (-ey) - y1 * (-ex)) / det;
-                        const u = (dx * y1 - dy * x1) / det;
-                        if (t > 0 && u >= -1e-6 && u <= 1 + 1e-6) return t;
+                const ringStationIds = new Set();
+                const ringPosById = new Map();
+                const ringDispById = new Map();
+                const rawFieldEntries = [];
+
+                mainStops.forEach((sp, idx) => {
+                    const th = ringAngles[idx];
+                    const ox = origCoords[idx][0], oy = origCoords[idx][1];
+                    const nx = Math.round((cx + radius * Math.cos(th)) * 10) / 10;
+                    const ny = Math.round((cy + radius * Math.sin(th)) * 10) / 10;
+                    ringStationIds.add(Number(sp.station_id));
+                    ringPosById.set(Number(sp.station_id), [nx, ny]);
+                    ringDispById.set(Number(sp.station_id), [nx - ox, ny - oy]);
+                    rawFieldEntries.push([
+                        Math.atan2(oy - cy, ox - cx),
+                        Math.max(1.0, Math.hypot(ox - cx, oy - cy)),
+                        nx - ox,
+                        ny - oy
+                    ]);
+                });
+
+                rawFieldEntries.sort((a, b) => a[0] - b[0]);
+                const mergedField = [];
+                for (let i = 0; i < rawFieldEntries.length;) {
+                    const e0 = rawFieldEntries[i];
+                    let sa = e0[0], sr = e0[1], sdx = e0[2], sdy = e0[3], cnt = 1;
+                    let j = i + 1;
+                    while (j < rawFieldEntries.length && Math.abs(rawFieldEntries[j][0] - e0[0]) < 1e-3) {
+                        sa += rawFieldEntries[j][0];
+                        sr += rawFieldEntries[j][1];
+                        sdx += rawFieldEntries[j][2];
+                        sdy += rawFieldEntries[j][3];
+                        cnt++;
+                        j++;
                     }
-                    return radius;
+                    mergedField.push([sa / cnt, sr / cnt, sdx / cnt, sdy / cnt]);
+                    i = j;
+                }
+                const field = mergedField.length >= 3
+                    ? mergedField.map((curr, idx) => {
+                        const prev = mergedField[(idx - 1 + mergedField.length) % mergedField.length];
+                        const next = mergedField[(idx + 1) % mergedField.length];
+                        return [
+                            curr[0],
+                            0.2 * prev[1] + 0.6 * curr[1] + 0.2 * next[1],
+                            0.2 * prev[2] + 0.6 * curr[2] + 0.2 * next[2],
+                            0.2 * prev[3] + 0.6 * curr[3] + 0.2 * next[3]
+                        ];
+                    })
+                    : mergedField;
+
+                const sampleField = (ang) => {
+                    const k = field.length;
+                    if (k === 0) return [radius, 0, 0];
+                    if (k === 1) return [field[0][1], field[0][2], field[0][3]];
+                    let idxB = 0;
+                    while (idxB < k && field[idxB][0] < ang) idxB++;
+                    let a, b, angA, angB;
+                    if (idxB === 0) {
+                        a = field[k - 1]; b = field[0];
+                        angA = a[0] - twoPi; angB = b[0];
+                    } else if (idxB === k) {
+                        a = field[k - 1]; b = field[0];
+                        angA = a[0]; angB = b[0] + twoPi;
+                    } else {
+                        a = field[idxB - 1]; b = field[idxB];
+                        angA = a[0]; angB = b[0];
+                    }
+                    const sp = angB - angA;
+                    const t = Math.abs(sp) < 1e-9 ? 0 : Math.max(0, Math.min(1, (ang - angA) / sp));
+                    return [
+                        a[1] + t * (b[1] - a[1]),
+                        a[2] + t * (b[2] - a[2]),
+                        a[3] + t * (b[3] - a[3])
+                    ];
                 };
+
+                const clampRel = (nx, ny, rOrig, rPoly) => {
+                    const vx = nx - cx, vy = ny - cy;
+                    const newR = Math.hypot(vx, vy);
+                    if (newR < 1e-6) return [nx, ny];
+                    const ux = vx / newR, uy = vy / newR;
+                    if (rOrig < rPoly - 2.0) {
+                        const maxAllowed = Math.max(innerPreserveR, radius - Math.max(18.0, Math.min(rPoly - rOrig, 48.0)));
+                        if (newR > maxAllowed) return [cx + maxAllowed * ux, cy + maxAllowed * uy];
+                    } else if (rOrig > rPoly + 2.0) {
+                        const minAllowed = radius + Math.max(18.0, Math.min(rOrig - rPoly, 48.0));
+                        if (newR < minAllowed) return [cx + minAllowed * ux, cy + minAllowed * uy];
+                    }
+                    return [nx, ny];
+                };
+
                 const morphPt = (px, py) => {
                     const vx = px - cx, vy = py - cy;
                     const r = Math.hypot(vx, vy);
-                    if (r < 1e-6) return [Math.round(px * 10) / 10, Math.round(py * 10) / 10];
-                    const dx = vx / r, dy = vy / r;
-                    const rPoly = rayPolyR(dx, dy);
-                    const delta = radius - rPoly;
-                    let newR = r;
-                    if (r >= rPoly) newR = r + delta;
-                    else if (r > innerPreserveR) {
-                        const t = (r - innerPreserveR) / Math.max(1, rPoly - innerPreserveR);
-                        const s = t * t * (3 - 2 * t);
-                        newR = r + s * delta;
+                    if (r <= innerPreserveR || r < 1e-6) return [Math.round(px * 10) / 10, Math.round(py * 10) / 10];
+                    const ang = Math.atan2(vy, vx);
+                    const [rPoly, dxRing, dyRing] = sampleField(ang);
+                    let nx, ny;
+                    if (r < rPoly) {
+                        const spanR = Math.max(1.0, rPoly - innerPreserveR);
+                        const t = Math.max(0, Math.min(1, (r - innerPreserveR) / spanR));
+                        const s = t * t * (3.0 - 2.0 * t);
+                        nx = px + s * dxRing;
+                        ny = py + s * dyRing;
+                    } else {
+                        nx = px + dxRing;
+                        ny = py + dyRing;
                     }
-                    return [Math.round((cx + newR * dx) * 10) / 10, Math.round((cy + newR * dy) * 10) / 10];
+                    [nx, ny] = clampRel(nx, ny, r, rPoly);
+                    return [Math.round(nx * 10) / 10, Math.round(ny * 10) / 10];
                 };
 
-                const ringPosById = new Map();
-                mainStops.forEach((sp, idx) => {
-                    const th = ringAngles[idx];
-                    ringPosById.set(sp.station_id, [
-                        Math.round((cx + radius * Math.cos(th)) * 10) / 10,
-                        Math.round((cy + radius * Math.sin(th)) * 10) / 10
-                    ]);
-                });
+                // Acoplamiento de ramales (ramales no-main de Línea A y líneas radiales conectadas)
+                const coupledAcc = new Map();
+                let adaptedBranchesCount = 0;
+                if (morphNeighbors && adaptBranches) {
+                    const hopWeights = { 1: 0.55, 2: 0.28, 3: 0.12 };
+                    for (const otherLn of NetworkStore.lines) {
+                        const branchesMap = new Map();
+                        for (const sp of (otherLn.stops || [])) {
+                            const bKey = sp.branch || "main";
+                            if (!branchesMap.has(bKey)) branchesMap.set(bKey, []);
+                            branchesMap.get(bKey).push(sp);
+                        }
+                        for (const [bKey, chain] of branchesMap.entries()) {
+                            if (otherLn.code === lineCode && bKey === "main") continue;
+                            chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
+                            if (!chain.some(s => ringStationIds.has(Number(s.station_id)))) continue;
+                            adaptedBranchesCount++;
+                            for (let idx = 0; idx < chain.length; idx++) {
+                                const sid = Number(chain[idx].station_id);
+                                if (!ringStationIds.has(sid)) continue;
+                                const [rdx, rdy] = ringDispById.get(sid);
+                                for (const dir of [-1, 1]) {
+                                    for (const hop of [1, 2, 3]) {
+                                        const pos = idx + dir * hop;
+                                        if (pos < 0 || pos >= chain.length) break;
+                                        const nbrId = Number(chain[pos].station_id);
+                                        if (ringStationIds.has(nbrId)) break;
+                                        const nbrSt = NetworkStore.stationsById.get(nbrId);
+                                        if (!nbrSt) break;
+                                        if (Math.hypot(Number(nbrSt.x) - cx, Number(nbrSt.y) - cy) <= innerPreserveR) break;
+                                        const w = hopWeights[hop];
+                                        const prev = coupledAcc.get(nbrId) || [0, 0, 0, hop];
+                                        prev[0] += w * rdx;
+                                        prev[1] += w * rdy;
+                                        prev[2] += w;
+                                        prev[3] = Math.min(prev[3], hop);
+                                        coupledAcc.set(nbrId, prev);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const cleanIncidentWps = (pStart, pEnd, wps) => {
+                    if (!wps || wps.length === 0) return [];
+                    const pts = [pStart];
+                    for (const wp of wps) {
+                        const wx = Number(wp[0]), wy = Number(wp[1]);
+                        if (Math.hypot(wx - pts[pts.length - 1][0], wy - pts[pts.length - 1][1]) >= 12.0 &&
+                            Math.hypot(wx - pEnd[0], wy - pEnd[1]) >= 12.0) {
+                            pts.push([wx, wy]);
+                        }
+                    }
+                    pts.push(pEnd);
+                    if (pts.length <= 2) return [];
+                    const filtered = [pts[0]];
+                    for (let i = 1; i < pts.length - 1; i++) {
+                        const ax = filtered[filtered.length - 1][0], ay = filtered[filtered.length - 1][1];
+                        const bx = pts[i][0], by = pts[i][1];
+                        const cxp = pts[i + 1][0], cyp = pts[i + 1][1];
+                        const v1x = bx - ax, v1y = by - ay;
+                        const v2x = cxp - bx, v2y = cyp - by;
+                        const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
+                        if (l1 < 12.0 || l2 < 12.0) continue;
+                        const cosAng = (v1x * v2x + v1y * v2y) / (l1 * l2);
+                        if (cosAng < -0.7) continue;
+                        filtered.push([bx, by]);
+                    }
+                    return filtered.slice(1).map(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]);
+                };
 
                 const kmPerDegLat = (Math.PI / 180.0) * 6371.0088;
                 const kmPerDegLon = kmPerDegLat * Math.cos(19.420000 * Math.PI / 180.0);
                 let movedCount = 0;
 
                 for (const st of NetworkStore.stations) {
+                    const stId = Number(st.id);
                     const oldX = Number(st.x), oldY = Number(st.y);
                     let nextCoords = null;
-                    if (ringPosById.has(st.id)) nextCoords = ringPosById.get(st.id);
-                    else if (morphNeighbors) nextCoords = morphPt(oldX, oldY);
+                    if (ringPosById.has(stId)) {
+                        nextCoords = ringPosById.get(stId);
+                    } else if (morphNeighbors) {
+                        const [fx, fy] = morphPt(oldX, oldY);
+                        const coupled = coupledAcc.get(stId);
+                        if (coupled && coupled[2] > 0) {
+                            const avgDx = coupled[0] / coupled[2];
+                            const avgDy = coupled[1] / coupled[2];
+                            const blend = coupled[3] <= 1 ? 0.50 : (coupled[3] <= 2 ? 0.28 : 0.14);
+                            let bx = (1.0 - blend) * fx + blend * (oldX + avgDx);
+                            let by = (1.0 - blend) * fy + blend * (oldY + avgDy);
+                            const rOrig = Math.hypot(oldX - cx, oldY - cy);
+                            const [rPoly] = sampleField(Math.atan2(oldY - cy, oldX - cx));
+                            [bx, by] = clampRel(bx, by, rOrig, rPoly);
+                            nextCoords = [Math.round(bx * 10) / 10, Math.round(by * 10) / 10];
+                        } else {
+                            nextCoords = [fx, fy];
+                        }
+                    }
                     if (!nextCoords) continue;
                     const [nx, ny] = nextCoords;
                     if (Math.abs(nx - oldX) >= 0.05 || Math.abs(ny - oldY) >= 0.05) {
@@ -2033,6 +2392,8 @@
                 }
 
                 for (const otherLn of NetworkStore.lines) {
+                    let wpsChanged = false;
+                    const branchesMap = new Map();
                     for (const sp of (otherLn.stops || [])) {
                         const st = NetworkStore.stationsById.get(sp.station_id);
                         if (st) {
@@ -2041,11 +2402,51 @@
                             sp.lat = st.lat;
                             sp.lng = st.lng;
                         }
-                        if (otherLn.code === lineCode && (sp.branch || "main") === "main") {
-                            sp.waypoints = [];
-                        } else if (morphNeighbors && Array.isArray(sp.waypoints) && sp.waypoints.length > 0) {
-                            sp.waypoints = sp.waypoints.map(wp => morphPt(Number(wp[0]), Number(wp[1])));
+                        const bKey = sp.branch || "main";
+                        if (!branchesMap.has(bKey)) branchesMap.set(bKey, []);
+                        branchesMap.get(bKey).push(sp);
+                    }
+                    for (const [bKey, chain] of branchesMap.entries()) {
+                        chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
+                        for (let i = 0; i < chain.length; i++) {
+                            const sp = chain[i];
+                            if (otherLn.code === lineCode && bKey === "main") {
+                                if (Array.isArray(sp.waypoints) && sp.waypoints.length > 0) {
+                                    sp.waypoints = [];
+                                    wpsChanged = true;
+                                }
+                            } else if (morphNeighbors && Array.isArray(sp.waypoints) && sp.waypoints.length > 0) {
+                                let newWps = sp.waypoints.map(wp => morphPt(Number(wp[0]), Number(wp[1])));
+                                if (adaptBranches && i + 1 < chain.length) {
+                                    const nextSp = chain[i + 1];
+                                    if (ringStationIds.has(Number(sp.station_id)) || ringStationIds.has(Number(nextSp.station_id))) {
+                                        newWps = cleanIncidentWps([sp.x, sp.y], [nextSp.x, nextSp.y], newWps);
+                                    }
+                                }
+                                if (JSON.stringify(newWps) !== JSON.stringify(sp.waypoints)) {
+                                    sp.waypoints = newWps;
+                                    wpsChanged = true;
+                                }
+                            }
                         }
+                    }
+                    if (updateStorage && wpsChanged && otherLn.code !== lineCode) {
+                        this.mergeLineEdit(edits, otherLn.code, {
+                            stops: otherLn.stops.map(s => ({ ...s }))
+                        });
+                    }
+                }
+
+                if (morphNeighbors && Array.isArray(NetworkStore.transferCorridors) && NetworkStore.transferCorridors.length > 0) {
+                    let corrChanged = false;
+                    for (const corr of NetworkStore.transferCorridors) {
+                        if (Array.isArray(corr.waypoints) && corr.waypoints.length > 0) {
+                            corr.waypoints = corr.waypoints.map(wp => morphPt(Number(wp[0]), Number(wp[1])));
+                            corrChanged = true;
+                        }
+                    }
+                    if (updateStorage && corrChanged) {
+                        edits.transferCorridors = NetworkStore.transferCorridors.map(c => ({ ...c }));
                     }
                 }
 
@@ -2067,6 +2468,7 @@
                     center: [Math.round(cx * 10) / 10, Math.round(cy * 10) / 10],
                     radius: Math.round(radius * 10) / 10,
                     moved_stations_count: movedCount,
+                    adapted_branches_count: adaptedBranchesCount,
                     order_preserved: true
                 };
             }
@@ -5150,22 +5552,15 @@
             }
             if (pts.length < 6) return null;
 
-            const useDefaultOrigin = String(line.code || "").trim().toUpperCase() === "A";
-            const cx = useDefaultOrigin ? 2120.0 : (pts.reduce((a, p) => a + p[0], 0) / pts.length);
-            const cy = useDefaultOrigin ? 1860.0 : (pts.reduce((a, p) => a + p[1], 0) / pts.length);
-
-            let sumR = 0;
-            const radii = pts.map(([x, y]) => {
-                const r = Math.hypot(x - cx, y - cy);
-                sumR += r;
-                return r;
-            });
-            const avgR = sumR / radii.length;
+            const fit = fitCircleKasa(pts);
+            const cx = fit.cx;
+            const cy = fit.cy;
+            const avgR = fit.R;
             if (avgR < 40) return null;
 
             const tolerance = Math.max(8.0, avgR * 0.04);
-            for (const r of radii) {
-                if (Math.abs(r - avgR) > tolerance) {
+            for (const [x, y] of pts) {
+                if (Math.abs(Math.hypot(x - cx, y - cy) - avgR) > tolerance) {
                     return null;
                 }
             }
@@ -9821,7 +10216,7 @@
 
         async circularizeLine(lineCode) {
             try {
-                const res = await ApiClient.circularizeLine(lineCode, { morph_neighbors: true });
+                const res = await ApiClient.circularizeLine(lineCode, { morph_neighbors: true, adapt_branches: true });
                 if (!res.ok) {
                     showToast(res.error || "No se pudo dar forma circular a la línea");
                     return;
@@ -9833,7 +10228,8 @@
                     GeoMapEngine.renderGeoNetwork();
                 }
                 const msgMode = res.server ? "" : " (guardado localmente)";
-                showToast(`⭕ Línea ${lineCode} en círculo perfecto estilo Moscú (${payload.stops_count || ""} paradas · orden conservado)${msgMode}`);
+                const branchesNote = payload.adapted_branches_count ? ` y ${payload.adapted_branches_count} ramales adaptados` : "";
+                showToast(`⭕ Línea ${lineCode} en círculo perfecto estilo Moscú (${payload.stops_count || ""} paradas · orden conservado${branchesNote})${msgMode}`);
             } catch (err) {
                 console.error(err);
                 showToast("Error al circularizar la línea");

@@ -6,10 +6,16 @@ Verifica:
 3. Ajuste suave de estaciones vecinas preservando el núcleo central (CBD) sin colisiones.
 """
 
+import json
 import math
 import pytest
 from network.models import TransitLine, Station, LineStation
-from network.circular_layout import circularize_circular_line, _smoothstep_radial_morph
+from network.circular_layout import (
+    circularize_circular_line,
+    ensure_line_a_circular_in_db,
+    fit_circle_kasa,
+    _smoothstep_radial_morph,
+)
 
 
 @pytest.mark.unit
@@ -125,3 +131,233 @@ class TestCircularLayout:
         for ls in reloaded:
             r = math.hypot(ls.station.x - 2120.0, ls.station.y - 1860.0)
             assert abs(r - 700.0) <= 0.2
+
+    def test_circularize_offcenter_nonconvex_catalog_line_a_preserves_order_and_center(self, db, monkeypatch, tmp_path):
+        """
+        Reproduce el trazo irregular, descentrado y no convexo de Línea A en catalog_data.py
+        (bolsillo sur Arnau -> Aeropuerto -> Santa Ana y retroceso La Pastora -> Ciudad Azteca).
+        Valida círculo perfecto alrededor del centro real (~6209, 2341), orden exacto y ángulos monótonos.
+        """
+        from network import catalog_data, seed
+
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", tmp_path / "user_network_edits.json")
+
+        la_spec = next(l for l in catalog_data.LINES_CATALOG if l["code"] == "A")
+        anchors = catalog_data.RAW_ANCHORS
+        n = len(la_spec["stations"])
+        pts = [None] * n
+        known = []
+        for idx, st_tuple in enumerate(la_spec["stations"]):
+            if st_tuple[0] in anchors:
+                pts[idx] = anchors[st_tuple[0]]
+                known.append(idx)
+
+        for k_idx in range(len(known)):
+            i1 = known[k_idx]
+            i2 = known[(k_idx + 1) % len(known)]
+            x1, y1 = pts[i1]
+            x2, y2 = pts[i2]
+            steps = (i2 - i1) % n
+            for s in range(1, steps):
+                t = s / steps
+                pts[(i1 + s) % n] = (x1 + t * (x2 - x1), y1 + t * (y2 - y1))
+
+        line_a = TransitLine.objects.create(
+            code="A",
+            name="Línea A (Circuito Periférico)",
+            route_title="Kassiane – Circuito Periférico",
+            color="#0F7173",
+            text_color="#FFFFFF",
+            network_type="metro",
+            line_subtype="alimentadora",
+            is_circular=True,
+        )
+        expected_ids = []
+        for idx, (st_tuple, (px, py)) in enumerate(zip(la_spec["stations"], pts)):
+            st = Station.objects.create(
+                code=f"cat-a-{idx}",
+                name=st_tuple[0],
+                x=round(px, 1),
+                y=round(py, 1),
+                lat=19.42,
+                lng=-99.14,
+            )
+            expected_ids.append(st.id)
+            LineStation.objects.create(line=line_a, station=st, sequence=idx, branch="main")
+
+        res = circularize_circular_line(line_a, morph_neighbors=True, adapt_branches=True, persist=True)
+        cx, cy = res["center"]
+        radius = res["radius"]
+
+        assert res["order_preserved"] is True
+        assert res["stops_count"] == 124
+        # No debe teletransportarse al origen por defecto (2120, 1860)
+        assert math.hypot(cx - 2120.0, cy - 1860.0) > 3000.0
+        assert radius >= 1200.0
+
+        reloaded = list(
+            LineStation.objects.filter(line=line_a, branch="main")
+            .select_related("station")
+            .order_by("sequence")
+        )
+        assert [ls.station_id for ls in reloaded] == expected_ids
+
+        angles = [math.atan2(ls.station.y - cy, ls.station.x - cx) for ls in reloaded]
+        for ls in reloaded:
+            r = math.hypot(ls.station.x - cx, ls.station.y - cy)
+            assert abs(r - radius) <= 0.25
+
+        # Verificar estricta monotonía angular alrededor del círculo sin superposiciones
+        two_pi = 2.0 * math.pi
+        winding_sign = 1 if res["winding"] == "cw" else -1
+        step_deltas = [((angles[(i + 1) % n] - angles[i]) * winding_sign) % two_pi for i in range(n)]
+        assert all(d > 0.005 for d in step_deltas)
+        assert abs(sum(step_deltas) - two_pi) < 1e-2
+
+    def test_circularize_adapts_branches_and_corridors_without_crossings(self, db, monkeypatch, tmp_path):
+        """
+        Verifica adaptación de ramales secundarios de la línea circular, líneas radiales
+        conectadas y pasillos de correspondencia, sin cruzar al interior/exterior ni mover el núcleo.
+        """
+        from network import seed
+
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", tmp_path / "user_network_edits.json")
+
+        cx, cy = 2120.0, 1860.0
+        ring_line = TransitLine.objects.create(
+            code="R",
+            name="Línea Anillo",
+            route_title="Anillo",
+            color="#0F7173",
+            text_color="#FFFFFF",
+            network_type="metro",
+            line_subtype="convencional",
+            is_circular=True,
+        )
+        # Anillo poligonal achatado en el sur (y=2400 en vez de 2860)
+        ring_coords = [
+            (2120.0, 860.0),
+            (2980.0, 1260.0),
+            (3120.0, 1860.0),
+            (2700.0, 2380.0),
+            (2120.0, 2320.0),
+            (1540.0, 2380.0),
+            (1120.0, 1860.0),
+            (1260.0, 1260.0),
+        ]
+        ring_stations = []
+        for idx, (x, y) in enumerate(ring_coords):
+            st = Station.objects.create(code=f"ring-{idx}", name=f"Ring {idx}", x=x, y=y, lat=19.42, lng=-99.14)
+            ring_stations.append(st)
+            LineStation.objects.create(line=ring_line, station=st, sequence=idx, branch="main")
+
+        # Ramal secundario saliendo al exterior desde el nodo sur (idx 4: 2120, 2320)
+        br_ext1 = Station.objects.create(code="br-ext-1", name="Ramal Ext 1", x=2120.0, y=2520.0, lat=19.41, lng=-99.14)
+        br_ext2 = Station.objects.create(code="br-ext-2", name="Ramal Ext 2", x=2120.0, y=2760.0, lat=19.40, lng=-99.14)
+        LineStation.objects.create(line=ring_line, station=ring_stations[4], sequence=0, branch="ramal-sur", waypoints=[[2120.0, 2420.0]])
+        LineStation.objects.create(line=ring_line, station=br_ext1, sequence=1, branch="ramal-sur")
+        LineStation.objects.create(line=ring_line, station=br_ext2, sequence=2, branch="ramal-sur")
+
+        # Línea radial conectando núcleo CBD -> corona interior -> nodo sur del anillo
+        rad_line = TransitLine.objects.create(
+            code="RAD",
+            name="Línea Radial",
+            route_title="Centro – Sur",
+            color="#D9232E",
+            text_color="#FFFFFF",
+            network_type="metro",
+            line_subtype="convencional",
+        )
+        cbd_st = Station.objects.create(code="rad-cbd", name="Núcleo CBD", x=2120.0, y=1950.0, lat=19.42, lng=-99.14)
+        mid_st = Station.objects.create(code="rad-mid", name="Corona Sur", x=2120.0, y=2260.0, lat=19.415, lng=-99.14)
+        LineStation.objects.create(line=rad_line, station=cbd_st, sequence=0, branch="main")
+        LineStation.objects.create(line=rad_line, station=mid_st, sequence=1, branch="main", waypoints=[[2120.0, 2290.0]])
+        LineStation.objects.create(line=rad_line, station=ring_stations[4], sequence=2, branch="main")
+
+        seed.set_cached_transfer_corridors([
+            {"id": "corr-1", "from_station_id": mid_st.id, "to_station_id": br_ext1.id, "waypoints": [[2120.0, 2400.0]]}
+        ])
+
+        res = circularize_circular_line(
+            ring_line,
+            target_radius=1000.0,
+            center=(cx, cy),
+            inner_preserve_radius=500.0,
+            morph_neighbors=True,
+            adapt_branches=True,
+            persist=True,
+        )
+        assert res["adapted_branches_count"] >= 2
+        assert LineStation.objects.filter(line=ring_line, branch="ramal-sur").count() == 3
+        assert LineStation.objects.filter(line=rad_line, branch="main").count() == 3
+
+        cbd_st.refresh_from_db()
+        mid_st.refresh_from_db()
+        br_ext1.refresh_from_db()
+        br_ext2.refresh_from_db()
+
+        # Núcleo intacto
+        assert (cbd_st.x, cbd_st.y) == (2120.0, 1950.0)
+        # Estación interior permanece estrictamente dentro del anillo (R=1000)
+        assert math.hypot(mid_st.x - cx, mid_st.y - cy) < 1000.0
+        # Estaciones del ramal exterior permanecen estrictamente fuera del anillo (R=1000)
+        assert math.hypot(br_ext1.x - cx, br_ext1.y - cy) > 1000.0
+        assert math.hypot(br_ext2.x - cx, br_ext2.y - cy) > 1000.0
+
+        updated_corrs = seed.get_cached_transfer_corridors()
+        assert updated_corrs[0]["waypoints"] != [[2120.0, 2400.0]]
+        seed.set_cached_transfer_corridors([])
+
+    def test_ensure_line_a_circular_in_db_is_idempotent(self, db, monkeypatch, tmp_path):
+        """Auto-circulariza una BD existente con Línea A poligonal una sola vez y respeta ediciones manuales posteriores."""
+        from network import seed
+
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", tmp_path / "user_network_edits.json")
+
+        line_a = TransitLine.objects.create(
+            code="A",
+            name="Línea A (Circuito Periférico)",
+            route_title="Circuito",
+            color="#0F7173",
+            text_color="#FFFFFF",
+            network_type="metro",
+            line_subtype="alimentadora",
+            is_circular=True,
+        )
+        cx, cy = 4000.0, 3000.0
+        n = 12
+        stops_st = []
+        for idx in range(n):
+            ang = (2.0 * math.pi * idx) / n
+            r = 900.0 if idx % 2 == 0 else 1250.0
+            st = Station.objects.create(
+                code=f"auto-a-{idx}",
+                name=f"Auto A {idx}",
+                x=round(cx + r * math.cos(ang), 1),
+                y=round(cy + r * math.sin(ang), 1),
+                lat=19.42,
+                lng=-99.14,
+            )
+            stops_st.append(st)
+            LineStation.objects.create(line=line_a, station=st, sequence=idx, branch="main")
+
+        first_res = ensure_line_a_circular_in_db(persist=True)
+        assert first_res is not None
+        assert first_res["stops_count"] == n
+
+        line_a.refresh_from_db()
+        assert (line_a.custom_geometry or {}).get("line_a_auto_circularized_v2") is True
+        coords_after = [(st.x, st.y) for st in Station.objects.filter(id__in=[s.id for s in stops_st]).order_by("id")]
+        fit_cx, fit_cy, fit_r = fit_circle_kasa(coords_after)
+        assert all(abs(math.hypot(x - fit_cx, y - fit_cy) - fit_r) <= 0.3 for x, y in coords_after)
+
+        # Simular edición manual posterior y confirmar que ensure_line_a_circular_in_db no la sobrescribe
+        edited_st = stops_st[0]
+        edited_st.refresh_from_db()
+        edited_st.x += 45.0
+        edited_st.save()
+
+        second_res = ensure_line_a_circular_in_db(persist=True)
+        assert second_res is None
+        edited_st.refresh_from_db()
+        assert abs(edited_st.x - (coords_after[0][0] + 45.0)) < 0.1

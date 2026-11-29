@@ -208,7 +208,16 @@ def api_network_data(request):
         for o in CityOutline.objects.all()
     ]
 
-    lines_qs = TransitLine.objects.prefetch_related("line_stations__station", "alerts").all()
+    lines_qs = list(TransitLine.objects.prefetch_related("line_stations__station", "alerts").all())
+    line_a_obj = next((l for l in lines_qs if l.code == "A"), None)
+    if line_a_obj is not None and not (isinstance(line_a_obj.custom_geometry, dict) and line_a_obj.custom_geometry.get("line_a_auto_circularized_v2") is True):
+        try:
+            from .circular_layout import ensure_line_a_circular_in_db
+            ensure_line_a_circular_in_db(persist=True)
+            lines_qs = list(TransitLine.objects.prefetch_related("line_stations__station", "alerts").all())
+        except Exception:
+            pass
+
     ridership_summary = get_network_ridership_summary(lines_qs)
     stations_qs = Station.objects.all()
 
@@ -3250,6 +3259,7 @@ def api_circularize_line(request, line_code):
             return JsonResponse({"error": "target_radius inválido."}, status=400)
 
     morph_neighbors = bool(payload.get("morph_neighbors", True))
+    adapt_branches = bool(payload.get("adapt_branches", True))
     center_param = payload.get("center")
     center_tuple = None
     if isinstance(center_param, (list, tuple)) and len(center_param) >= 2:
@@ -3264,6 +3274,7 @@ def api_circularize_line(request, line_code):
             target_radius=target_radius,
             center=center_tuple,
             morph_neighbors=morph_neighbors,
+            adapt_branches=adapt_branches,
             persist=True,
             mark_custom_modified=True,
         )

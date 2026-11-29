@@ -810,4 +810,30 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
             assert.ok(Math.abs(r - 1100.0) <= 0.25, `Estación ${st.name} fuera de círculo: r=${r}`);
         }
     });
+
+    it("cartografia/red_metro.json tiene Línea A circular perfecta y app.js usa ajuste Kåsa sin hardcodeo de origen", async () => {
+        const fs = await import("node:fs");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const redMetro = JSON.parse(fs.readFileSync(new URL("../cartografia/red_metro.json", import.meta.url), "utf8"));
+
+        assert.ok(appCode.includes("function fitCircleKasa"));
+        assert.ok(appCode.includes("autoCircularizeLineAIfNeeded"));
+
+        const detIdx = appCode.indexOf("detectCircularRingGeometry(line, stops)");
+        assert.ok(detIdx > -1);
+        const detSlice = appCode.slice(detIdx, detIdx + 1200);
+        assert.ok(detSlice.includes("fitCircleKasa(pts)"));
+        assert.equal(detSlice.includes("useDefaultOrigin"), false);
+
+        const lineaA = redMetro.lineas.find(l => l.codigo === "A" || l.id === "linea-a");
+        assert.ok(lineaA);
+        assert.equal(lineaA.estaciones.length, 124);
+        const estMap = new Map(redMetro.estaciones.map(e => [e.id, e]));
+        for (const eid of lineaA.estaciones) {
+            const est = estMap.get(eid);
+            assert.ok(est, `Falta estación ${eid}`);
+            const r = Math.hypot(est.coordenadas.x - 2120.0, est.coordenadas.y - 1860.0);
+            assert.ok(Math.abs(r - 1100.0) <= 0.25, `Estación ${est.nombre} fuera de círculo en red_metro.json: r=${r}`);
+        }
+    });
 });

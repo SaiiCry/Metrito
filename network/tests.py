@@ -325,3 +325,47 @@ class SMyTNetworkTestCase(TestCase):
         # 4. Verificar que sigan existiendo intactas
         self.assertTrue(Station.objects.filter(code="estacion-persist-test").exists())
         self.assertTrue(TransitLine.objects.filter(code="24").exists())
+
+    def test_line_infrastructure_segment_editor_and_max_10_transitions(self):
+        """6. Editor de tramos constructivos: asigna método por rango, unifica y bloquea >10 cambios por línea."""
+        # Unificar Línea 1 a subterráneo para arrancar en 0 cambios
+        resp_unify = self.client.post(
+            "/api/lines/1/infrastructure/",
+            data=json.dumps({"infrastructure": "subterraneo", "whole_line": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp_unify.status_code, 200)
+        self.assertEqual(resp_unify.json()["transitions_count"], 0)
+
+        # Alternar tramos separados para generar exactamente 10 cambios (5 bandas de superficial en índices pares: 2, 4, 6, 8, 10)
+        for idx in (2, 4, 6, 8, 10):
+            resp_seg = self.client.post(
+                "/api/lines/1/infrastructure/",
+                data=json.dumps({"from_index": idx, "to_index": idx + 1, "infrastructure": "superficial"}),
+                content_type="application/json",
+            )
+            self.assertEqual(resp_seg.status_code, 200, resp_seg.content.decode("utf-8"))
+
+        # Verificar que ya alcanzó exactamente 10 cambios y persiste en DB
+        line_1 = TransitLine.objects.get(code="1")
+        ls_idx2 = LineStation.objects.filter(line=line_1, branch="main").order_by("sequence")[2]
+        self.assertEqual(ls_idx2.segment_infrastructure, "superficial")
+        self.assertEqual(ls_idx2.depth_meters, 0.0)
+
+        # Intentar crear un 6to tramo aislado (generaría 12 cambios > 10) -> debe ser rechazado con 400
+        resp_exceed = self.client.post(
+            "/api/lines/1/infrastructure/",
+            data=json.dumps({"from_index": 12, "to_index": 13, "infrastructure": "elevado"}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp_exceed.status_code, 400)
+        self.assertIn("10", resp_exceed.json()["error"])
+
+        # Volver a unificar a túnel profundo debe permitirse y regresar a 0 cambios
+        resp_reset = self.client.post(
+            "/api/lines/1/infrastructure/",
+            data=json.dumps({"infrastructure": "tunel_profundo", "whole_line": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(resp_reset.status_code, 200)
+        self.assertEqual(resp_reset.json()["transitions_count"], 0)

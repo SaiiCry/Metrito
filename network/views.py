@@ -1074,6 +1074,231 @@ def api_update_line_route(request, line_code):
     )
 
 
+MAX_INFRA_TRANSITIONS_PER_LINE = 10
+VALID_INFRA_METHODS = ("superficial", "subterraneo", "tunel_profundo", "elevado")
+INFRA_DEFAULT_DEPTHS = {
+    "superficial": 0.0,
+    "subterraneo": -12.0,
+    "tunel_profundo": -35.0,
+    "elevado": 9.5,
+}
+
+
+def count_line_infra_transitions(line_stops_by_branch, is_circular=False):
+    """
+    Cuenta cuántos cambios de método constructivo existen entre tramos consecutivos de una línea.
+    """
+    total = 0
+    for branch_name, stops in line_stops_by_branch.items():
+        n = len(stops)
+        if n < 2:
+            continue
+        is_circ = bool(is_circular and branch_name == "main")
+        limit = n if is_circ else (n - 1)
+        infras = [
+            (s.segment_infrastructure if hasattr(s, "segment_infrastructure") else s.get("segment_infrastructure"))
+            or "subterraneo"
+            for s in stops[:limit]
+        ]
+        for i in range(len(infras) - 1):
+            if infras[i] != infras[i + 1]:
+                total += 1
+        if is_circ and len(infras) > 1 and infras[-1] != infras[0]:
+            total += 1
+    return total
+
+
+def compute_branch_infra_stretches(stops, is_circular=False, branch_name="main"):
+    """
+    Agrupa tramos contiguos que comparten el mismo método constructivo.
+    """
+    n = len(stops)
+    if n < 2:
+        return []
+    is_circ = bool(is_circular and branch_name == "main")
+    limit = n if is_circ else (n - 1)
+    stretches = []
+    cur = None
+    for i in range(limit):
+        s1 = stops[i]
+        s2 = stops[(i + 1) % n]
+        method = (
+            s1.segment_infrastructure if hasattr(s1, "segment_infrastructure") else s1.get("segment_infrastructure")
+        ) or "subterraneo"
+        name1 = s1.station.name if hasattr(s1, "station") else s1.get("station_name", "")
+        name2 = s2.station.name if hasattr(s2, "station") else s2.get("station_name", "")
+        if cur is not None and cur["infrastructure"] == method:
+            cur["end_index"] = (i + 1) % n if is_circ and i == limit - 1 else (i + 1)
+            cur["to_station_name"] = name2
+            cur["segment_count"] += 1
+        else:
+            if cur is not None:
+                stretches.append(cur)
+            cur = {
+                "start_index": i,
+                "end_index": (i + 1) % n if is_circ and i == limit - 1 else (i + 1),
+                "from_station_name": name1,
+                "to_station_name": name2,
+                "infrastructure": method,
+                "segment_count": 1,
+            }
+    if cur is not None:
+        stretches.append(cur)
+    return stretches
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def api_update_line_infrastructure(request, line_code):
+    """
+    Actualiza el método constructivo (superficial, túnel profundo, subterráneo o viaducto elevado)
+    de un rango de estaciones dentro de una línea, validando el límite de 10 cambios por línea.
+    """
+    line = get_object_or_404(TransitLine, code=line_code)
+    try:
+        payload = json.loads(request.body.decode("utf-8"))
+    except json.JSONDecodeError:
+        return JsonResponse({"ok": False, "error": "JSON inválido"}, status=400)
+
+    infrastructure = str(payload.get("infrastructure") or "").strip()
+    if infrastructure not in VALID_INFRA_METHODS:
+        return JsonResponse(
+            {"ok": False, "error": f"Método constructivo inválido: '{infrastructure}'."},
+            status=400,
+        )
+
+    branch_name = str(payload.get("branch") or "main").strip() or "main"
+    all_stops = list(
+        LineStation.objects.filter(line=line).select_related("station").order_by("branch", "sequence", "id")
+    )
+    branches = {}
+    for ls in all_stops:
+        branches.setdefault(ls.branch or "main", []).append(ls)
+
+    b_stops = branches.get(branch_name)
+    if not b_stops or len(b_stops) < 2:
+        return JsonResponse(
+            {"ok": False, "error": f"La rama '{branch_name}' de Línea {line.code} requiere al menos 2 paradas."},
+            status=400,
+        )
+
+    n = len(b_stops)
+    whole_line = bool(payload.get("whole_line"))
+    if whole_line:
+        lo, hi = 0, n - 1
+    else:
+        i1 = payload.get("from_index")
+        i2 = payload.get("to_index")
+        if i1 is None and payload.get("from_station_id") is not None:
+            fid = int(payload["from_station_id"])
+            i1 = next((idx for idx, ls in enumerate(b_stops) if ls.station_id == fid), None)
+        if i2 is None and payload.get("to_station_id") is not None:
+            tid = int(payload["to_station_id"])
+            i2 = next((idx for idx, ls in enumerate(b_stops) if ls.station_id == tid), None)
+        if i1 is None or i2 is None:
+            return JsonResponse({"ok": False, "error": "Debes indicar estación de inicio y término válidas."}, status=400)
+        try:
+            i1_int, i2_int = int(i1), int(i2)
+        except (TypeError, ValueError):
+            return JsonResponse({"ok": False, "error": "Índices de estación inválidos."}, status=400)
+        lo, hi = min(i1_int, i2_int), max(i1_int, i2_int)
+        if lo < 0 or hi >= n or lo >= hi:
+            return JsonResponse(
+                {"ok": False, "error": "Selecciona dos estaciones distintas en orden dentro de la línea."},
+                status=400,
+            )
+
+    current_transitions = count_line_infra_transitions(branches, is_circular=line.is_circular)
+
+    if whole_line:
+        seg_indices = list(range(n))
+    else:
+        seg_indices = list(range(lo, hi))
+        if not (line.is_circular and branch_name == "main") and hi == n - 1:
+            seg_indices.append(hi)
+
+    seg_set = set(seg_indices)
+    simulated_branches = {}
+    for b_key, sps in branches.items():
+        if b_key != branch_name:
+            simulated_branches[b_key] = sps
+        else:
+            simulated_branches[b_key] = [
+                {
+                    "segment_infrastructure": (
+                        infrastructure if idx in seg_set else (ls.segment_infrastructure or "subterraneo")
+                    )
+                }
+                for idx, ls in enumerate(sps)
+            ]
+
+    next_transitions = count_line_infra_transitions(simulated_branches, is_circular=line.is_circular)
+    if next_transitions > MAX_INFRA_TRANSITIONS_PER_LINE and not (
+        current_transitions > MAX_INFRA_TRANSITIONS_PER_LINE and next_transitions <= current_transitions
+    ):
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": (
+                    f"Límite excedido: máximo {MAX_INFRA_TRANSITIONS_PER_LINE} cambios de método por línea "
+                    f"(esta selección generaría {next_transitions})."
+                ),
+                "transitions_count": next_transitions,
+                "max_transitions": MAX_INFRA_TRANSITIONS_PER_LINE,
+            },
+            status=400,
+        )
+
+    target_depth = INFRA_DEFAULT_DEPTHS[infrastructure]
+    updated_rows = []
+    affected_station_ids = set()
+    for idx in sorted(seg_set):
+        ls = b_stops[idx]
+        ls.segment_infrastructure = infrastructure
+        ls.depth_meters = target_depth
+        updated_rows.append(ls)
+        affected_station_ids.add(ls.station_id)
+    if not whole_line and hi < n:
+        # Incluir estación final del rango si es exclusiva para mantener coherencia visual si corresponde
+        pass
+
+    with transaction.atomic():
+        if updated_rows:
+            LineStation.objects.bulk_update(updated_rows, ["segment_infrastructure", "depth_meters"])
+
+        shared_ids = set(
+            LineStation.objects.filter(station_id__in=affected_station_ids)
+            .exclude(line=line)
+            .values_list("station_id", flat=True)
+        )
+        exclusive_ids = affected_station_ids - shared_ids
+        if exclusive_ids:
+            Station.objects.filter(id__in=exclusive_ids).update(
+                infrastructure_type=infrastructure,
+                depth_meters=target_depth,
+                is_custom_modified=True,
+            )
+
+        line.is_custom_modified = True
+        line.save(update_fields=["is_custom_modified"])
+
+    export_user_network_layer()
+    stretches = compute_branch_infra_stretches(b_stops, is_circular=line.is_circular, branch_name=branch_name)
+
+    return JsonResponse(
+        {
+            "ok": True,
+            "line_code": line.code,
+            "branch": branch_name,
+            "infrastructure": infrastructure,
+            "updated_segments": len(range(lo, hi)) if not whole_line else (n if line.is_circular else n - 1),
+            "transitions_count": next_transitions,
+            "max_transitions": MAX_INFRA_TRANSITIONS_PER_LINE,
+            "stretches": stretches,
+        }
+    )
+
+
 @csrf_exempt
 @require_http_methods(["POST"])
 def api_update_city_outline(request, outline_id):

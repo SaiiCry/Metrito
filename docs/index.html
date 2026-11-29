@@ -670,6 +670,100 @@
                 <div id="trainInspectorContent" class="inspector-content hidden">
                     <!-- Poblado dinámicamente al hacer clic en un tren -->
                 </div>
+
+                <!-- Editor de Tramos Constructivos por Línea (Inspector / Plano) -->
+                <section id="lineInfraSegmentsEditorCard" class="infra-segments-editor-card" aria-label="Editor de métodos constructivos por tramo">
+                    <div class="infra-ed-header">
+                        <div>
+                            <span class="section-eyebrow">EDITOR DE TRAMOS · MÉTODO CONSTRUCTIVO</span>
+                            <h4 class="infra-ed-title">Subterráneo, Túnel Profundo, Superficial o Elevado</h4>
+                        </div>
+                        <span id="infraSegTransitionsBadge" class="infra-limit-pill ok tabular" title="Cambios de método constructivo utilizados respecto al límite por línea">
+                            Cambios: 0 / 10
+                        </span>
+                    </div>
+
+                    <div class="infra-ed-grid-2">
+                        <div class="form-group">
+                            <label for="infraSegLineSelect">Línea</label>
+                            <select id="infraSegLineSelect" class="form-control"></select>
+                        </div>
+                        <div class="form-group hidden" id="infraSegBranchGroup">
+                            <label for="infraSegBranchSelect">Rama / Ramal</label>
+                            <select id="infraSegBranchSelect" class="form-control"></select>
+                        </div>
+                    </div>
+
+                    <div class="infra-ed-grid-2">
+                        <div class="form-group">
+                            <label for="infraSegFromSelect">Desde estación</label>
+                            <select id="infraSegFromSelect" class="form-control"></select>
+                        </div>
+                        <div class="form-group">
+                            <label for="infraSegToSelect">Hasta estación</label>
+                            <select id="infraSegToSelect" class="form-control"></select>
+                        </div>
+                    </div>
+                    <div class="infra-range-summary tabular" id="infraSegRangeSummary">
+                        Selecciona rango de estaciones y método constructivo.
+                    </div>
+
+                    <div class="form-group" style="margin-top:6px;">
+                        <label for="infraSegMethodSelect">Método constructivo del tramo</label>
+                        <select id="infraSegMethodSelect" class="form-control" style="display:none;">
+                            <option value="superficial">Superficial (0 m)</option>
+                            <option value="subterraneo" selected>Subterráneo (-12 m)</option>
+                            <option value="tunel_profundo">Túnel Profundo (-35 m)</option>
+                            <option value="elevado">Viaducto Elevado (+9,5 m)</option>
+                        </select>
+                        <div class="infra-method-pills" id="infraSegMethodPills" role="group" aria-label="Método constructivo">
+                            <button type="button" class="infra-method-pill" data-method="superficial">
+                                <span class="method-dot" style="background:#22c55e;"></span>
+                                <span>Superficial</span>
+                                <small>0 m</small>
+                            </button>
+                            <button type="button" class="infra-method-pill active" data-method="subterraneo">
+                                <span class="method-dot" style="background:#3b82f6;"></span>
+                                <span>Subterráneo</span>
+                                <small>-12 m</small>
+                            </button>
+                            <button type="button" class="infra-method-pill" data-method="tunel_profundo">
+                                <span class="method-dot" style="background:#8b5cf6;"></span>
+                                <span>Túnel Profundo</span>
+                                <small>-35 m</small>
+                            </button>
+                            <button type="button" class="infra-method-pill" data-method="elevado">
+                                <span class="method-dot" style="background:#f59e0b;"></span>
+                                <span>Viaducto Elevado</span>
+                                <small>+9,5 m</small>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="infraSegPreviewStatus" class="infra-preview-box">
+                        Vista previa: sin cambios pendientes.
+                    </div>
+
+                    <div class="infra-ed-actions">
+                        <button type="button" class="btn-primary btn-xs" id="btnApplyInfraSegmentRange">
+                            Aplicar método al tramo
+                        </button>
+                        <button type="button" class="btn-secondary btn-xs" id="btnApplyInfraWholeLine" title="Aplicar este método a toda la rama para reiniciar transiciones a 0/10">
+                            Unificar línea
+                        </button>
+                        <button type="button" class="btn-secondary btn-xs" id="btnToggleInfraColorQuick" title="Alternar visualización de colores por método constructivo">
+                            🎨 Ver Ingeniería
+                        </button>
+                    </div>
+
+                    <div class="infra-comp-section">
+                        <div class="infra-comp-header">
+                            <span class="section-eyebrow">COMPOSICIÓN Y TRAMOS ACTUALES</span>
+                        </div>
+                        <div class="infra-comp-bar" id="infraSegCompositionBar" aria-hidden="true"></div>
+                        <div class="infra-stretches-list" id="infraSegStretchesList"></div>
+                    </div>
+                </section>
             </div>
 
             <!-- TAB 3: Demanda Metropolitana (35M hab.), Cobertura y Despacho de Flota -->

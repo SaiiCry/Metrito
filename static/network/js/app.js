@@ -1195,6 +1195,10 @@
             return this.post(`/api/lines/${encodeURIComponent(lineCode)}/circularize/`, payload);
         },
 
+        async updateLineInfrastructure(lineCode, payload) {
+            return this.post(`/api/lines/${encodeURIComponent(lineCode)}/infrastructure/`, payload);
+        },
+
         async createTransferCorridor(payload) {
             return this.post("/api/corridors/create/", payload);
         },
@@ -1895,6 +1899,124 @@
                     }
                     return { ok: true, server: false, line_code: lineCode };
                 }
+            }
+
+            // F2) Actualizar método constructivo por rango de estaciones (máximo 10 cambios por línea)
+            if (endpoint.includes("/lines/") && endpoint.includes("/infrastructure/")) {
+                const match = endpoint.match(/\/lines\/([^/]+)\/infrastructure\//);
+                const lineCode = match ? decodeURIComponent(match[1]) : "";
+                const ln = NetworkStore.linesByCode.get(lineCode);
+                if (!ln) return { ok: false, error: `Línea '${lineCode}' no encontrada` };
+
+                const infrastructure = String(payload?.infrastructure || "").trim();
+                if (!INFRA_DEFAULT_DEPTHS.hasOwnProperty(infrastructure)) {
+                    return { ok: false, error: `Método constructivo inválido: '${infrastructure}'.` };
+                }
+
+                const branchName = String(payload?.branch || "main").trim() || "main";
+                const bStops = (ln.stops || []).filter(s => (s.branch || "main") === branchName);
+                const n = bStops.length;
+                if (n < 2) {
+                    return { ok: false, error: `La rama '${branchName}' de Línea ${ln.code} requiere al menos 2 paradas.` };
+                }
+
+                const wholeLine = Boolean(payload?.whole_line);
+                let lo = 0, hi = n - 1;
+                if (!wholeLine) {
+                    let i1 = payload?.from_index != null ? Number(payload.from_index) : null;
+                    let i2 = payload?.to_index != null ? Number(payload.to_index) : null;
+                    if (i1 === null && payload?.from_station_id != null) {
+                        const fid = String(normStationId(payload.from_station_id));
+                        i1 = bStops.findIndex(s => String(normStationId(s.station_id)) === fid);
+                    }
+                    if (i2 === null && payload?.to_station_id != null) {
+                        const tid = String(normStationId(payload.to_station_id));
+                        i2 = bStops.findIndex(s => String(normStationId(s.station_id)) === tid);
+                    }
+                    if (!Number.isInteger(i1) || !Number.isInteger(i2) || i1 < 0 || i2 < 0 || i1 >= n || i2 >= n || i1 === i2) {
+                        return { ok: false, error: "Selecciona dos estaciones distintas dentro de la línea." };
+                    }
+                    lo = Math.min(i1, i2);
+                    hi = Math.max(i1, i2);
+                }
+
+                const isCirc = Boolean(ln.is_circular && branchName === "main");
+                const segSet = new Set();
+                if (wholeLine) {
+                    for (let idx = 0; idx < n; idx++) segSet.add(idx);
+                } else {
+                    for (let idx = lo; idx < hi; idx++) segSet.add(idx);
+                    if (!isCirc && hi === n - 1) segSet.add(hi);
+                }
+
+                const currentTransitions = countLineInfraTransitions(ln);
+                const limit = isCirc ? n : (n - 1);
+                const simInfras = [];
+                for (let idx = 0; idx < limit; idx++) {
+                    simInfras.push(segSet.has(idx) ? infrastructure : (bStops[idx].segment_infrastructure || "subterraneo"));
+                }
+                const nextTransitions = countLineInfraTransitions(ln, branchName, simInfras);
+                if (nextTransitions > MAX_INFRA_TRANSITIONS_PER_LINE && !(currentTransitions > MAX_INFRA_TRANSITIONS_PER_LINE && nextTransitions <= currentTransitions)) {
+                    return {
+                        ok: false,
+                        error: `Límite excedido: máximo ${MAX_INFRA_TRANSITIONS_PER_LINE} cambios de método por línea (esta selección generaría ${nextTransitions}).`,
+                        transitions_count: nextTransitions,
+                        max_transitions: MAX_INFRA_TRANSITIONS_PER_LINE
+                    };
+                }
+
+                const targetDepth = INFRA_DEFAULT_DEPTHS[infrastructure];
+                const affectedStationIds = new Set();
+                for (const idx of segSet) {
+                    const sp = bStops[idx];
+                    sp.segment_infrastructure = infrastructure;
+                    sp.depth_meters = targetDepth;
+                    affectedStationIds.add(String(normStationId(sp.station_id)));
+                }
+                ln.is_custom_modified = true;
+
+                // Actualizar estaciones exclusivas de esta línea
+                const otherLineStationIds = new Set();
+                for (const otherLn of (NetworkStore.lines || [])) {
+                    if (otherLn.code === ln.code) continue;
+                    for (const osp of (otherLn.stops || [])) {
+                        otherLineStationIds.add(String(normStationId(osp.station_id)));
+                    }
+                }
+                for (const stIdStr of affectedStationIds) {
+                    if (otherLineStationIds.has(stIdStr)) continue;
+                    const stObj = NetworkStore.stationsById.get(normStationId(stIdStr));
+                    if (stObj) {
+                        stObj.infrastructure_type = infrastructure;
+                        stObj.infrastructure_label = INFRA_NAMES[infrastructure] || stObj.infrastructure_label;
+                        stObj.depth_meters = targetDepth;
+                        stObj.is_custom_modified = true;
+                        if (updateStorage) {
+                            if (!edits.stations[stObj.id]) edits.stations[stObj.id] = {};
+                            Object.assign(edits.stations[stObj.id], {
+                                infrastructure_type: infrastructure,
+                                depth_meters: targetDepth,
+                                is_custom_modified: true
+                            });
+                        }
+                    }
+                }
+
+                if (updateStorage) {
+                    this.mergeLineEdit(edits, ln.code, { stops: ln.stops });
+                    this.saveStoredEdits(edits);
+                }
+
+                return {
+                    ok: true,
+                    server: false,
+                    line_code: ln.code,
+                    branch: branchName,
+                    infrastructure,
+                    transitions_count: nextTransitions,
+                    max_transitions: MAX_INFRA_TRANSITIONS_PER_LINE,
+                    stretches: computeLineInfraStretches(ln, branchName)
+                };
             }
 
             // G) Actualizar waypoints de tramo
@@ -4553,6 +4675,84 @@
         }
     };
 
+    const MAX_INFRA_TRANSITIONS_PER_LINE = 10;
+    const INFRA_DEFAULT_DEPTHS = {
+        superficial: 0.0,
+        subterraneo: -12.0,
+        tunel_profundo: -35.0,
+        elevado: 9.5
+    };
+
+    function countLineInfraTransitions(line, overrideBranch = null, overrideInfras = null) {
+        if (!line || !Array.isArray(line.stops)) return 0;
+        const branches = new Map();
+        for (const s of line.stops) {
+            const b = s.branch || "main";
+            if (!branches.has(b)) branches.set(b, []);
+            branches.get(b).push(s);
+        }
+        let total = 0;
+        for (const [bName, bStops] of branches.entries()) {
+            const n = bStops.length;
+            if (n < 2) continue;
+            const isCirc = Boolean(line.is_circular && bName === "main");
+            const limit = isCirc ? n : (n - 1);
+            const infras = [];
+            for (let i = 0; i < limit; i++) {
+                const val = (overrideBranch === bName && Array.isArray(overrideInfras) && overrideInfras[i] != null)
+                    ? overrideInfras[i]
+                    : (bStops[i].segment_infrastructure || "subterraneo");
+                infras.push(val);
+            }
+            for (let i = 0; i < infras.length - 1; i++) {
+                if (infras[i] !== infras[i + 1]) total++;
+            }
+            if (isCirc && infras.length > 1 && infras[infras.length - 1] !== infras[0]) {
+                total++;
+            }
+        }
+        return total;
+    }
+
+    function computeLineInfraStretches(line, branchName = "main") {
+        if (!line || !Array.isArray(line.stops)) return [];
+        const bStops = line.stops.filter(s => (s.branch || "main") === branchName);
+        const n = bStops.length;
+        if (n < 2) return [];
+        const isCirc = Boolean(line.is_circular && branchName === "main");
+        const limit = isCirc ? n : (n - 1);
+        const stretches = [];
+        let cur = null;
+        for (let i = 0; i < limit; i++) {
+            const s1 = bStops[i];
+            const s2 = bStops[(i + 1) % n];
+            const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id)) || s1;
+            const st2 = NetworkStore.stationsById.get(normStationId(s2.station_id)) || s2;
+            const method = s1.segment_infrastructure || "subterraneo";
+            const name1 = st1.name || s1.station_name || `#${s1.station_id}`;
+            const name2 = st2.name || s2.station_name || `#${s2.station_id}`;
+            if (cur && cur.infrastructure === method) {
+                cur.endIndex = (isCirc && i === limit - 1) ? 0 : (i + 1);
+                cur.toIndex = i + 1;
+                cur.toStationName = name2;
+                cur.segmentCount += 1;
+            } else {
+                if (cur) stretches.push(cur);
+                cur = {
+                    startIndex: i,
+                    endIndex: (isCirc && i === limit - 1) ? 0 : (i + 1),
+                    toIndex: i + 1,
+                    fromStationName: name1,
+                    toStationName: name2,
+                    infrastructure: method,
+                    segmentCount: 1
+                };
+            }
+        }
+        if (cur) stretches.push(cur);
+        return stretches;
+    }
+
     // Colores técnicos para el modo "Ingeniería de Tramo"
     const INFRA_COLORS = {
         subterraneo: "#3b82f6",
@@ -4698,7 +4898,7 @@
             );
         },
 
-        buildCompiledEdgeGeometry(line, branchName, s1, s2, origIndex, circularRingGeom, sharedEdgeMap) {
+        buildCompiledEdgeGeometry(line, branchName, s1, s2, origIndex, circularRingGeom, sharedEdgeMap, branchStops = null, ringAGeom = null) {
             const fromId = normStationId(s1.station_id);
             const toId = normStationId(s2.station_id);
             const st1 = NetworkStore.stationsById.get(fromId) || s1;
@@ -4714,7 +4914,10 @@
                 ? SchematicMapEngine.isSegmentMatchingInfraFilter(s1)
                 : true;
 
-            const wps = sanitizeWaypoints(s1.waypoints);
+            const concentricPts = (hasMap && branchStops && ringAGeom && typeof SchematicMapEngine.getSegmentConcentricArcPoints === "function")
+                ? SchematicMapEngine.getSegmentConcentricArcPoints(line, branchName, branchStops, origIndex, ringAGeom)
+                : null;
+            const wps = concentricPts ? [] : sanitizeWaypoints(s1.waypoints);
             const dScale = Math.max(0.01, NetworkStore.distanceScale || 1.0);
             const widthScale = NetworkStore.trackWidthScale || 1.0;
             const isBrt = line.network_type === "bus_articulado";
@@ -4725,7 +4928,7 @@
             let offY = 0;
             let usedSharedOffset = false;
 
-            if (visible && matchesInfra && wps.length === 0 && sharedEdgeMap && hasMap) {
+            if (!concentricPts && visible && matchesInfra && wps.length === 0 && sharedEdgeMap && hasMap) {
                 const edgeKey = typeof SchematicMapEngine.canonicalEdgeKey === "function"
                     ? SchematicMapEngine.canonicalEdgeKey(fromId, toId)
                     : `${String(fromId) <= String(toId) ? fromId : toId}:${String(fromId) <= String(toId) ? toId : fromId}`;
@@ -4759,7 +4962,7 @@
                 usedSharedOffset
             };
 
-            if (circularRingGeom && wps.length === 0 && !usedSharedOffset) {
+            if (circularRingGeom && wps.length === 0 && !usedSharedOffset && !concentricPts) {
                 const chordLen = Math.hypot(x2 - x1, y2 - y1);
                 if (chordLen > 0.5 && chordLen <= circularRingGeom.R * 1.999) {
                     const ang1 = Math.atan2(y1 - circularRingGeom.cy, x1 - circularRingGeom.cx);
@@ -4787,11 +4990,9 @@
                 }
             }
 
-            const rawPts = [[x1 + offX, y1 + offY]];
-            for (const wp of wps) {
-                rawPts.push([wp[0] + offX, wp[1] + offY]);
-            }
-            rawPts.push([x2 + offX, y2 + offY]);
+            const rawPts = concentricPts
+                ? concentricPts.map(pt => [pt[0], pt[1]])
+                : [[x1 + offX, y1 + offY], ...wps.map(wp => [wp[0] + offX, wp[1] + offY]), [x2 + offX, y2 + offY]];
 
             const pts = [rawPts[0]];
             for (let k = 1; k < rawPts.length; k++) {
@@ -4858,6 +5059,9 @@
                 || (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computeSharedEdgeMap === "function"
                     ? SchematicMapEngine.computeSharedEdgeMap()
                     : null);
+            const ringAGeom = (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.getLineARingGeometry === "function")
+                ? SchematicMapEngine.getLineARingGeometry()
+                : null;
 
             const nextByKey = new Map();
             const nextByLine = new Map();
@@ -4898,7 +5102,7 @@
                         const firstGap = evaluated.findIndex(e => !e.drivable);
                         if (firstGap === -1) {
                             const edges = evaluated.map(e =>
-                                this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, circularRingGeom, activeSharedMap)
+                                this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, circularRingGeom, activeSharedMap, rawStops, ringAGeom)
                             );
                             const route = this.createCompiledTrackRoute(line, branchName, runIdx++, edges, true, isTestCorridor);
                             nextByKey.set(route.key, route);
@@ -4909,7 +5113,7 @@
                             for (let k = 1; k <= n; k++) {
                                 const e = evaluated[(firstGap + k) % n];
                                 if (e.drivable) {
-                                    currentRun.push(this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, circularRingGeom, activeSharedMap));
+                                    currentRun.push(this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, circularRingGeom, activeSharedMap, rawStops, ringAGeom));
                                 } else if (currentRun.length > 0) {
                                     const route = this.createCompiledTrackRoute(line, branchName, runIdx++, currentRun, false, isTestCorridor);
                                     nextByKey.set(route.key, route);
@@ -4927,7 +5131,7 @@
                         let currentRun = [];
                         for (const e of evaluated) {
                             if (e.drivable) {
-                                currentRun.push(this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, null, activeSharedMap));
+                                currentRun.push(this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, null, activeSharedMap, rawStops, ringAGeom));
                             } else if (currentRun.length > 0) {
                                 const route = this.createCompiledTrackRoute(line, branchName, runIdx++, currentRun, false, isTestCorridor);
                                 nextByKey.set(route.key, route);
@@ -6795,6 +6999,111 @@
             return a <= b ? `${a}:${b}` : `${b}:${a}`;
         },
 
+        normalizeStationMatchName(name) {
+            return String(name || "")
+                .normalize("NFD")
+                .replace(/[\u0300-\u036f]/g, "")
+                .toLowerCase()
+                .trim();
+        },
+
+        getLineARingGeometry() {
+            const lineA = NetworkStore.linesByCode.get("A");
+            if (!lineA || !Array.isArray(lineA.stops)) return null;
+            const mainStops = lineA.stops.filter(s => (s.branch || "main") === "main");
+            return this.detectCircularRingGeometry(lineA, mainStops);
+        },
+
+        getLine18ConcentricArcSpan(line, stops) {
+            if (!line || String(line.code || "").toUpperCase() !== "18" || !Array.isArray(stops) || stops.length < 2) {
+                return null;
+            }
+            const getName = (sp) => {
+                const st = NetworkStore.stationsById.get(normStationId(sp.station_id));
+                return this.normalizeStationMatchName(st?.name || sp.station_name);
+            };
+            let emisorIdx = -1;
+            let tiberIdx = -1;
+            let ojoIdx = -1;
+            for (let i = 0; i < stops.length; i++) {
+                const nm = getName(stops[i]);
+                if (emisorIdx === -1 && nm.includes("tunel emisor")) emisorIdx = i;
+                if (tiberIdx === -1 && nm.includes("rio tiber")) tiberIdx = i;
+                if (ojoIdx === -1 && nm.includes("ojo de agua")) ojoIdx = i;
+            }
+            if (tiberIdx === -1) return null;
+            const indices = [emisorIdx, tiberIdx, ojoIdx].filter(idx => idx >= 0);
+            if (indices.length < 2) return null;
+            const startIdx = Math.min(...indices);
+            const endIdx = Math.max(...indices);
+            return endIdx > startIdx ? { startIdx, endIdx } : null;
+        },
+
+        computeConcentricParallelArcPoints(st1, st2, ringA, radialOffsetLogical, side = -1) {
+            if (!st1 || !st2 || !ringA || !(ringA.R > 40)) return null;
+            const x1 = Number(st1.x), y1 = Number(st1.y);
+            const x2 = Number(st2.x), y2 = Number(st2.y);
+            if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+                return null;
+            }
+            const cx = ringA.cx, cy = ringA.cy, R = ringA.R;
+            const r1 = Math.hypot(x1 - cx, y1 - cy);
+            const r2 = Math.hypot(x2 - cx, y2 - cy);
+            if (r1 < R * 0.62 || r1 > R * 1.28 || r2 < R * 0.62 || r2 > R * 1.28) {
+                return null;
+            }
+
+            const a1 = Math.atan2(y1 - cy, x1 - cx);
+            const a2 = Math.atan2(y2 - cy, x2 - cx);
+            let dAng = a2 - a1;
+            while (dAng > Math.PI) dAng -= Math.PI * 2;
+            while (dAng <= -Math.PI) dAng += Math.PI * 2;
+            if (Math.abs(dAng) <= 0.01 || Math.abs(dAng) >= Math.PI * 0.95) {
+                return null;
+            }
+
+            const rParallel = Math.max(40, R + side * Math.abs(radialOffsetLogical || 28));
+            const arcLen = Math.abs(dAng) * rParallel;
+            const steps = Math.max(18, Math.min(64, Math.ceil(arcLen / 18)));
+            const transFrac = Math.min(0.18, Math.max(0.06, 48.0 / Math.max(80.0, arcLen)));
+            const smoothstep = (t) => t * t * (3 - 2 * t);
+
+            const pts = [[x1, y1]];
+            for (let k = 1; k < steps; k++) {
+                const u = k / steps;
+                const theta = a1 + dAng * u;
+                let r = rParallel;
+                if (u < transFrac) {
+                    r = r1 + (rParallel - r1) * smoothstep(u / transFrac);
+                } else if (u > 1 - transFrac) {
+                    r = rParallel + (r2 - rParallel) * smoothstep((u - (1 - transFrac)) / transFrac);
+                }
+                pts.push([
+                    cx + r * Math.cos(theta),
+                    cy + r * Math.sin(theta)
+                ]);
+            }
+            pts.push([x2, y2]);
+            return pts;
+        },
+
+        getSegmentConcentricArcPoints(line, branchName, stops, segIdx, ringA) {
+            if (!line || (branchName || "main") !== "main" || !ringA) return null;
+            const span = this.getLine18ConcentricArcSpan(line, stops);
+            if (!span || segIdx < span.startIdx || segIdx >= span.endIdx) return null;
+            const s1 = stops[segIdx];
+            const s2 = stops[segIdx + 1];
+            if (!s1 || !s2) return null;
+            if (sanitizeWaypoints(s1.waypoints).length > 3) return null;
+
+            const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id)) || s1;
+            const st2 = NetworkStore.stationsById.get(normStationId(s2.station_id)) || s2;
+            const wScale = NetworkStore.trackWidthScale || 1.0;
+            const dScale = Math.max(0.01, NetworkStore.distanceScale || 1.0);
+            const radialOffsetLogical = Math.max(28.0, (28.5 * wScale) / dScale);
+            return this.computeConcentricParallelArcPoints(st1, st2, ringA, radialOffsetLogical, -1);
+        },
+
         computeSharedEdgeMap() {
             const sharedEdgeMap = new Map();
             for (const line of NetworkStore.lines) {
@@ -6839,9 +7148,10 @@
             const widthScale = NetworkStore.trackWidthScale || 1.0;
             const visibleTrackSegs = [];
 
-            // Pre-calcular tramos compartidos por 2+ líneas para dibujarlos en paralelo limpio sin encimarse
+            // Pre-calcular tramos compartidos por 2+ líneas y geometría de Línea A para arcos concéntricos
             const sharedEdgeMap = this.computeSharedEdgeMap();
             this._lastSharedEdgeMap = sharedEdgeMap;
+            const ringAGeom = this.getLineARingGeometry();
 
             // 1. Renderizar trazados por línea y segmento con uniones limpias y paralelismo en tramos compartidos
             for (const line of NetworkStore.lines) {
@@ -6890,16 +7200,22 @@
                         ) * widthScale;
                         const p1 = this.logicalToSvgCoords(st1.x, st1.y);
                         const p2 = this.logicalToSvgCoords(st2.x, st2.y);
-                        const wps = sanitizeWaypoints(s1.waypoints);
-                        const scaledWps = wps.map(wp => {
-                            const spWp = this.logicalToSvgCoords(wp[0], wp[1]);
-                            return [spWp.x, spWp.y];
-                        });
+                        const concentricArcPts = this.getSegmentConcentricArcPoints(line, branchName, stops, i, ringAGeom);
+                        const wps = concentricArcPts ? [] : sanitizeWaypoints(s1.waypoints);
+                        const scaledWps = concentricArcPts
+                            ? concentricArcPts.slice(1, -1).map(pt => {
+                                const spPt = this.logicalToSvgCoords(pt[0], pt[1]);
+                                return [spPt.x, spPt.y];
+                            })
+                            : wps.map(wp => {
+                                const spWp = this.logicalToSvgCoords(wp[0], wp[1]);
+                                return [spWp.x, spWp.y];
+                            });
                         let rawPts = [[p1.x, p1.y], ...scaledWps, [p2.x, p2.y]];
                         let usedSharedOffset = false;
 
                         // Desplazamiento paralelo en tramos compartidos rectos
-                        if (visible && matchesInfra && wps.length === 0) {
+                        if (!concentricArcPts && visible && matchesInfra && wps.length === 0) {
                             const edgeKey = this.canonicalEdgeKey(s1.station_id, s2.station_id);
                             const edgeList = sharedEdgeMap.get(edgeKey);
                             if (edgeList && edgeList.length > 1) {
@@ -8772,6 +9088,7 @@
             }
 
             // 2. Líneas y estaciones en coordenadas (lat, lng)
+            const ringAGeo = SchematicMapEngine.getLineARingGeometry();
             for (const line of NetworkStore.lines) {
                 if (!SchematicMapEngine.isLineVisible(line)) continue;
                 const branches = new Map();
@@ -8786,10 +9103,11 @@
                     const limit = (line.is_circular && bName === "main") ? n : n - 1;
                     for (let i = 0; i < limit; i++) {
                         const s1 = stops[i];
-                        const st1 = NetworkStore.stationsById.get(s1.station_id) || s1;
+                        const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id)) || s1;
                         pts.push([st1.lat, st1.lng]);
-                        const wps = Array.isArray(s1.waypoints) ? s1.waypoints : [];
-                        for (const wp of wps) {
+                        const concPts = SchematicMapEngine.getSegmentConcentricArcPoints(line, bName, stops, i, ringAGeo);
+                        const midPts = concPts ? concPts.slice(1, -1) : sanitizeWaypoints(s1.waypoints);
+                        for (const wp of midPts) {
                             pts.push([
                                 19.420000 + ((1860.0 - wp[1]) / 54.0) / 111.195080,
                                 -99.140000 + ((wp[0] - 2120.0) / 54.0) / 104.868820
@@ -9789,6 +10107,7 @@
             this.renderMetricsTab();
             this.populateEditorSelects();
             this.initLeftSidebarToggle();
+            this.initInfraSegmentsEditor();
             this.bindUIEvents();
             this.seedInitialTicker();
             JourneyPlannerEngine.init();
@@ -10288,6 +10607,7 @@
                 if (modalCorrLineSel) {
                     modalCorrLineSel.value = String(targetLineCode);
                 }
+                this.renderInfraSegmentsEditor(targetLineCode);
             }
 
             const panelEditor = document.getElementById("panelEditor");
@@ -10679,6 +10999,7 @@
                 this.renderTrainInspector(trainId);
                 animateInspectorCard(contentEl);
             }
+            this.renderInfraSegmentsEditor(tr.lineCode, tr.branch !== "premium_loop" ? tr.branch : "main");
         },
 
         renderTrainInspector(trainId) {
@@ -10814,6 +11135,273 @@
                     this.loadCityIntoEditor(NetworkStore.cityOutlines[0].id);
                 }
             }
+            this.populateInfraEditorLines();
+        },
+
+        initInfraSegmentsEditor() {
+            const card = document.getElementById("lineInfraSegmentsEditorCard");
+            if (!card || card.dataset.bound === "1") return;
+            card.dataset.bound = "1";
+
+            document.getElementById("infraSegLineSelect")?.addEventListener("change", (e) => {
+                this.renderInfraSegmentsEditor(e.target.value);
+            });
+            document.getElementById("infraSegBranchSelect")?.addEventListener("change", (e) => {
+                const lc = document.getElementById("infraSegLineSelect")?.value;
+                this.renderInfraSegmentsEditor(lc, e.target.value);
+            });
+            document.getElementById("infraSegFromSelect")?.addEventListener("change", () => this.updateInfraRangePreview());
+            document.getElementById("infraSegToSelect")?.addEventListener("change", () => this.updateInfraRangePreview());
+            document.getElementById("infraSegMethodSelect")?.addEventListener("change", (e) => {
+                this.setInfraMethodSelection(e.target.value);
+            });
+            document.getElementById("infraSegMethodPills")?.addEventListener("click", (ev) => {
+                const btn = ev.target.closest(".infra-method-pill");
+                if (!btn) return;
+                this.setInfraMethodSelection(btn.dataset.method);
+            });
+            document.getElementById("btnApplyInfraSegmentRange")?.addEventListener("click", () => {
+                this.applyInfraSegmentEditorChange({ wholeLine: false });
+            });
+            document.getElementById("btnApplyInfraWholeLine")?.addEventListener("click", () => {
+                this.applyInfraSegmentEditorChange({ wholeLine: true });
+            });
+            document.getElementById("btnToggleInfraColorQuick")?.addEventListener("click", () => {
+                const nextMode = NetworkStore.colorMode === "infra" ? "line" : "infra";
+                NetworkStore.colorMode = nextMode;
+                document.getElementById("btnColorByInfra")?.classList.toggle("active", nextMode === "infra");
+                document.getElementById("btnColorByLine")?.classList.toggle("active", nextMode === "line");
+                SchematicMapEngine.renderTracksAndStations();
+                showToast(nextMode === "infra" ? "Modo Ingeniería de Tramo activado" : "Modo Color de Línea activado");
+            });
+            document.getElementById("infraSegStretchesList")?.addEventListener("click", (ev) => {
+                const item = ev.target.closest(".infra-stretch-item");
+                if (!item) return;
+                const fromSel = document.getElementById("infraSegFromSelect");
+                const toSel = document.getElementById("infraSegToSelect");
+                if (fromSel && item.dataset.startIdx != null) fromSel.value = item.dataset.startIdx;
+                if (toSel && item.dataset.toIdx != null) toSel.value = item.dataset.toIdx;
+                if (item.dataset.method) this.setInfraMethodSelection(item.dataset.method);
+                this.updateInfraRangePreview();
+            });
+        },
+
+        setInfraMethodSelection(method) {
+            const clean = INFRA_DEFAULT_DEPTHS.hasOwnProperty(method) ? method : "subterraneo";
+            const sel = document.getElementById("infraSegMethodSelect");
+            if (sel) sel.value = clean;
+            document.querySelectorAll("#infraSegMethodPills .infra-method-pill").forEach(btn => {
+                btn.classList.toggle("active", btn.dataset.method === clean);
+            });
+            this.updateInfraRangePreview();
+        },
+
+        populateInfraEditorLines() {
+            const lineSel = document.getElementById("infraSegLineSelect");
+            if (!lineSel) return;
+            const prev = lineSel.value;
+            const preferred = prev || NetworkStore.isolatedLineCode || NetworkStore.activeLineCode || (NetworkStore.lines[0]?.code || "1");
+            lineSel.innerHTML = NetworkStore.lines.map(
+                l => `<option value="${escapeHtml(l.code)}">${escapeHtml(l.code)} · ${escapeHtml(l.name)}</option>`
+            ).join("");
+            if (NetworkStore.linesByCode.has(String(preferred))) {
+                lineSel.value = String(preferred);
+            }
+            this.renderInfraSegmentsEditor(lineSel.value);
+        },
+
+        renderInfraSegmentsEditor(preferredLineCode = null, preferredBranch = null) {
+            const lineSel = document.getElementById("infraSegLineSelect");
+            const branchGroup = document.getElementById("infraSegBranchGroup");
+            const branchSel = document.getElementById("infraSegBranchSelect");
+            const fromSel = document.getElementById("infraSegFromSelect");
+            const toSel = document.getElementById("infraSegToSelect");
+            const badge = document.getElementById("infraSegTransitionsBadge");
+            const compBar = document.getElementById("infraSegCompositionBar");
+            const stretchesList = document.getElementById("infraSegStretchesList");
+            if (!lineSel || !fromSel || !toSel) return;
+
+            const lineCode = String(preferredLineCode || lineSel.value || (NetworkStore.lines[0]?.code || "1"));
+            const ln = NetworkStore.linesByCode.get(lineCode);
+            if (!ln) return;
+            if (lineSel.value !== lineCode) lineSel.value = lineCode;
+
+            const branches = new Map();
+            for (const sp of (ln.stops || [])) {
+                const b = sp.branch || "main";
+                if (!branches.has(b)) branches.set(b, []);
+                branches.get(b).push(sp);
+            }
+            const branchNames = Array.from(branches.keys());
+            const activeBranch = (preferredBranch && branches.has(preferredBranch))
+                ? preferredBranch
+                : (branchSel && branches.has(branchSel.value) ? branchSel.value : (branchNames[0] || "main"));
+
+            if (branchSel && branchGroup) {
+                branchSel.innerHTML = branchNames.map(b =>
+                    `<option value="${escapeHtml(b)}">${b === "main" ? "Troncal principal" : `Ramal ${escapeHtml(b)}`}</option>`
+                ).join("");
+                branchSel.value = activeBranch;
+                branchGroup.classList.toggle("hidden", branchNames.length <= 1);
+            }
+
+            const bStops = branches.get(activeBranch) || [];
+            const prevFrom = Number(fromSel.value);
+            const prevTo = Number(toSel.value);
+            const stOpts = bStops.map((sp, idx) => {
+                const stObj = NetworkStore.stationsById.get(normStationId(sp.station_id)) || sp;
+                return `<option value="${idx}">${idx + 1}. ${escapeHtml(stObj.name || sp.station_name || `#${sp.station_id}`)}</option>`;
+            }).join("");
+            fromSel.innerHTML = stOpts;
+            toSel.innerHTML = stOpts;
+
+            if (bStops.length >= 2) {
+                fromSel.value = (Number.isInteger(prevFrom) && prevFrom >= 0 && prevFrom < bStops.length - 1 && preferredLineCode === null)
+                    ? String(prevFrom)
+                    : "0";
+                toSel.value = (Number.isInteger(prevTo) && prevTo > Number(fromSel.value) && prevTo < bStops.length && preferredLineCode === null)
+                    ? String(prevTo)
+                    : String(bStops.length - 1);
+            }
+
+            const transitions = countLineInfraTransitions(ln);
+            if (badge) {
+                badge.textContent = `Cambios: ${transitions} / ${MAX_INFRA_TRANSITIONS_PER_LINE}`;
+                badge.classList.remove("ok", "warn", "exceeded");
+                badge.classList.add(transitions > MAX_INFRA_TRANSITIONS_PER_LINE ? "exceeded" : (transitions >= 8 ? "warn" : "ok"));
+            }
+
+            const stretches = computeLineInfraStretches(ln, activeBranch);
+            const totalSegs = Math.max(1, stretches.reduce((acc, s) => acc + s.segmentCount, 0));
+            const shortNames = { superficial: "Superficial", subterraneo: "Subterráneo", tunel_profundo: "Túnel Prof.", elevado: "Elevado" };
+
+            if (compBar) {
+                compBar.innerHTML = stretches.map(s => {
+                    const pct = (s.segmentCount / totalSegs) * 100;
+                    const col = INFRA_COLORS[s.infrastructure] || "#64748b";
+                    return `<div class="infra-comp-seg" style="width:${pct.toFixed(2)}%; background:${col};" title="${escapeHtml(shortNames[s.infrastructure] || s.infrastructure)}: ${escapeHtml(s.fromStationName)} → ${escapeHtml(s.toStationName)} (${s.segmentCount} tramos)"></div>`;
+                }).join("");
+            }
+
+            if (stretchesList) {
+                stretchesList.innerHTML = stretches.map(s => {
+                    const col = INFRA_COLORS[s.infrastructure] || "#64748b";
+                    return `
+                        <button type="button" class="infra-stretch-item"
+                                data-start-idx="${s.startIndex}" data-to-idx="${s.toIndex}" data-method="${escapeHtml(s.infrastructure)}"
+                                title="Clic para cargar este tramo en el selector">
+                            <span style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+                                <strong>${escapeHtml(s.fromStationName)}</strong> → <strong>${escapeHtml(s.toStationName)}</strong>
+                                <span style="color:var(--text-muted);">(${s.segmentCount})</span>
+                            </span>
+                            <span class="infra-stretch-tag" style="background:${col};">${escapeHtml(shortNames[s.infrastructure] || s.infrastructure)}</span>
+                        </button>
+                    `;
+                }).join("");
+            }
+
+            this.updateInfraRangePreview();
+        },
+
+        updateInfraRangePreview() {
+            const lineSel = document.getElementById("infraSegLineSelect");
+            const branchSel = document.getElementById("infraSegBranchSelect");
+            const fromSel = document.getElementById("infraSegFromSelect");
+            const toSel = document.getElementById("infraSegToSelect");
+            const methodSel = document.getElementById("infraSegMethodSelect");
+            const summaryEl = document.getElementById("infraSegRangeSummary");
+            const previewEl = document.getElementById("infraSegPreviewStatus");
+            const applyBtn = document.getElementById("btnApplyInfraSegmentRange");
+            if (!lineSel || !fromSel || !toSel || !methodSel) return;
+
+            const ln = NetworkStore.linesByCode.get(String(lineSel.value));
+            if (!ln) return;
+            const branchName = branchSel?.value || "main";
+            const bStops = (ln.stops || []).filter(s => (s.branch || "main") === branchName);
+            const n = bStops.length;
+            if (n < 2) {
+                if (summaryEl) summaryEl.textContent = "Esta rama no tiene suficientes paradas.";
+                if (applyBtn) applyBtn.disabled = true;
+                return;
+            }
+
+            const i1 = Number(fromSel.value);
+            const i2 = Number(toSel.value);
+            const lo = Math.min(i1, i2);
+            const hi = Math.max(i1, i2);
+            const segCount = hi - lo;
+            const stFrom = NetworkStore.stationsById.get(normStationId(bStops[lo]?.station_id)) || bStops[lo];
+            const stTo = NetworkStore.stationsById.get(normStationId(bStops[hi]?.station_id)) || bStops[hi];
+
+            if (summaryEl) {
+                summaryEl.textContent = segCount > 0
+                    ? `Rango: ${stFrom?.name || ""} → ${stTo?.name || ""} (${segCount} tramo${segCount === 1 ? "" : "s"})`
+                    : "Selecciona dos estaciones distintas (Inicio ≠ Término).";
+            }
+
+            if (segCount <= 0) {
+                if (previewEl) {
+                    previewEl.classList.add("error");
+                    previewEl.textContent = "Elige estaciones distintas para definir al menos 1 tramo.";
+                }
+                if (applyBtn) applyBtn.disabled = true;
+                return;
+            }
+
+            const method = methodSel.value || "subterraneo";
+            const isCirc = Boolean(ln.is_circular && branchName === "main");
+            const limit = isCirc ? n : (n - 1);
+            const simInfras = [];
+            for (let idx = 0; idx < limit; idx++) {
+                simInfras.push((idx >= lo && idx < hi) ? method : (bStops[idx].segment_infrastructure || "subterraneo"));
+            }
+            const currentTransitions = countLineInfraTransitions(ln);
+            const nextTransitions = countLineInfraTransitions(ln, branchName, simInfras);
+            const exceeds = nextTransitions > MAX_INFRA_TRANSITIONS_PER_LINE && !(currentTransitions > MAX_INFRA_TRANSITIONS_PER_LINE && nextTransitions <= currentTransitions);
+
+            if (previewEl) {
+                previewEl.classList.toggle("error", exceeds);
+                previewEl.textContent = exceeds
+                    ? `Límite excedido: esta edición generaría ${nextTransitions} cambios (máximo ${MAX_INFRA_TRANSITIONS_PER_LINE} por línea).`
+                    : `Vista previa: quedarían ${nextTransitions} / ${MAX_INFRA_TRANSITIONS_PER_LINE} cambios de método en Línea ${ln.code}.`;
+            }
+            if (applyBtn) applyBtn.disabled = exceeds;
+        },
+
+        async applyInfraSegmentEditorChange({ wholeLine = false } = {}) {
+            const lineCode = document.getElementById("infraSegLineSelect")?.value;
+            const branchName = document.getElementById("infraSegBranchSelect")?.value || "main";
+            const fromIdx = Number(document.getElementById("infraSegFromSelect")?.value);
+            const toIdx = Number(document.getElementById("infraSegToSelect")?.value);
+            const method = document.getElementById("infraSegMethodSelect")?.value || "subterraneo";
+            if (!lineCode) return false;
+
+            const payload = wholeLine
+                ? { branch: branchName, infrastructure: method, whole_line: true }
+                : { branch: branchName, from_index: fromIdx, to_index: toIdx, infrastructure: method };
+
+            const res = await ApiClient.updateLineInfrastructure(lineCode, payload);
+            if (!res || res.ok === false) {
+                showToast(res?.error || "No se pudo actualizar el método constructivo del tramo.");
+                return false;
+            }
+
+            SchematicMapEngine.renderTracksAndStations();
+            if (NetworkStore.viewMode === "geo" && typeof GeoMapEngine !== "undefined") {
+                GeoMapEngine.renderGeoNetwork();
+            }
+            if (NetworkStore.selectedStationId) {
+                const prevId = NetworkStore.selectedStationId;
+                const selSt = NetworkStore.stationsById.get(prevId);
+                if (selSt && Array.isArray(selSt.lines) && selSt.lines.includes(lineCode)) {
+                    this.selectStation(prevId);
+                }
+            } else {
+                this.renderInfraSegmentsEditor(lineCode, branchName);
+            }
+
+            showToast(`Tramo de Línea ${lineCode} actualizado a ${INFRA_NAMES[method] || method} (${res.transitions_count ?? 0}/${MAX_INFRA_TRANSITIONS_PER_LINE} cambios).`);
+            return true;
         },
 
         loadLineIntoEditor(lineCode) {
@@ -14780,9 +15368,13 @@
 
     if (typeof globalThis !== "undefined" && globalThis.__SIMMA_TEST_HOOKS__) {
         globalThis.__SIMMA_TEST_HOOKS__.NetworkStore = NetworkStore;
+        globalThis.__SIMMA_TEST_HOOKS__.ApiClient = ApiClient;
+        globalThis.__SIMMA_TEST_HOOKS__.ControlCenterUI = ControlCenterUI;
         globalThis.__SIMMA_TEST_HOOKS__.TrainSimulationEngine = TrainSimulationEngine;
         globalThis.__SIMMA_TEST_HOOKS__.SchematicMapEngine = SchematicMapEngine;
         globalThis.__SIMMA_TEST_HOOKS__.GeoMapEngine = GeoMapEngine;
+        globalThis.__SIMMA_TEST_HOOKS__.countLineInfraTransitions = countLineInfraTransitions;
+        globalThis.__SIMMA_TEST_HOOKS__.computeLineInfraStretches = computeLineInfraStretches;
     }
 
     document.addEventListener("DOMContentLoaded", bootstrap);

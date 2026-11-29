@@ -3935,5 +3935,217 @@ body.tool-active-add_corridor #schematicViewport {
     opacity: 0.95;
 }
 
+/* Editor de Tramos Constructivos en Inspector / Plano */
+.infra-segments-editor-card {
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.infra-ed-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.infra-ed-title {
+    margin: 2px 0 0;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+
+.infra-limit-pill {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+}
+
+.infra-limit-pill.ok {
+    background: rgba(16, 185, 129, 0.14);
+    color: #047857;
+    border-color: rgba(16, 185, 129, 0.35);
+}
+
+.infra-limit-pill.warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: #b45309;
+    border-color: rgba(245, 158, 11, 0.45);
+}
+
+.infra-limit-pill.exceeded {
+    background: rgba(239, 68, 68, 0.16);
+    color: #b91c1c;
+    border-color: rgba(239, 68, 68, 0.45);
+}
+
+[data-theme="dark"] .infra-limit-pill.ok { color: #34d399; }
+[data-theme="dark"] .infra-limit-pill.warn { color: #fbbf24; }
+[data-theme="dark"] .infra-limit-pill.exceeded { color: #f87171; }
+
+.infra-ed-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.infra-ed-grid-2 .form-group {
+    margin-bottom: 0;
+}
+
+.infra-range-summary {
+    font-size: 11px;
+    color: var(--text-secondary);
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+}
+
+.infra-method-pills {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+}
+
+.infra-method-pill {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+}
+
+.infra-method-pill:hover {
+    border-color: var(--border-strong);
+}
+
+.infra-method-pill.active {
+    background: var(--accent-soft, rgba(0, 85, 164, 0.12));
+    border-color: var(--accent-primary);
+    box-shadow: 0 0 0 1px var(--accent-primary);
+}
+
+.infra-method-pill .method-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+}
+
+.infra-method-pill small {
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.infra-preview-box {
+    font-size: 11px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-secondary);
+}
+
+.infra-preview-box.error {
+    background: rgba(239, 68, 68, 0.12);
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #b91c1c;
+    font-weight: 600;
+}
+
+[data-theme="dark"] .infra-preview-box.error {
+    color: #fca5a5;
+}
+
+.infra-ed-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.infra-ed-actions button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.infra-comp-section {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 2px;
+}
+
+.infra-comp-bar {
+    display: flex;
+    height: 8px;
+    width: 100%;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+}
+
+.infra-comp-seg {
+    height: 100%;
+    transition: width 0.2s ease;
+}
+
+.infra-stretches-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 185px;
+    overflow-y: auto;
+}
+
+.infra-stretch-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+    font-size: 11px;
+    cursor: pointer;
+    text-align: left;
+}
+
+.infra-stretch-item:hover {
+    border-color: var(--accent-primary);
+}
+
+.infra-stretch-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    color: #fff;
+    flex-shrink: 0;
+}
 
 

@@ -1221,4 +1221,132 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         const samplePt = TrainSimulationEngine.sampleRoutePoint(rebuiltR1, anchoredTrain.distancePx);
         assert.ok(Math.hypot(anchoredTrain.x - samplePt.x, anchoredTrain.y - samplePt.y) < 0.05);
     });
+
+    it("Línea 18 (Túnel Emisor - Río Tíber - Ojo de Agua) traza curva concéntrica paralela a Línea A sin encimarse y el Editor de Tramos limita a 10 cambios", async () => {
+        const fs = await import("node:fs");
+        const vm = await import("node:vm");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const netData = JSON.parse(fs.readFileSync(new URL("../data/network.json", import.meta.url), "utf8"));
+
+        let domCb = null;
+        const errorsLogged = [];
+        const stubClassList = { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false };
+        const makeStubEl = (id = "") => {
+            const attrs = new Map();
+            return {
+                id, style: {}, dataset: {}, value: "", innerHTML: "", textContent: "", checked: false,
+                options: [], children: [], attributes: attrs, classList: stubClassList,
+                addEventListener: () => {}, removeEventListener: () => {},
+                appendChild(c) { this.children.push(c); return c; },
+                prepend: () => {}, replaceChildren: () => {}, remove: () => {},
+                setAttribute(k, v) { attrs.set(k, String(v)); },
+                getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+                hasAttribute(k) { return attrs.has(k); },
+                removeAttribute(k) { attrs.delete(k); },
+                querySelector: () => null, querySelectorAll: () => [],
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }),
+                closest: () => null
+            };
+        };
+        const domElements = new Map();
+        const hooks = {};
+        const lsData = {};
+        const ctx = {
+            console: { ...console, error: (...args) => errorsLogged.push(args.join(" ")), warn: () => {}, info: () => {}, log: () => {} },
+            Math, Number, String, Array, Object, Map, Set, JSON, Date, Intl, Error, RegExp, performance,
+            __SIMMA_TEST_HOOKS__: hooks,
+            setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+            requestAnimationFrame: () => 0,
+            encodeURIComponent, decodeURIComponent,
+            localStorage: {
+                getItem: k => (k in lsData ? lsData[k] : null),
+                setItem: (k, v) => { lsData[k] = String(v); },
+                removeItem: k => { delete lsData[k]; }
+            },
+            fetch: async () => ({ ok: true, json: async () => JSON.parse(JSON.stringify(netData)) }),
+            document: {
+                documentElement: { getAttribute: () => "light", setAttribute: () => {}, classList: stubClassList },
+                body: { classList: stubClassList, appendChild: () => {} },
+                createElement: () => makeStubEl(),
+                createElementNS: () => makeStubEl(),
+                addEventListener: (ev, fn) => { if (ev === "DOMContentLoaded") domCb = fn; },
+                getElementById: (id) => {
+                    if (!domElements.has(id)) domElements.set(id, makeStubEl(id));
+                    return domElements.get(id);
+                },
+                querySelector: () => makeStubEl(),
+                querySelectorAll: () => []
+            },
+            window: {
+                location: { hostname: "saiicry.github.io", protocol: "https:", href: "https://saiicry.github.io/Metrito/" },
+                matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+                addEventListener: () => {}
+            }
+        };
+        ctx.globalThis = ctx;
+        vm.runInNewContext(appCode, ctx);
+        await domCb();
+        assert.equal(errorsLogged.length, 0, `Errores en bootstrap: ${errorsLogged.join(" | ")}`);
+
+        const { NetworkStore, ApiClient, SchematicMapEngine, TrainSimulationEngine, countLineInfraTransitions } = hooks;
+
+        // 1. Verificar arco concéntrico paralelo e independiente en Línea 18 (Túnel Emisor - Río Tíber - Ojo de Agua)
+        const stEmisor = NetworkStore.stations.find(s => s.name === "Túnel Emisor");
+        const stTiber = NetworkStore.stations.find(s => s.name === "Río Tíber");
+        const stOjo = NetworkStore.stations.find(s => s.name === "Ojo de Agua");
+        assert.ok(stEmisor && stTiber && stOjo);
+        // En el plano editado del usuario, Túnel Emisor se alinea hacia el anillo oeste antes de Río Tíber -> Ojo de Agua
+        stEmisor.x = 876.0;
+        stEmisor.y = 1560.0;
+        const ln18 = NetworkStore.linesByCode.get("18");
+        ln18.stops = [
+            { id: 9101, station_id: stEmisor.id, station_code: stEmisor.code, station_name: stEmisor.name, sequence: 0, branch: "main", segment_infrastructure: "tunel_profundo", segment_status: "operational", depth_meters: -35, waypoints: [[855, 1780]] },
+            { id: 9102, station_id: stTiber.id, station_code: stTiber.code, station_name: stTiber.name, sequence: 1, branch: "main", segment_infrastructure: "tunel_profundo", segment_status: "operational", depth_meters: -35, waypoints: [] },
+            { id: 9103, station_id: stOjo.id, station_code: stOjo.code, station_name: stOjo.name, sequence: 2, branch: "main", segment_infrastructure: "elevado", segment_status: "operational", depth_meters: 9.5, waypoints: [] }
+        ];
+
+        const ringA = SchematicMapEngine.getLineARingGeometry();
+        assert.ok(ringA && Math.abs(ringA.R - 1280.0) < 2.0);
+        const arcSeg0 = SchematicMapEngine.getSegmentConcentricArcPoints(ln18, "main", ln18.stops, 0, ringA);
+        const arcSeg1 = SchematicMapEngine.getSegmentConcentricArcPoints(ln18, "main", ln18.stops, 1, ringA);
+        assert.ok(arcSeg0 && arcSeg0.length >= 16);
+        assert.ok(arcSeg1 && arcSeg1.length >= 16);
+
+        // El cuerpo central del arco paralelo de Línea 18 debe ubicarse en R_A - offset (interior e independiente de Línea A)
+        const mid0 = arcSeg0[Math.floor(arcSeg0.length / 2)];
+        const mid1 = arcSeg1[Math.floor(arcSeg1.length / 2)];
+        const rMid0 = Math.hypot(mid0[0] - ringA.cx, mid0[1] - ringA.cy);
+        const rMid1 = Math.hypot(mid1[0] - ringA.cx, mid1[1] - ringA.cy);
+        assert.ok(ringA.R - rMid0 >= 25.0, `L18 tramo 0 encimado sobre Línea A: radial gap=${ringA.R - rMid0}`);
+        assert.ok(ringA.R - rMid1 >= 25.0, `L18 tramo 1 encimado sobre Línea A: radial gap=${ringA.R - rMid1}`);
+
+        // Verificar que TrainSimulationEngine compila los tramos curvos y ubica los trenes en la curva interior
+        SchematicMapEngine.renderTracksAndStations();
+        const r18 = TrainSimulationEngine.routesByLine.get("18")?.[0];
+        assert.ok(r18 && r18.segments.length === 2);
+        assert.ok(r18.segments[0].points.length >= 16);
+        const midSample18 = TrainSimulationEngine.sampleRoutePoint(r18, r18.segments[0].lengthPx * 0.5);
+        assert.ok(Math.hypot(midSample18.x - mid0[0], midSample18.y - mid0[1]) < 12.0);
+
+        // 2. Verificar Editor de Tramos Constructivos (superficial, subterraneo, tunel_profundo, elevado) y límite de 10 cambios
+        const ln1 = NetworkStore.linesByCode.get("1");
+        const unifyRes = await ApiClient.updateLineInfrastructure("1", { infrastructure: "subterraneo", whole_line: true });
+        assert.equal(unifyRes.ok, true);
+        assert.equal(countLineInfraTransitions(ln1), 0);
+
+        // 5 bandas aisladas en una línea no circular = 10 cambios de método (permitido)
+        for (const idx of [2, 4, 6, 8, 10]) {
+            const res = await ApiClient.updateLineInfrastructure("1", { from_index: idx, to_index: idx + 1, infrastructure: "superficial" });
+            assert.equal(res.ok, true, `Falló cambio permitido en idx=${idx}: ${res.error}`);
+        }
+        assert.equal(countLineInfraTransitions(ln1), 10);
+        assert.equal(ln1.stops[2].segment_infrastructure, "superficial");
+        assert.equal(ln1.stops[2].depth_meters, 0.0);
+
+        // Un 6to tramo separado generaría 12 cambios (> 10) -> debe ser bloqueado
+        const blockedRes = await ApiClient.updateLineInfrastructure("1", { from_index: 12, to_index: 13, infrastructure: "tunel_profundo" });
+        assert.equal(blockedRes.ok, false);
+        assert.ok(blockedRes.error.includes("10"));
+        assert.equal(countLineInfraTransitions(ln1), 10);
+    });
 });

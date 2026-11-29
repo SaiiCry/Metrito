@@ -983,4 +983,242 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.equal(errorsLogged.length, 0, `Errores inesperados en bootstrap: ${errorsLogged.join(" | ")}`);
         assert.equal(lsData.simma_line_a_rectified_interior_v3, "1");
     });
+
+    it("TrainSimulationEngine sigue exactamente waypoints ida/vuelta, respeta cierres, sigue arco circular y oculta unidades en líneas invisibles", async () => {
+        const fs = await import("node:fs");
+        const vm = await import("node:vm");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const netData = JSON.parse(fs.readFileSync(new URL("../data/network.json", import.meta.url), "utf8"));
+
+        let domCb = null;
+        const errorsLogged = [];
+        const stubClassList = { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false };
+        const makeStubEl = (id = "") => {
+            const attrs = new Map();
+            return {
+                id,
+                style: {},
+                dataset: {},
+                value: "",
+                innerHTML: "",
+                textContent: "",
+                checked: false,
+                options: [],
+                children: [],
+                attributes: attrs,
+                classList: stubClassList,
+                addEventListener: () => {},
+                removeEventListener: () => {},
+                appendChild(child) { this.children.push(child); return child; },
+                prepend: () => {},
+                replaceChildren: () => {},
+                remove: () => {},
+                setAttribute(k, v) { attrs.set(k, String(v)); },
+                getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+                hasAttribute(k) { return attrs.has(k); },
+                removeAttribute(k) { attrs.delete(k); },
+                querySelector: () => null,
+                querySelectorAll: () => [],
+                getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }),
+                closest: () => null
+            };
+        };
+        const domElements = new Map();
+        const hooks = {};
+        const lsData = {};
+        const ctx = {
+            console: { ...console, error: (...args) => errorsLogged.push(args.join(" ")), warn: () => {}, info: () => {}, log: () => {} },
+            Math, Number, String, Array, Object, Map, Set, JSON, Date, Intl, Error, RegExp, performance,
+            __SIMMA_TEST_HOOKS__: hooks,
+            setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+            requestAnimationFrame: () => 0,
+            encodeURIComponent, decodeURIComponent,
+            localStorage: {
+                getItem: k => (k in lsData ? lsData[k] : null),
+                setItem: (k, v) => { lsData[k] = String(v); },
+                removeItem: k => { delete lsData[k]; }
+            },
+            fetch: async () => ({ ok: true, json: async () => JSON.parse(JSON.stringify(netData)) }),
+            document: {
+                documentElement: { getAttribute: () => "light", setAttribute: () => {}, classList: stubClassList },
+                body: { classList: stubClassList, appendChild: () => {} },
+                createElement: () => makeStubEl(),
+                createElementNS: () => makeStubEl(),
+                addEventListener: (ev, fn) => { if (ev === "DOMContentLoaded") domCb = fn; },
+                getElementById: (id) => {
+                    if (!domElements.has(id)) domElements.set(id, makeStubEl(id));
+                    return domElements.get(id);
+                },
+                querySelector: () => makeStubEl(),
+                querySelectorAll: () => []
+            },
+            window: {
+                location: { hostname: "saiicry.github.io", protocol: "https:", href: "https://saiicry.github.io/Metrito/" },
+                matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+                addEventListener: () => {}
+            }
+        };
+        ctx.globalThis = ctx;
+        vm.runInNewContext(appCode, ctx);
+        await domCb();
+        assert.equal(errorsLogged.length, 0, `Errores en bootstrap: ${errorsLogged.join(" | ")}`);
+
+        const { NetworkStore, TrainSimulationEngine, SchematicMapEngine } = hooks;
+        assert.ok(TrainSimulationEngine.routesByKey.size > 0);
+        assert.ok(TrainSimulationEngine.trains.length > 50);
+
+        const distPointToSeg = (px, py, x1, y1, x2, y2) => {
+            const dx = x2 - x1, dy = y2 - y1;
+            const lenSq = dx * dx + dy * dy;
+            if (lenSq < 1e-6) return Math.hypot(px - x1, py - y1);
+            const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+            return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+        };
+        const distToPolyline = (px, py, pts) => {
+            let best = Infinity;
+            for (let i = 0; i < pts.length - 1; i++) {
+                best = Math.min(best, distPointToSeg(px, py, pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]));
+            }
+            return best;
+        };
+
+        // 1. Verificar seguimiento exacto de codos (waypoints) en ambos sentidos (+1 y -1)
+        const s3Route = TrainSimulationEngine.routesByLine.get("S3")?.find(r =>
+            r.segments.some(seg => seg.kind === "polyline" && seg.points.length >= 3)
+        );
+        assert.ok(s3Route, "Se esperaba ruta BRT S3 con waypoints");
+        const wpSeg = s3Route.segments.find(seg => seg.points.length >= 3);
+        const testFwd = TrainSimulationEngine.createUnitOnRoute(s3Route, {
+            id: "TEST-S3-FWD",
+            line: NetworkStore.linesByCode.get("S3"),
+            branchName: "main",
+            dir: 1,
+            distancePx: wpSeg.startDist + 2.0
+        });
+        const testRev = TrainSimulationEngine.createUnitOnRoute(s3Route, {
+            id: "TEST-S3-REV",
+            line: NetworkStore.linesByCode.get("S3"),
+            branchName: "main",
+            dir: -1,
+            distancePx: wpSeg.endDist - 2.0
+        });
+        for (let stepIdx = 0; stepIdx <= 20; stepIdx++) {
+            const dFwd = wpSeg.startDist + (wpSeg.lengthPx * stepIdx) / 20;
+            const poseF = TrainSimulationEngine.sampleRoutePose(s3Route, dFwd, 1);
+            const poseR = TrainSimulationEngine.sampleRoutePose(s3Route, dFwd, -1);
+            assert.ok(distToPolyline(poseF.x, poseF.y, wpSeg.points) < 0.25, "Tren +1 fuera de polilínea con waypoints");
+            assert.ok(distToPolyline(poseR.x, poseR.y, wpSeg.points) < 0.25, "Tren -1 fuera de polilínea con waypoints");
+            const angDiff = Math.abs(((((poseF.angleDeg - poseR.angleDeg) % 360) + 360) % 360) - 180);
+            assert.ok(angDiff < 2.0, `Orientación +1 vs -1 inconsistente: ${angDiff}`);
+        }
+        assert.ok(testFwd.x !== undefined && testRev.x !== undefined);
+
+        // 2. Verificar Línea A circular perfecta (ordinario + Expreso Premium pasa directo por estaciones ordinarias)
+        const lineARoute = TrainSimulationEngine.routesByLine.get("A")?.[0];
+        assert.ok(lineARoute && lineARoute.isCircular);
+        const lineATrains = TrainSimulationEngine.trains.filter(t => t.lineCode === "A");
+        const ordA = lineATrains.find(t => !t.isPremium);
+        const premA = lineATrains.find(t => t.isPremium);
+        assert.ok(ordA && premA);
+        for (const tr of lineATrains) {
+            const r = Math.hypot(tr.x - 2120.0, tr.y - 1860.0);
+            assert.ok(Math.abs(r - 1280.0) <= 1.2, `Tren ${tr.id} fuera de circunferencia de Línea A: r=${r}`);
+        }
+        const nextPremTarget = TrainSimulationEngine.findNextScheduledStop(lineARoute, premA);
+        assert.ok(nextPremTarget && nextPremTarget.stop.is_premium_stop, "Expreso Premium debe apuntar solo a paradas is_premium_stop");
+
+        // 3. Verificar ocultamiento estricto cuando la línea está oculta, aislada o filtrada
+        NetworkStore.hiddenLines.add("S3");
+        SchematicMapEngine.syncTrainsDOM();
+        const s3Train = TrainSimulationEngine.trains.find(t => t.lineCode === "S3");
+        assert.equal(TrainSimulationEngine.isTrainVisibleOnMap(s3Train), false);
+        assert.equal(TrainSimulationEngine.svgTrainElements.get(s3Train.id).getAttribute("display"), "none");
+        NetworkStore.hiddenLines.delete("S3");
+
+        NetworkStore.isolatedLineCode = "1";
+        SchematicMapEngine.syncTrainsDOM();
+        assert.equal(TrainSimulationEngine.isTrainVisibleOnMap(s3Train), false);
+        assert.equal(TrainSimulationEngine.svgTrainElements.get(s3Train.id).getAttribute("display"), "none");
+        assert.equal(TrainSimulationEngine.isTrainVisibleOnMap(TrainSimulationEngine.trains.find(t => t.lineCode === "1")), true);
+        NetworkStore.isolatedLineCode = null;
+
+        NetworkStore.networkFilter = "metro";
+        SchematicMapEngine.syncTrainsDOM();
+        assert.equal(TrainSimulationEngine.isTrainVisibleOnMap(s3Train), false);
+        NetworkStore.networkFilter = "all";
+
+        // 4. Anti-teletransporte ante salto de reloj grande (dt = 60s) y velocidad en px/s independiente del largo del tramo
+        const ln1 = NetworkStore.linesByCode.get("1");
+        const r1 = TrainSimulationEngine.routesByLine.get("1")[0];
+        const trFast = TrainSimulationEngine.createUnitOnRoute(r1, {
+            id: "TEST-DT",
+            line: ln1,
+            branchName: "main",
+            dir: 1,
+            distancePx: r1.totalLengthPx * 0.2
+        });
+        TrainSimulationEngine.trains.push(trFast);
+        TrainSimulationEngine.trainsById.set(trFast.id, trFast);
+        const startDist = trFast.distancePx;
+        TrainSimulationEngine.lastFrameTime = 1000;
+        TrainSimulationEngine.step(61000); // 60 segundos de golpe -> se debe acotar a <= 0.1s * speedMult
+        const deltaDist = Math.abs(trFast.distancePx - startDist);
+        const maxPossiblePx = (ln1.max_speed_kmh || 80) * TrainSimulationEngine.PX_PER_KMH_SEC * 0.1 * (NetworkStore.simSpeedMultiplier || 1.0) + 1.0;
+        assert.ok(deltaDist <= maxPossiblePx, `Salto excesivo ante dt grande: ${deltaDist} > ${maxPossiblePx}`);
+
+        // 5. Control de intervalo CBTC / SAE-BRT: unidad trasera frena y no rebasa a la delantera
+        const leader = TrainSimulationEngine.createUnitOnRoute(r1, {
+            id: "TEST-HW-LEAD",
+            line: ln1,
+            branchName: "main",
+            dir: 1,
+            distancePx: 300
+        });
+        leader.speedPxSec = 0;
+        leader.dwellRemainingSec = 5.0;
+        const follower = TrainSimulationEngine.createUnitOnRoute(r1, {
+            id: "TEST-HW-FOLLOW",
+            line: ln1,
+            branchName: "main",
+            dir: 1,
+            distancePx: 278 // 22 px detrás (< hardStopGapPx)
+        });
+        follower.speedPxSec = 3.5;
+        TrainSimulationEngine.trains.push(leader, follower);
+        TrainSimulationEngine.trainsById.set(leader.id, leader);
+        TrainSimulationEngine.trainsById.set(follower.id, follower);
+        for (let f = 0; f < 10; f++) {
+            TrainSimulationEngine.stepSubInterval(0.1);
+        }
+        assert.ok(follower.distancePx < leader.distancePx, "La unidad trasera no debe rebasar a la delantera");
+        assert.ok(follower.isBraking, "CBTC/SAE debe activar frenado cuando la unidad trasera se acerca al intervalo mínimo");
+
+        // 6. Huecos por estaciones cerradas dividen la línea sin cruzar el tramo clausurado
+        const midIdx = Math.floor(ln1.stops.length / 2);
+        const closedStop = ln1.stops[midIdx];
+        closedStop.segment_status = "closed_permanent";
+        SchematicMapEngine.renderTracksAndStations();
+        const splitRoutes = TrainSimulationEngine.routesByLine.get("1");
+        assert.ok(splitRoutes.length >= 2, `Se esperaban >=2 recorridos al cerrar parada intermedia, obtuvo ${splitRoutes.length}`);
+        for (const rt of splitRoutes) {
+            assert.equal(rt.segments.some(seg => seg.fromStationId === closedStop.station_id && seg.toStationId === closedStop.station_id), false);
+        }
+        // Ningún tren asignado a Línea 1 puede tener su centro dentro de un tramo no operativo
+        const l1SplitTrains = TrainSimulationEngine.trains.filter(t => t.lineCode === "1" && !t.id.startsWith("TEST-"));
+        assert.ok(l1SplitTrains.length >= 2);
+        for (const tr of l1SplitTrains) {
+            const rt = TrainSimulationEngine.routesByKey.get(tr.routeKey);
+            const seg = rt.segments[tr.activeSegmentIndex];
+            assert.equal(seg.segmentStatus, "operational", `Tren ${tr.id} circulando sobre segmento ${seg.segmentStatus}`);
+        }
+        // Restaurar tramo y verificar re-anclaje en vivo al mover estación
+        closedStop.segment_status = "operational";
+        const movedSt = NetworkStore.stationsById.get(ln1.stops[1].station_id);
+        movedSt.y += 45;
+        SchematicMapEngine.renderTracksAndStations();
+        const rebuiltR1 = TrainSimulationEngine.routesByLine.get("1")[0];
+        const anchoredTrain = TrainSimulationEngine.trains.find(t => t.lineCode === "1" && !t.id.startsWith("TEST-"));
+        const samplePt = TrainSimulationEngine.sampleRoutePoint(rebuiltR1, anchoredTrain.distancePx);
+        assert.ok(Math.hypot(anchoredTrain.x - samplePt.x, anchoredTrain.y - samplePt.y) < 0.05);
+    });
 });

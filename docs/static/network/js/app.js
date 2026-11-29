@@ -4651,7 +4651,7 @@
     }
 
     // =========================================================================
-    // 2. MOTOR DE SIMULACIÓN DE TRENES Y AUTOBUSES EN TIEMPO REAL (60 FPS)
+    // 2. MOTOR INTELIGENTE DE SIMULACIÓN DE TRENES Y BRT (TRACK-LOCKED · CBTC/SAE)
     // =========================================================================
     const TrainSimulationEngine = {
         trains: [],
@@ -4659,67 +4659,656 @@
         svgTrainElements: new Map(),
         geoTrainMarkers: new Map(),
         extraTrainsByLine: new Map(),
-        lastFrameTime: performance.now(),
+        routesByKey: new Map(),
+        routesByLine: new Map(),
+        _fleetInitialized: false,
+        _isSyncingTracks: false,
+        lastFrameTime: typeof performance !== "undefined" ? performance.now() : 0,
         eventCounter: 0,
+
+        PX_PER_KMH_SEC: 0.052,
+        MAX_SUBSTEP_SEC: 0.12,
+        MAX_SUBSTEPS_PER_FRAME: 12,
+        WHEELBASE_HALF_PX: 11.0,
+        MIN_AHEAD_DIST_PX: 0.5,
+
+        logicalToLatLng(x, y) {
+            return {
+                lat: 19.420000 + ((1860.0 - y) / 54.0) / 111.195080,
+                lng: -99.140000 + ((x - 2120.0) / 54.0) / 104.868820
+            };
+        },
+
+        isEdgeDrivable(s1, s2, st1, st2, isTestCorridor) {
+            if (!s1 || !s2 || !st1 || !st2) return false;
+            const x1 = Number(st1.x), y1 = Number(st1.y);
+            const x2 = Number(st2.x), y2 = Number(st2.y);
+            if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+                return false;
+            }
+            if (String(normStationId(s1.station_id)) === String(normStationId(s2.station_id))) {
+                return false;
+            }
+            if (isTestCorridor) return true;
+            return (
+                s1.segment_status === "operational" &&
+                s2.segment_status === "operational" &&
+                st1.operational_status !== "closed_permanent" &&
+                st2.operational_status !== "closed_permanent"
+            );
+        },
+
+        buildCompiledEdgeGeometry(line, branchName, s1, s2, origIndex, circularRingGeom, sharedEdgeMap) {
+            const fromId = normStationId(s1.station_id);
+            const toId = normStationId(s2.station_id);
+            const st1 = NetworkStore.stationsById.get(fromId) || s1;
+            const st2 = NetworkStore.stationsById.get(toId) || s2;
+            const x1 = Number(st1.x), y1 = Number(st1.y);
+            const x2 = Number(st2.x), y2 = Number(st2.y);
+
+            const hasMap = typeof SchematicMapEngine !== "undefined";
+            const visible = hasMap && typeof SchematicMapEngine.isLineVisible === "function"
+                ? SchematicMapEngine.isLineVisible(line)
+                : true;
+            const matchesInfra = hasMap && typeof SchematicMapEngine.isSegmentMatchingInfraFilter === "function"
+                ? SchematicMapEngine.isSegmentMatchingInfraFilter(s1)
+                : true;
+
+            const wps = sanitizeWaypoints(s1.waypoints);
+            const dScale = Math.max(0.01, NetworkStore.distanceScale || 1.0);
+            const widthScale = NetworkStore.trackWidthScale || 1.0;
+            const isBrt = line.network_type === "bus_articulado";
+            const isFeeder = line.line_subtype === "alimentadora" && line.code !== "A";
+            const baseWidth = (line.code === "A" ? 21.0 : (isBrt ? 13.4 : (isFeeder ? 13.0 : 15.2))) * widthScale;
+
+            let offX = 0;
+            let offY = 0;
+            let usedSharedOffset = false;
+
+            if (visible && matchesInfra && wps.length === 0 && sharedEdgeMap && hasMap) {
+                const edgeKey = typeof SchematicMapEngine.canonicalEdgeKey === "function"
+                    ? SchematicMapEngine.canonicalEdgeKey(fromId, toId)
+                    : `${String(fromId) <= String(toId) ? fromId : toId}:${String(fromId) <= String(toId) ? toId : fromId}`;
+                const edgeList = sharedEdgeMap.get(edgeKey);
+                if (edgeList && edgeList.length > 1) {
+                    const segTag = `${line.code}|${branchName}|${origIndex}`;
+                    const idxInEdge = edgeList.indexOf(segTag);
+                    if (idxInEdge >= 0) {
+                        usedSharedOffset = true;
+                        const dirSign = String(fromId) <= String(toId) ? 1 : -1;
+                        const dx = x2 - x1;
+                        const dy = y2 - y1;
+                        const len = Math.hypot(dx, dy) || 1;
+                        const nx = (-dy / len) * dirSign;
+                        const ny = (dx / len) * dirSign;
+                        const latOffLogical = ((idxInEdge - (edgeList.length - 1) / 2) * (baseWidth * 0.52)) / dScale;
+                        offX = nx * latOffLogical;
+                        offY = ny * latOffLogical;
+                    }
+                }
+            }
+
+            const baseSeg = {
+                fromStop: s1,
+                toStop: s2,
+                fromStationId: fromId,
+                toStationId: toId,
+                origIndex,
+                segmentStatus: s1.segment_status || "operational",
+                segmentInfrastructure: s1.segment_infrastructure || "subterraneo",
+                usedSharedOffset
+            };
+
+            if (circularRingGeom && wps.length === 0 && !usedSharedOffset) {
+                const chordLen = Math.hypot(x2 - x1, y2 - y1);
+                if (chordLen > 0.5 && chordLen <= circularRingGeom.R * 1.999) {
+                    const ang1 = Math.atan2(y1 - circularRingGeom.cy, x1 - circularRingGeom.cx);
+                    const ang2 = Math.atan2(y2 - circularRingGeom.cy, x2 - circularRingGeom.cx);
+                    const delta = circularRingGeom.sweep === 1
+                        ? ((ang2 - ang1 + Math.PI * 2) % (Math.PI * 2))
+                        : ((ang1 - ang2 + Math.PI * 2) % (Math.PI * 2));
+                    if (delta > 0.001 && delta < Math.PI * 1.95) {
+                        const dAng = circularRingGeom.sweep === 1 ? delta : -delta;
+                        const r1 = Math.hypot(x1 - circularRingGeom.cx, y1 - circularRingGeom.cy);
+                        const r2 = Math.hypot(x2 - circularRingGeom.cx, y2 - circularRingGeom.cy);
+                        return {
+                            ...baseSeg,
+                            kind: "arc",
+                            cx: circularRingGeom.cx,
+                            cy: circularRingGeom.cy,
+                            R: circularRingGeom.R,
+                            a1: ang1,
+                            dAng,
+                            r1,
+                            r2,
+                            lengthPx: Math.max(1.0, Math.abs(dAng) * circularRingGeom.R)
+                        };
+                    }
+                }
+            }
+
+            const rawPts = [[x1 + offX, y1 + offY]];
+            for (const wp of wps) {
+                rawPts.push([wp[0] + offX, wp[1] + offY]);
+            }
+            rawPts.push([x2 + offX, y2 + offY]);
+
+            const pts = [rawPts[0]];
+            for (let k = 1; k < rawPts.length; k++) {
+                const prev = pts[pts.length - 1];
+                const cur = rawPts[k];
+                if (Math.hypot(cur[0] - prev[0], cur[1] - prev[1]) >= 0.01 || k === rawPts.length - 1) {
+                    pts.push(cur);
+                }
+            }
+            if (pts.length < 2) pts.push([x2 + offX, y2 + offY]);
+
+            const cumLens = [0];
+            let totalLen = 0;
+            for (let k = 0; k < pts.length - 1; k++) {
+                const d = Math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]);
+                totalLen += d;
+                cumLens.push(totalLen);
+            }
+
+            return {
+                ...baseSeg,
+                kind: "polyline",
+                points: pts,
+                cumLens,
+                lengthPx: Math.max(0.5, totalLen)
+            };
+        },
+
+        createCompiledTrackRoute(line, branchName, runIdx, edges, isCircular, isTestCorridor) {
+            const segments = [];
+            const stopDistances = [0];
+            let acc = 0;
+            for (const edge of edges) {
+                const seg = { ...edge, startDist: acc, endDist: acc + edge.lengthPx };
+                segments.push(seg);
+                acc = seg.endDist;
+                if (!isCircular || segments.length < edges.length) {
+                    stopDistances.push(acc);
+                }
+            }
+            const stops = isCircular
+                ? edges.map(e => e.fromStop)
+                : [edges[0].fromStop, ...edges.map(e => e.toStop)];
+
+            return {
+                key: `${line.code}|${branchName}|${runIdx}`,
+                lineCode: String(line.code),
+                branchName,
+                runIdx,
+                networkType: line.network_type,
+                isCircular,
+                isTestCorridor,
+                stops,
+                segments,
+                stopDistances,
+                hasPremiumStops: stops.some(s => Boolean(s && s.is_premium_stop)),
+                totalLengthPx: Math.max(1.0, acc)
+            };
+        },
+
+        compileTrackRoutes(sharedEdgeMap = null) {
+            const activeSharedMap = sharedEdgeMap
+                || (typeof SchematicMapEngine !== "undefined" && SchematicMapEngine._lastSharedEdgeMap)
+                || (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computeSharedEdgeMap === "function"
+                    ? SchematicMapEngine.computeSharedEdgeMap()
+                    : null);
+
+            const nextByKey = new Map();
+            const nextByLine = new Map();
+
+            for (const line of (NetworkStore.lines || [])) {
+                if (!line || line.status === "suspended") continue;
+                const code = String(line.code);
+                const branches = new Map();
+                for (const stop of (line.stops || [])) {
+                    const bKey = stop.branch || "main";
+                    if (!branches.has(bKey)) branches.set(bKey, []);
+                    branches.get(bKey).push(stop);
+                }
+
+                const lineRoutes = [];
+                for (const [branchName, rawStops] of branches.entries()) {
+                    const n = rawStops.length;
+                    if (n < 2) continue;
+                    const isCircularBranch = Boolean(line.is_circular && branchName === "main");
+                    const isTestCorridor = (code === "S5" && !rawStops.some(s => s.segment_status === "operational"));
+                    const circularRingGeom = (isCircularBranch && typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.detectCircularRingGeometry === "function")
+                        ? SchematicMapEngine.detectCircularRingGeometry(line, rawStops)
+                        : null;
+
+                    const limit = isCircularBranch ? n : n - 1;
+                    const evaluated = [];
+                    for (let i = 0; i < limit; i++) {
+                        const s1 = rawStops[i];
+                        const s2 = rawStops[(i + 1) % n];
+                        const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id));
+                        const st2 = NetworkStore.stationsById.get(normStationId(s2.station_id));
+                        const drivable = this.isEdgeDrivable(s1, s2, st1, st2, isTestCorridor);
+                        evaluated.push({ s1, s2, origIndex: i, drivable });
+                    }
+
+                    let runIdx = 0;
+                    if (isCircularBranch) {
+                        const firstGap = evaluated.findIndex(e => !e.drivable);
+                        if (firstGap === -1) {
+                            const edges = evaluated.map(e =>
+                                this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, circularRingGeom, activeSharedMap)
+                            );
+                            const route = this.createCompiledTrackRoute(line, branchName, runIdx++, edges, true, isTestCorridor);
+                            nextByKey.set(route.key, route);
+                            lineRoutes.push(route);
+                        } else {
+                            // Anillo con cierre/obra parcial: dividir en tramos operativos contiguos sin cruzar huecos
+                            let currentRun = [];
+                            for (let k = 1; k <= n; k++) {
+                                const e = evaluated[(firstGap + k) % n];
+                                if (e.drivable) {
+                                    currentRun.push(this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, circularRingGeom, activeSharedMap));
+                                } else if (currentRun.length > 0) {
+                                    const route = this.createCompiledTrackRoute(line, branchName, runIdx++, currentRun, false, isTestCorridor);
+                                    nextByKey.set(route.key, route);
+                                    lineRoutes.push(route);
+                                    currentRun = [];
+                                }
+                            }
+                            if (currentRun.length > 0) {
+                                const route = this.createCompiledTrackRoute(line, branchName, runIdx++, currentRun, false, isTestCorridor);
+                                nextByKey.set(route.key, route);
+                                lineRoutes.push(route);
+                            }
+                        }
+                    } else {
+                        let currentRun = [];
+                        for (const e of evaluated) {
+                            if (e.drivable) {
+                                currentRun.push(this.buildCompiledEdgeGeometry(line, branchName, e.s1, e.s2, e.origIndex, null, activeSharedMap));
+                            } else if (currentRun.length > 0) {
+                                const route = this.createCompiledTrackRoute(line, branchName, runIdx++, currentRun, false, isTestCorridor);
+                                nextByKey.set(route.key, route);
+                                lineRoutes.push(route);
+                                currentRun = [];
+                            }
+                        }
+                        if (currentRun.length > 0) {
+                            const route = this.createCompiledTrackRoute(line, branchName, runIdx++, currentRun, false, isTestCorridor);
+                            nextByKey.set(route.key, route);
+                            lineRoutes.push(route);
+                        }
+                    }
+                }
+                if (lineRoutes.length > 0) {
+                    nextByLine.set(code, lineRoutes);
+                }
+            }
+
+            this.routesByKey = nextByKey;
+            this.routesByLine = nextByLine;
+            return nextByKey;
+        },
+
+        wrapDistance(route, d) {
+            const L = route.totalLengthPx;
+            if (!(L > 0)) return 0;
+            if (route.isCircular) {
+                const mod = d % L;
+                return mod < 0 ? mod + L : mod;
+            }
+            return Math.max(0, Math.min(L, d));
+        },
+
+        findSegmentAtDistance(route, d) {
+            const segs = route.segments;
+            const n = segs.length;
+            if (n === 0) return null;
+            const dist = this.wrapDistance(route, d);
+
+            let lo = 0, hi = n - 1;
+            while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (dist > segs[mid].endDist) lo = mid + 1;
+                else hi = mid;
+            }
+            const seg = segs[lo];
+            const localDist = Math.max(0, Math.min(seg.lengthPx, dist - seg.startDist));
+            const localT = seg.lengthPx > 0.001 ? Math.max(0, Math.min(1, localDist / seg.lengthPx)) : 0;
+            return { seg, segIdx: lo, localDist, localT };
+        },
+
+        sampleRoutePoint(route, d) {
+            const found = this.findSegmentAtDistance(route, d);
+            if (!found) return null;
+            const { seg, segIdx, localDist, localT } = found;
+
+            if (seg.kind === "arc") {
+                const theta = seg.a1 + seg.dAng * localT;
+                const r = seg.r1 + (seg.r2 - seg.r1) * localT;
+                return {
+                    x: seg.cx + r * Math.cos(theta),
+                    y: seg.cy + r * Math.sin(theta),
+                    theta,
+                    seg,
+                    segIdx,
+                    localT
+                };
+            }
+
+            const pts = seg.points;
+            const cumLens = seg.cumLens;
+            let k = 0;
+            while (k < cumLens.length - 2 && localDist > cumLens[k + 1]) {
+                k++;
+            }
+            const baseLen = cumLens[k];
+            const subLen = cumLens[k + 1] - baseLen;
+            const subT = subLen > 0.001 ? Math.max(0, Math.min(1, (localDist - baseLen) / subLen)) : 0;
+            const px = pts[k][0] + (pts[k + 1][0] - pts[k][0]) * subT;
+            const py = pts[k][1] + (pts[k + 1][1] - pts[k][1]) * subT;
+            return {
+                x: px,
+                y: py,
+                subDx: pts[k + 1][0] - pts[k][0],
+                subDy: pts[k + 1][1] - pts[k][1],
+                seg,
+                segIdx,
+                localT
+            };
+        },
+
+        sampleRoutePose(route, distancePx, direction) {
+            const dir = direction >= 0 ? 1 : -1;
+            const center = this.sampleRoutePoint(route, distancePx);
+            if (!center) return null;
+            const { seg, segIdx, localT } = center;
+            let angleDeg = 0;
+
+            if (seg.kind === "arc") {
+                const tSign = seg.dAng >= 0 ? 1 : -1;
+                const tx = dir * (-tSign * Math.sin(center.theta));
+                const ty = dir * (tSign * Math.cos(center.theta));
+                angleDeg = Math.atan2(ty, tx) * (180 / Math.PI);
+            } else {
+                const halfWb = Math.min(this.WHEELBASE_HALF_PX, route.totalLengthPx * 0.15);
+                const pBack = this.sampleRoutePoint(route, distancePx - dir * halfWb);
+                const pFront = this.sampleRoutePoint(route, distancePx + dir * halfWb);
+                const dx = pFront && pBack ? (pFront.x - pBack.x) : (dir * (center.subDx || 0));
+                const dy = pFront && pBack ? (pFront.y - pBack.y) : (dir * (center.subDy || 0));
+                if (Math.hypot(dx, dy) > 0.05) {
+                    angleDeg = Math.atan2(dy, dx) * (180 / Math.PI);
+                } else {
+                    angleDeg = Math.atan2(dir * (center.subDy || 0), dir * (center.subDx || 1)) * (180 / Math.PI);
+                }
+            }
+
+            const geo = this.logicalToLatLng(center.x, center.y);
+            return {
+                x: center.x,
+                y: center.y,
+                lat: geo.lat,
+                lng: geo.lng,
+                angleDeg,
+                seg,
+                segIdx,
+                localT
+            };
+        },
+
+        syncTrainDerivedFromRoute(train, route) {
+            if (!train || !route) return;
+            train.distancePx = this.wrapDistance(route, train.distancePx);
+            train.routeLengthPx = route.totalLengthPx;
+            train.routeStops = route.stops;
+            train.isCircular = route.isCircular;
+            train.branch = route.branchName;
+
+            const pose = this.sampleRoutePose(route, train.distancePx, train.direction);
+            if (!pose) return;
+
+            train.x = pose.x;
+            train.y = pose.y;
+            train.lat = pose.lat;
+            train.lng = pose.lng;
+            train.angleDeg = pose.angleDeg;
+            train.activeSegmentIndex = pose.segIdx;
+
+            const nStops = route.stops.length;
+            if (train.direction >= 0) {
+                train.currentStopIndex = pose.segIdx;
+                train.segmentProgress = pose.localT;
+            } else {
+                train.currentStopIndex = route.isCircular
+                    ? (pose.segIdx + 1) % nStops
+                    : Math.min(nStops - 1, pose.segIdx + 1);
+                train.segmentProgress = 1.0 - pose.localT;
+            }
+        },
+
+        getServiceTier(train) {
+            if (train.isPremium) return "premium";
+            if (train.serviceType === "Prueba en Obra") return "test";
+            return train.networkType === "bus_articulado" ? "brt" : "metro";
+        },
 
         getExtraTrainCount(lineCode) {
             return Number(this.extraTrainsByLine.get(String(lineCode)) || 0);
+        },
+
+        selectPreferredRouteForLine(lineCode) {
+            const routes = this.routesByLine.get(String(lineCode));
+            if (!routes || routes.length === 0) return null;
+            const mainRoutes = routes.filter(r => r.branchName === "main");
+            const pool = mainRoutes.length > 0 ? mainRoutes : routes;
+            return pool.reduce((best, r) => (r.totalLengthPx > best.totalLengthPx ? r : best), pool[0]);
+        },
+
+        findLargestHeadwayGapDistance(route, dir, serviceTier) {
+            const L = route.totalLengthPx;
+            const peers = this.trains
+                .filter(t => t.routeKey === route.key && t.direction === dir && t.serviceTier === serviceTier)
+                .map(t => t.distancePx)
+                .sort((a, b) => a - b);
+
+            if (peers.length === 0) {
+                return route.isCircular ? (L * 0.5) : (L * (dir === 1 ? 0.25 : 0.75));
+            }
+            if (route.isCircular) {
+                let bestGap = -1;
+                let bestMid = 0;
+                for (let i = 0; i < peers.length; i++) {
+                    const a = peers[i];
+                    const b = i + 1 < peers.length ? peers[i + 1] : peers[0] + L;
+                    const gap = b - a;
+                    if (gap > bestGap) {
+                        bestGap = gap;
+                        bestMid = (a + gap * 0.5) % L;
+                    }
+                }
+                return bestMid;
+            }
+
+            const spanPts = [0, ...peers, L];
+            let bestGap = -1;
+            let bestMid = L * 0.5;
+            for (let i = 0; i < spanPts.length - 1; i++) {
+                const gap = spanPts[i + 1] - spanPts[i];
+                if (gap > bestGap) {
+                    bestGap = gap;
+                    bestMid = spanPts[i] + gap * 0.5;
+                }
+            }
+            return Math.max(0.05 * L, Math.min(0.95 * L, bestMid));
+        },
+
+        createUnitOnRoute(route, { id, line, branchName, dir, distancePx, isPremium = false, isReinforcement = false, serviceType, occupancyPct, status }) {
+            const dist = this.wrapDistance(route, distancePx);
+            const cruiseKmh = isPremium ? (line.premium_speed_kmh || 100.0) : (line.max_speed_kmh || 50.0);
+            const isBrt = line.network_type === "bus_articulado";
+            const unit = {
+                id,
+                lineCode: String(line.code),
+                lineName: isReinforcement ? `${line.name} (Refuerzo)` : (isPremium ? "Línea A (Servicio Premium)" : line.name),
+                networkType: line.network_type,
+                branch: branchName,
+                routeKey: route.key,
+                routeLengthPx: route.totalLengthPx,
+                serviceTier: isPremium ? "premium" : (serviceType === "Prueba en Obra" ? "test" : (isBrt ? "brt" : "metro")),
+                serviceType: serviceType || (isReinforcement ? "Refuerzo en Vacío (PCCO)" : (isPremium ? "Premium (20 paradas · 300s)" : "Ordinario")),
+                isPremium,
+                isReinforcement,
+                color: line.color,
+                textColor: isPremium ? "#ffffff" : line.text_color,
+                routeStops: route.stops,
+                currentStopIndex: 0,
+                activeSegmentIndex: 0,
+                segmentProgress: 0,
+                distancePx: dist,
+                direction: dir >= 0 ? 1 : -1,
+                isCircular: route.isCircular,
+                dwellRemainingSec: 0,
+                headwayHeldAtStop: false,
+                speedPxSec: cruiseKmh * this.PX_PER_KMH_SEC * 0.85,
+                status: status || (isReinforcement ? "Refuerzo en vía" : (isPremium ? "Servicio Expreso Premium" : "En tránsito")),
+                occupancyPct: occupancyPct ?? Math.min(98, Math.max(18, line.current_occupancy_pct || 60)),
+                x: 0,
+                y: 0,
+                lat: 0,
+                lng: 0,
+                angleDeg: 0,
+                currentSpeedKmh: Math.round(cruiseKmh * 0.85)
+            };
+            this.syncTrainDerivedFromRoute(unit, route);
+            return unit;
+        },
+
+        spawnBaseUnitsForRoute(route, line) {
+            const spawned = [];
+            if (!route || !line || route.stops.length < 2) return spawned;
+
+            const freq = Math.max(60, line.frequency_seconds || 180);
+            let numUnits = Math.max(2, Math.min(18, Math.round((route.stops.length * 42) / freq)));
+            if (route.lineCode === "A" && route.branchName === "main" && route.isCircular) {
+                numUnits = 16;
+            } else if (route.lineCode === "A" && route.branchName === "main") {
+                numUnits = Math.max(2, Math.round((route.stops.length / 124) * 16));
+            }
+            if (route.isTestCorridor) numUnits = 2;
+
+            const unitPrefix = line.network_type === "bus_articulado" ? "BRT" : "M";
+            const runTag = route.runIdx > 0 ? `T${route.runIdx + 1}-` : "";
+            const branchTag = route.branchName === "main" ? "" : `${route.branchName}-`;
+
+            const fwdTotal = Math.ceil(numUnits / 2);
+            const revTotal = Math.floor(numUnits / 2);
+            let fwdCount = 0;
+            let revCount = 0;
+
+            for (let i = 0; i < numUnits; i++) {
+                const dir = (i % 2 === 0) ? 1 : -1;
+                const slot = dir === 1 ? fwdCount++ : revCount++;
+                const slotTotal = Math.max(1, dir === 1 ? fwdTotal : revTotal);
+                const frac = route.isCircular
+                    ? ((slot + (dir === -1 ? 0.5 : 0)) / slotTotal)
+                    : ((slot + 0.5) / slotTotal) * 0.86 + 0.07;
+
+                const trainId = `${unitPrefix}-${line.code}-${branchTag}${runTag}${101 + i}`;
+                if (this.trainsById.has(trainId)) continue;
+
+                const unit = this.createUnitOnRoute(route, {
+                    id: trainId,
+                    line,
+                    branchName: route.branchName,
+                    dir,
+                    distancePx: frac * route.totalLengthPx,
+                    isPremium: false,
+                    isReinforcement: false,
+                    serviceType: route.isTestCorridor ? "Prueba en Obra" : "Ordinario",
+                    occupancyPct: Math.min(98, Math.max(18, (line.current_occupancy_pct || 60) + ((i * 11) % 24) - 12))
+                });
+                spawned.push(unit);
+            }
+
+            // Flota del Servicio Expreso Premium en Línea A (recorre toda la vía circular, para solo en is_premium_stop)
+            if (route.lineCode === "A" && route.branchName === "main" && route.hasPremiumStops) {
+                const numPremium = route.isCircular ? 8 : Math.max(2, Math.round((route.stops.length / 124) * 8));
+                const premFwdTotal = Math.ceil(numPremium / 2);
+                const premRevTotal = Math.floor(numPremium / 2);
+                let pf = 0, pr = 0;
+                for (let p = 0; p < numPremium; p++) {
+                    const dir = (p % 2 === 0) ? 1 : -1;
+                    const slot = dir === 1 ? pf++ : pr++;
+                    const slotTotal = Math.max(1, dir === 1 ? premFwdTotal : premRevTotal);
+                    const frac = route.isCircular
+                        ? ((slot + (dir === -1 ? 0.35 : 0.15)) / slotTotal)
+                        : ((slot + 0.5) / slotTotal) * 0.84 + 0.08;
+                    const trainId = `EXP-A-${route.runIdx > 0 ? `T${route.runIdx + 1}-` : ""}${201 + p}`;
+                    if (this.trainsById.has(trainId)) continue;
+
+                    const prem = this.createUnitOnRoute(route, {
+                        id: trainId,
+                        line,
+                        branchName: "premium_loop",
+                        dir,
+                        distancePx: frac * route.totalLengthPx,
+                        isPremium: true,
+                        isReinforcement: false,
+                        serviceType: "Premium (20 paradas · 300s)",
+                        occupancyPct: 54 + (p * 5) % 25
+                    });
+                    spawned.push(prem);
+                }
+            }
+            return spawned;
         },
 
         dispatchExtraTrains(lineCode, count = 1, { rebuildDom = true } = {}) {
             const code = String(lineCode);
             const ln = NetworkStore.linesByCode.get(code);
             if (!ln || ln.status === "suspended") return 0;
-            const activeStops = (ln.stops || []).filter(s => (s.branch || "main") === "main" && s.segment_status === "operational");
-            if (activeStops.length < 2) return 0;
+
+            if (this.routesByLine.size === 0) {
+                this.compileTrackRoutes();
+            }
+            const route = this.selectPreferredRouteForLine(code);
+            if (!route || route.stops.length < 2) return 0;
 
             const currentExtra = this.getExtraTrainCount(code);
             const addAmt = Math.max(0, Math.min(8 - currentExtra, Math.round(Number(count) || 1)));
             if (addAmt <= 0) return 0;
 
             const unitPrefix = ln.network_type === "bus_articulado" ? "BRT-REF" : "REF";
+            const serviceTier = ln.network_type === "bus_articulado" ? "brt" : "metro";
             let added = 0;
             for (let k = 0; k < addAmt; k++) {
                 const idxSeq = currentExtra + k + 1;
                 const trainId = `${unitPrefix}-${code}-${300 + idxSeq}`;
                 if (this.trainsById.has(trainId)) continue;
                 const dir = (idxSeq % 2 === 0) ? 1 : -1;
-                const startIdx = Math.floor(((idxSeq * 0.618) % 1.0) * (activeStops.length - 1));
-                const startProgress = (idxSeq * 0.27) % 0.85;
-                const trainObj = {
+                const distPx = this.findLargestHeadwayGapDistance(route, dir, serviceTier);
+                const trainObj = this.createUnitOnRoute(route, {
                     id: trainId,
-                    lineCode: ln.code,
-                    lineName: `${ln.name} (Refuerzo)`,
-                    networkType: ln.network_type,
-                    branch: "main",
-                    serviceType: "Refuerzo en Vacío (PCCO)",
+                    line: ln,
+                    branchName: route.branchName,
+                    dir,
+                    distancePx: distPx,
                     isPremium: false,
                     isReinforcement: true,
-                    color: ln.color,
-                    textColor: ln.text_color,
-                    routeStops: activeStops,
-                    currentStopIndex: startIdx,
-                    segmentProgress: startProgress,
-                    direction: dir,
-                    isCircular: Boolean(ln.is_circular),
-                    dwellRemainingSec: 0,
-                    status: "Refuerzo en vía",
+                    serviceType: "Refuerzo en Vacío (PCCO)",
                     occupancyPct: 24,
-                    x: activeStops[startIdx].x,
-                    y: activeStops[startIdx].y,
-                    lat: activeStops[startIdx].lat,
-                    lng: activeStops[startIdx].lng,
-                    angleDeg: 0,
-                    currentSpeedKmh: ln.max_speed_kmh
-                };
-                this.updateTrainPositionGeometry(trainObj);
+                    status: "Refuerzo en vía"
+                });
                 this.trains.push(trainObj);
                 this.trainsById.set(trainObj.id, trainObj);
                 added++;
             }
+
             if (added > 0) {
                 this.extraTrainsByLine.set(code, currentExtra + added);
-                const kpiEl = document.getElementById("kpiActiveTrains");
+                const kpiEl = typeof document !== "undefined" ? document.getElementById("kpiActiveTrains") : null;
                 if (kpiEl) kpiEl.textContent = String(this.trains.length);
                 if (rebuildDom && typeof SchematicMapEngine !== "undefined") {
                     SchematicMapEngine.buildTrainNodes();
@@ -4751,7 +5340,7 @@
                 const remaining = Math.max(0, cur - removed);
                 if (remaining === 0) this.extraTrainsByLine.delete(code);
                 else this.extraTrainsByLine.set(code, remaining);
-                const kpiEl = document.getElementById("kpiActiveTrains");
+                const kpiEl = typeof document !== "undefined" ? document.getElementById("kpiActiveTrains") : null;
                 if (kpiEl) kpiEl.textContent = String(this.trains.length);
                 if (rebuildDom && typeof SchematicMapEngine !== "undefined") {
                     SchematicMapEngine.buildTrainNodes();
@@ -4766,121 +5355,25 @@
         buildFleet() {
             this.trains = [];
             this.trainsById.clear();
+            this._fleetInitialized = true;
 
-            for (const line of NetworkStore.lines) {
-                if (line.status === "suspended") continue;
+            this.compileTrackRoutes();
 
-                // Agrupar paradas por rama (branch) y filtrar únicamente las operativas
-                // (o permitir unidades de prueba en S5 si está en pruebas)
-                const branches = new Map();
-                for (const stop of line.stops) {
-                    const bKey = stop.branch || "main";
-                    if (!branches.has(bKey)) branches.set(bKey, []);
-                    branches.get(bKey).push(stop);
-                }
-
-                for (const [branchName, rawStops] of branches.entries()) {
-                    // Filtrar paradas activas para circulación comercial
-                    let activeStops = rawStops.filter(s => s.segment_status === "operational");
-                    // En Sistema 5 (en pruebas estáticas/dinámicas) permitimos 2 unidades de prueba a baja velocidad
-                    const isTestCorridor = (line.code === "S5" && activeStops.length === 0);
-                    if (isTestCorridor) {
-                        activeStops = rawStops;
-                    }
-
-                    if (activeStops.length < 2) continue;
-
-                    // Número de convoyes simultáneos proporcional a la longitud y frecuencia (150s, 180s, 300s)
-                    const freq = Math.max(60, line.frequency_seconds || 180);
-                    let numUnits = Math.max(2, Math.min(18, Math.round((activeStops.length * 42) / freq)));
-                    if (line.code === "A") numUnits = 16; // Flota densa para el circuito de 124 estaciones
-                    if (isTestCorridor) numUnits = 2;
-
-                    for (let i = 0; i < numUnits; i++) {
-                        const dir = (i % 2 === 0) ? 1 : -1;
-                        const startIdx = Math.floor((i / numUnits) * (activeStops.length - 1));
-                        const startProgress = ((i * 0.37) % 0.85);
-                        const unitPrefix = line.network_type === "bus_articulado" ? "BRT" : "M";
-                        const trainId = `${unitPrefix}-${line.code}-${branchName === "main" ? "" : branchName + "-"}${101 + i}`;
-
-                        const trainObj = {
-                            id: trainId,
-                            lineCode: line.code,
-                            lineName: line.name,
-                            networkType: line.network_type,
-                            branch: branchName,
-                            serviceType: isTestCorridor ? "Prueba en Obra" : "Ordinario",
-                            isPremium: false,
-                            color: line.color,
-                            textColor: line.text_color,
-                            routeStops: activeStops,
-                            currentStopIndex: startIdx,
-                            segmentProgress: startProgress,
-                            direction: dir, // +1 hacia final de lista, -1 hacia inicio
-                            isCircular: Boolean(line.is_circular && branchName === "main"),
-                            dwellRemainingSec: 0,
-                            status: "En tránsito",
-                            occupancyPct: Math.min(98, Math.max(18, line.current_occupancy_pct + ((i * 11) % 24) - 12)),
-                            x: activeStops[startIdx].x,
-                            y: activeStops[startIdx].y,
-                            lat: activeStops[startIdx].lat,
-                            lng: activeStops[startIdx].lng,
-                            angleDeg: 0,
-                            currentSpeedKmh: line.max_speed_kmh
-                        };
-                        this.updateTrainPositionGeometry(trainObj);
-                        this.trains.push(trainObj);
-                        this.trainsById.set(trainObj.id, trainObj);
-                    }
-
-                    // Para la Línea A (Circuito Periférico 132,8 km):
-                    // Agregar la flota del Servicio Expreso Premium (frecuencia 300 s, 100 km/h, 20 estaciones clave)
-                    if (line.code === "A" && branchName === "main") {
-                        const premiumStops = activeStops.filter(s => s.is_premium_stop);
-                        if (premiumStops.length >= 10) {
-                            const numPremium = 8;
-                            for (let p = 0; p < numPremium; p++) {
-                                const dir = (p % 2 === 0) ? 1 : -1;
-                                const startIdx = Math.floor((p / numPremium) * premiumStops.length) % premiumStops.length;
-                                const trainId = `EXP-A-${201 + p}`;
-                                const premTrain = {
-                                    id: trainId,
-                                    lineCode: "A",
-                                    lineName: "Línea A (Servicio Premium)",
-                                    networkType: "metro",
-                                    branch: "premium_loop",
-                                    serviceType: "Premium (20 paradas · 300s)",
-                                    isPremium: true,
-                                    color: line.color,
-                                    textColor: "#ffffff",
-                                    routeStops: activeStops, // Recorre el trazado completo pero solo se detiene en is_premium_stop
-                                    currentStopIndex: Math.floor((p / numPremium) * (activeStops.length - 1)),
-                                    segmentProgress: (p * 0.29) % 0.9,
-                                    direction: dir,
-                                    isCircular: true,
-                                    dwellRemainingSec: 0,
-                                    status: "Servicio Expreso Premium",
-                                    occupancyPct: 54 + (p * 5) % 25,
-                                    x: activeStops[0].x,
-                                    y: activeStops[0].y,
-                                    lat: activeStops[0].lat,
-                                    lng: activeStops[0].lng,
-                                    angleDeg: 0,
-                                    currentSpeedKmh: line.premium_speed_kmh || 100.0
-                                };
-                                this.updateTrainPositionGeometry(premTrain);
-                                this.trains.push(premTrain);
-                                this.trainsById.set(premTrain.id, premTrain);
-                            }
-                        }
+            for (const line of (NetworkStore.lines || [])) {
+                if (!line || line.status === "suspended") continue;
+                const lineRoutes = this.routesByLine.get(String(line.code)) || [];
+                for (const route of lineRoutes) {
+                    const units = this.spawnBaseUnitsForRoute(route, line);
+                    for (const unit of units) {
+                        this.trains.push(unit);
+                        this.trainsById.set(unit.id, unit);
                     }
                 }
             }
 
-            const kpiEl = document.getElementById("kpiActiveTrains");
+            const kpiEl = typeof document !== "undefined" ? document.getElementById("kpiActiveTrains") : null;
             if (kpiEl) kpiEl.textContent = String(this.trains.length);
 
-            // Reaplicar convoyes de refuerzo activos tras reconstrucción de la flota base
             for (const [lCode, extraCnt] of Array.from(this.extraTrainsByLine.entries())) {
                 if (extraCnt > 0) {
                     this.extraTrainsByLine.set(lCode, 0);
@@ -4889,8 +5382,89 @@
             }
         },
 
+        syncWithRenderedTracks(sharedEdgeMap = null, { isDragging = false } = {}) {
+            if (this._isSyncingTracks) return;
+            this._isSyncingTracks = true;
+            try {
+                this.compileTrackRoutes(sharedEdgeMap);
+                if (!this._fleetInitialized && this.trains.length === 0) return;
+
+                let fleetCompositionChanged = false;
+                const coveredRouteKeys = new Set();
+
+                for (let i = this.trains.length - 1; i >= 0; i--) {
+                    const tr = this.trains[i];
+                    const line = NetworkStore.linesByCode.get(tr.lineCode);
+                    if (!line || line.status === "suspended") {
+                        if (!isDragging) {
+                            this.trainsById.delete(tr.id);
+                            this.trains.splice(i, 1);
+                            fleetCompositionChanged = true;
+                        }
+                        continue;
+                    }
+
+                    let route = tr.routeKey ? this.routesByKey.get(tr.routeKey) : null;
+                    if (!route) {
+                        const candidates = this.routesByLine.get(tr.lineCode) || [];
+                        const sameBranch = candidates.filter(r =>
+                            r.branchName === (tr.isPremium ? "main" : (tr.branch || "main"))
+                        );
+                        route = sameBranch[0] || candidates[0] || null;
+                    }
+
+                    if (!route) {
+                        if (!isDragging) {
+                            this.trainsById.delete(tr.id);
+                            this.trains.splice(i, 1);
+                            fleetCompositionChanged = true;
+                        }
+                        continue;
+                    }
+
+                    const oldLen = tr.routeLengthPx || route.totalLengthPx || 1;
+                    const ratio = oldLen > 0 ? Math.max(0, Math.min(1, (tr.distancePx || 0) / oldLen)) : 0;
+                    tr.routeKey = route.key;
+                    tr.distancePx = this.wrapDistance(route, ratio * route.totalLengthPx);
+                    tr.color = line.color;
+                    tr.textColor = tr.isPremium ? "#ffffff" : line.text_color;
+                    coveredRouteKeys.add(route.key);
+                    this.syncTrainDerivedFromRoute(tr, route);
+                }
+
+                if (!isDragging) {
+                    for (const line of (NetworkStore.lines || [])) {
+                        if (!line || line.status === "suspended") continue;
+                        const lineRoutes = this.routesByLine.get(String(line.code)) || [];
+                        for (const route of lineRoutes) {
+                            if (!coveredRouteKeys.has(route.key)) {
+                                const units = this.spawnBaseUnitsForRoute(route, line);
+                                for (const u of units) {
+                                    this.trains.push(u);
+                                    this.trainsById.set(u.id, u);
+                                    fleetCompositionChanged = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const kpiEl = typeof document !== "undefined" ? document.getElementById("kpiActiveTrains") : null;
+                if (kpiEl) kpiEl.textContent = String(this.trains.length);
+
+                if (fleetCompositionChanged && typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.buildTrainNodes === "function") {
+                    SchematicMapEngine.buildTrainNodes();
+                } else if (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.syncTrainsDOM === "function") {
+                    SchematicMapEngine.syncTrainsDOM();
+                }
+            } finally {
+                this._isSyncingTracks = false;
+            }
+        },
+
         getNextStopIndex(train) {
-            const n = train.routeStops.length;
+            const n = train.routeStops ? train.routeStops.length : 0;
+            if (n < 2) return 0;
             if (train.isCircular) {
                 return (train.currentStopIndex + train.direction + n) % n;
             }
@@ -4901,26 +5475,32 @@
         },
 
         updateTrainPositionGeometry(train) {
+            if (!train) return;
+            const route = train.routeKey ? this.routesByKey.get(train.routeKey) : null;
+            if (route && Number.isFinite(train.distancePx)) {
+                this.syncTrainDerivedFromRoute(train, route);
+                return;
+            }
+
             const stops = train.routeStops;
             if (!stops || stops.length < 2) return;
             const s1 = stops[train.currentStopIndex];
             const nextIdx = this.getNextStopIndex(train);
             const s2 = stops[nextIdx];
+            if (!s1 || !s2) return;
 
-            // Obtener coordenadas actualizadas desde NetworkStore.stationsById por si el usuario arrastró la estación
-            const st1 = NetworkStore.stationsById.get(s1.station_id) || s1;
-            const st2 = NetworkStore.stationsById.get(s2.station_id) || s2;
-
-            // Si el tren circula sobre un anillo circular perfecto sin waypoints, interpolar suavemente sobre el arco
-            const wpsFwd = Array.isArray(s1.waypoints) ? s1.waypoints : [];
-            const wpsRev = Array.isArray(s2.waypoints) ? s2.waypoints : [];
+            const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id)) || s1;
+            const st2 = NetworkStore.stationsById.get(normStationId(s2.station_id)) || s2;
+            const wpsFwd = sanitizeWaypoints(s1.waypoints);
+            const wpsRev = sanitizeWaypoints(s2.waypoints);
             const hasWaypoints = train.direction === 1 ? wpsFwd.length > 0 : wpsRev.length > 0;
             const ringGeom = (train.isCircular && !hasWaypoints && typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.detectCircularRingGeometry === "function")
                 ? SchematicMapEngine.detectCircularRingGeometry({ code: train.lineCode, is_circular: true }, stops)
                 : null;
 
-            const t = Math.max(0, Math.min(1, train.segmentProgress));
-            let px = st1.x, py = st1.y, ang = 0;
+            const t = Math.max(0, Math.min(1, train.segmentProgress || 0));
+            const dir = train.direction >= 0 ? 1 : -1;
+            let px = Number(st1.x) || 0, py = Number(st1.y) || 0, ang = 0;
 
             if (ringGeom) {
                 const a1 = Math.atan2(st1.y - ringGeom.cy, st1.x - ringGeom.cx);
@@ -4931,16 +5511,12 @@
                 const theta = a1 + dAng * t;
                 px = ringGeom.cx + ringGeom.R * Math.cos(theta);
                 py = ringGeom.cy + ringGeom.R * Math.sin(theta);
-                const tSign = dAng >= 0 ? 1 : -1;
+                const tSign = (dAng >= 0 ? 1 : -1) * dir;
                 ang = Math.atan2(tSign * Math.cos(theta), -tSign * Math.sin(theta)) * (180 / Math.PI);
             } else {
-                // Interpolar siguiendo los codos octilineales (0°/45°/90°) del tramo
-                let pts;
-                if (train.direction === 1) {
-                    pts = [[st1.x, st1.y], ...wpsFwd, [st2.x, st2.y]];
-                } else {
-                    pts = [[st1.x, st1.y], ...[...wpsRev].reverse(), [st2.x, st2.y]];
-                }
+                const pts = train.direction === 1
+                    ? [[st1.x, st1.y], ...wpsFwd, [st2.x, st2.y]]
+                    : [[st1.x, st1.y], ...[...wpsRev].reverse(), [st2.x, st2.y]];
 
                 let totalLen = 0;
                 const segLens = [];
@@ -4966,163 +5542,383 @@
 
             train.x = px;
             train.y = py;
-            train.lat = 19.420000 + ((1860.0 - py) / 54.0) / 111.195080;
-            train.lng = -99.140000 + ((px - 2120.0) / 54.0) / 104.868820;
+            const geo = this.logicalToLatLng(px, py);
+            train.lat = geo.lat;
+            train.lng = geo.lng;
             train.angleDeg = ang;
         },
 
-        step(now) {
-            const rawDt = Math.min(0.1, (now - this.lastFrameTime) / 1000.0);
-            this.lastFrameTime = now;
+        isTrainVisibleOnMap(train) {
+            if (!train) return false;
+            const line = NetworkStore.linesByCode.get(train.lineCode);
+            if (!line || line.status === "suspended") return false;
+            if (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.isLineVisible === "function") {
+                if (!SchematicMapEngine.isLineVisible(line)) return false;
+            }
+            const route = train.routeKey ? this.routesByKey.get(train.routeKey) : null;
+            if (!route || !route.segments || route.segments.length === 0) return false;
+            const seg = route.segments[Math.max(0, Math.min(route.segments.length - 1, train.activeSegmentIndex || 0))];
+            if (!seg) return false;
+            if (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.isSegmentMatchingInfraFilter === "function") {
+                if (!SchematicMapEngine.isSegmentMatchingInfraFilter(seg.fromStop)) return false;
+            }
+            return true;
+        },
 
-            const speedMult = NetworkStore.simSpeedMultiplier;
-            if (speedMult > 0) {
-                const simDt = rawDt * speedMult;
+        findNextScheduledStop(route, train) {
+            const L = route.totalLengthPx;
+            const stops = route.stops;
+            const stopDists = route.stopDistances;
+            const n = stops.length;
+            const dir = train.direction >= 0 ? 1 : -1;
+            const dNow = this.wrapDistance(route, train.distancePx);
+            const requirePremium = Boolean(train.isPremium && route.hasPremiumStops);
 
-                for (const train of this.trains) {
-                    const line = NetworkStore.linesByCode.get(train.lineCode);
-                    if (!line || line.status === "suspended") continue;
+            let best = null;
+            for (let idx = 0; idx < n; idx++) {
+                const stp = stops[idx];
+                const isTerminal = !route.isCircular && (idx === 0 || idx === n - 1);
+                if (requirePremium && !stp.is_premium_stop && !isTerminal) continue;
 
-                    const baseSpeed = train.isPremium
-                        ? (line.premium_speed_kmh || 100.0)
-                        : (line.max_speed_kmh || 50.0);
-                    const alertFactor = line.effective_speed_factor ?? 1.0;
+                const sDist = stopDists[idx];
+                let deltaD;
+                if (route.isCircular) {
+                    deltaD = dir === 1
+                        ? ((sDist - dNow + L) % L)
+                        : ((dNow - sDist + L) % L);
+                    if (deltaD <= this.MIN_AHEAD_DIST_PX || deltaD >= L - this.MIN_AHEAD_DIST_PX) continue;
+                } else {
+                    deltaD = (sDist - dNow) * dir;
+                    if (deltaD <= this.MIN_AHEAD_DIST_PX) continue;
+                }
 
-                    const currStop = train.routeStops[train.currentStopIndex];
-                    const nextIdx = this.getNextStopIndex(train);
-                    const nextStop = train.routeStops[nextIdx];
-                    const currentInfra = currStop?.segment_infrastructure || "subterraneo";
-                    const weatherFactor = (typeof WeatherEngine !== "undefined")
-                        ? WeatherEngine.getSpeedFactorForTrain(train, currentInfra)
-                        : 1.0;
-                    const brakingMult = (typeof WeatherEngine !== "undefined")
-                        ? WeatherEngine.getBrakingMultiplier(currentInfra)
-                        : 1.0;
+                if (!best || deltaD < best.distToStopPx) {
+                    best = { stopIdx: idx, stop: stp, stopDist: sDist, distToStopPx: deltaD };
+                }
+            }
 
-                    train.weatherFactor = weatherFactor;
-                    train.brakingMultiplier = brakingMult;
+            if (!best && n >= 2) {
+                const fallbackIdx = route.isCircular ? (dir === 1 ? 1 : n - 1) : (dir === 1 ? n - 1 : 0);
+                const fallbackDist = stopDists[fallbackIdx];
+                const deltaD = route.isCircular
+                    ? Math.max(1.0, dir === 1 ? ((fallbackDist - dNow + L) % L) : ((dNow - fallbackDist + L) % L))
+                    : Math.max(1.0, Math.abs(fallbackDist - dNow));
+                best = { stopIdx: fallbackIdx, stop: stops[fallbackIdx], stopDist: fallbackDist, distToStopPx: deltaD };
+            }
+            return best;
+        },
 
-                    if (train.dwellRemainingSec > 0) {
-                        train.dwellRemainingSec -= simDt;
-                        train.currentSpeedKmh = 0;
-                        train.isBraking = true;
-                        train.brakingReason = "Detenido en andén";
-                        if (train.dwellRemainingSec <= 0) {
+        getNextScheduledStopInfo(train) {
+            if (!train) return null;
+            const route = train.routeKey ? this.routesByKey.get(train.routeKey) : null;
+            if (!route) {
+                const nextIdx = this.getNextStopIndex(train);
+                return {
+                    stopIdx: nextIdx,
+                    stop: train.routeStops ? train.routeStops[nextIdx] : null,
+                    distToStopPx: 50,
+                    etaSec: Math.max(2, Math.round((1 - (train.segmentProgress || 0)) * 28))
+                };
+            }
+            const next = this.findNextScheduledStop(route, train);
+            if (!next) return null;
+            const line = NetworkStore.linesByCode.get(train.lineCode);
+            const cruiseKmh = Math.max(18, (train.isPremium ? (line?.premium_speed_kmh || 100) : (line?.max_speed_kmh || 50)) * (train.weatherFactor ?? 1) * (line?.effective_speed_factor ?? 1));
+            const etaSec = train.dwellRemainingSec > 0
+                ? Math.max(2, Math.round(train.dwellRemainingSec + (next.distToStopPx / (cruiseKmh * this.PX_PER_KMH_SEC))))
+                : Math.max(1, Math.round(next.distToStopPx / Math.max(0.5, cruiseKmh * this.PX_PER_KMH_SEC * 0.78)));
+            return { ...next, etaSec };
+        },
+
+        computeEtaToStation(train, stationId) {
+            if (!train) return null;
+            const targetId = normStationId(stationId);
+            const route = train.routeKey ? this.routesByKey.get(train.routeKey) : null;
+            if (!route) return null;
+
+            const idx = route.stops.findIndex(s => String(normStationId(s.station_id)) === String(targetId));
+            if (idx === -1) return null;
+
+            const line = NetworkStore.linesByCode.get(train.lineCode);
+            const speedMult = Math.max(0.25, NetworkStore.simSpeedMultiplier || 1.0);
+            const cruiseKmh = Math.max(18, (train.isPremium ? (line?.premium_speed_kmh || 100) : (line?.max_speed_kmh || 50)) * (train.weatherFactor ?? 1) * (line?.effective_speed_factor ?? 1));
+            const speedPx = cruiseKmh * this.PX_PER_KMH_SEC * speedMult;
+
+            const L = route.totalLengthPx;
+            const dNow = this.wrapDistance(route, train.distancePx);
+            const dTarget = route.stopDistances[idx];
+            const dir = train.direction >= 0 ? 1 : -1;
+
+            let distPx;
+            if (route.isCircular) {
+                distPx = dir === 1 ? ((dTarget - dNow + L) % L) : ((dNow - dTarget + L) % L);
+            } else if ((dir === 1 && dTarget >= dNow) || (dir === -1 && dTarget <= dNow)) {
+                distPx = Math.abs(dTarget - dNow);
+            } else {
+                // La estación quedó atrás: debe ir a terminal, invertir marcha y regresar
+                const dTerm = dir === 1 ? L : 0;
+                distPx = Math.abs(dTerm - dNow) + Math.abs(dTerm - dTarget);
+            }
+
+            if (distPx < 1.5 && train.dwellRemainingSec > 0) {
+                return 0;
+            }
+            return Math.max(2, Math.round((train.dwellRemainingSec || 0) + (distPx / Math.max(0.5, speedPx))));
+        },
+
+        computeHeadwayGapsByTrain() {
+            const groups = new Map();
+            for (const train of this.trains) {
+                if (!train.routeKey) continue;
+                const gKey = `${train.routeKey}|${train.direction >= 0 ? 1 : -1}|${train.serviceTier || "metro"}`;
+                if (!groups.has(gKey)) groups.set(gKey, []);
+                groups.get(gKey).push(train);
+            }
+
+            const gapMap = new Map();
+            for (const list of groups.values()) {
+                const count = list.length;
+                if (count < 2) {
+                    if (count === 1) gapMap.set(list[0].id, { gapAheadPx: Infinity, aheadTrain: null, groupSize: 1 });
+                    continue;
+                }
+                const route = this.routesByKey.get(list[0].routeKey);
+                if (!route) continue;
+                const L = route.totalLengthPx;
+                const dir = list[0].direction >= 0 ? 1 : -1;
+
+                list.sort((a, b) => (a.distancePx - b.distancePx) * dir);
+                for (let i = 0; i < count; i++) {
+                    const tr = list[i];
+                    let ahead = null;
+                    let gap = Infinity;
+                    if (i + 1 < count) {
+                        ahead = list[i + 1];
+                        gap = (ahead.distancePx - tr.distancePx) * dir;
+                    } else if (route.isCircular) {
+                        ahead = list[0];
+                        gap = ((ahead.distancePx - tr.distancePx) * dir + L) % L;
+                        if (gap === 0 && count > 1) gap = 0;
+                    }
+                    gapMap.set(tr.id, { gapAheadPx: Math.max(0, gap), aheadTrain: ahead, groupSize: count });
+                }
+            }
+            return gapMap;
+        },
+
+        stepSubInterval(dt) {
+            const gapMap = this.computeHeadwayGapsByTrain();
+
+            for (const train of this.trains) {
+                const line = NetworkStore.linesByCode.get(train.lineCode);
+                const route = train.routeKey ? this.routesByKey.get(train.routeKey) : null;
+                if (!line || line.status === "suspended" || !route) continue;
+
+                const segInfo = this.findSegmentAtDistance(route, train.distancePx);
+                const activeSeg = segInfo ? segInfo.seg : route.segments[0];
+                const currentInfra = activeSeg?.segmentInfrastructure || "subterraneo";
+                const isBrt = train.networkType === "bus_articulado";
+
+                const baseSpeed = train.isPremium
+                    ? (line.premium_speed_kmh || 100.0)
+                    : (line.max_speed_kmh || 50.0);
+                const alertFactor = line.effective_speed_factor ?? 1.0;
+                const weatherFactor = (typeof WeatherEngine !== "undefined")
+                    ? WeatherEngine.getSpeedFactorForTrain(train, currentInfra)
+                    : 1.0;
+                const brakingMult = (typeof WeatherEngine !== "undefined")
+                    ? WeatherEngine.getBrakingMultiplier(currentInfra)
+                    : 1.0;
+
+                train.weatherFactor = weatherFactor;
+                train.brakingMultiplier = brakingMult;
+
+                const hwInfo = gapMap.get(train.id) || { gapAheadPx: Infinity, aheadTrain: null, groupSize: 1 };
+                const safeGapPx = Math.max(46, Math.min(115, route.totalLengthPx / Math.max(2, hwInfo.groupSize * 2.2)));
+                const hardStopGapPx = isBrt ? 30 : 34;
+
+                if (train.dwellRemainingSec > 0) {
+                    train.dwellRemainingSec -= dt;
+                    train.speedPxSec = 0;
+                    train.currentSpeedKmh = 0;
+                    train.isBraking = true;
+                    train.brakingReason = train.headwayHeldAtStop
+                        ? "Regulación de intervalo SAE-BRT en estación"
+                        : "Detenido en andén";
+                    if (train.dwellRemainingSec <= 0) {
+                        if (isBrt && !train.headwayHeldAtStop && hwInfo.gapAheadPx < safeGapPx * 1.15) {
+                            train.dwellRemainingSec = Math.min(2.4, ((safeGapPx * 1.15 - hwInfo.gapAheadPx) / safeGapPx) * 2.4);
+                            train.headwayHeldAtStop = true;
+                            train.status = "Regulación de intervalo SAE-BRT en estación";
+                        } else {
                             train.dwellRemainingSec = 0;
+                            train.headwayHeldAtStop = false;
                             train.isBraking = false;
                             train.brakingReason = "";
                             train.status = weatherFactor < 0.85
                                 ? `Marcha regulada por clima (${Math.round(weatherFactor * 100)}%)`
                                 : (alertFactor < 0.85 ? "Marcha regulada PCCO" : (train.isPremium ? "Expreso en vía" : "En tránsito"));
                         }
-                        continue;
+                    }
+                    this.syncTrainDerivedFromRoute(train, route);
+                    continue;
+                }
+
+                const combinedFactor = Math.max(0.08, alertFactor * weatherFactor);
+                const vCruisePx = baseSpeed * combinedFactor * this.PX_PER_KMH_SEC;
+                const accelPx = (isBrt ? 22.0 : (train.isPremium ? 18.0 : 16.0)) * this.PX_PER_KMH_SEC;
+                const decelPx = ((isBrt ? 24.0 : (train.isPremium ? 19.0 : 18.0)) * this.PX_PER_KMH_SEC) / Math.max(1.0, brakingMult);
+
+                const nextStopTarget = this.findNextScheduledStop(route, train);
+                const distToStopPx = nextStopTarget ? nextStopTarget.distToStopPx : Infinity;
+
+                let vBrakePx = Infinity;
+                if (Number.isFinite(distToStopPx)) {
+                    vBrakePx = Math.sqrt(Math.max(0, 2.0 * decelPx * distToStopPx));
+                    if (distToStopPx < 4.5 && vBrakePx < 0.45) {
+                        vBrakePx = 0.45;
+                    }
+                }
+
+                let vHeadwayPx = Infinity;
+                let headwayActive = false;
+                if (hwInfo.gapAheadPx <= hardStopGapPx) {
+                    vHeadwayPx = 0;
+                    headwayActive = true;
+                } else if (hwInfo.gapAheadPx < safeGapPx) {
+                    const ratio = (hwInfo.gapAheadPx - hardStopGapPx) / Math.max(1, safeGapPx - hardStopGapPx);
+                    const aheadV = hwInfo.aheadTrain ? (hwInfo.aheadTrain.speedPxSec || 0) : 0;
+                    vHeadwayPx = Math.max(0, Math.min(vCruisePx * ratio, aheadV + 0.35));
+                    headwayActive = true;
+                }
+
+                const targetV = Math.max(0, Math.min(vCruisePx, vBrakePx, vHeadwayPx));
+                const curV = Number.isFinite(train.speedPxSec) ? train.speedPxSec : vCruisePx * 0.7;
+
+                let nextV;
+                if (curV < targetV) {
+                    nextV = Math.min(targetV, curV + accelPx * dt);
+                } else {
+                    const brakeRate = headwayActive ? decelPx * 1.45 : decelPx * 1.1;
+                    nextV = Math.max(targetV, curV - brakeRate * dt);
+                }
+                train.speedPxSec = nextV;
+
+                const stepDist = nextV * dt;
+                if (nextStopTarget && stepDist >= distToStopPx && distToStopPx < Infinity) {
+                    train.distancePx = this.wrapDistance(route, nextStopTarget.stopDist);
+                    train.speedPxSec = 0;
+                    train.currentSpeedKmh = 0;
+                    train.headwayHeldAtStop = false;
+                    train.isBraking = true;
+                    this.syncTrainDerivedFromRoute(train, route);
+
+                    const arrivedStop = nextStopTarget.stop;
+                    const isLinearTerminal = !route.isCircular && (nextStopTarget.stopIdx === 0 || nextStopTarget.stopIdx === route.stops.length - 1);
+                    if (isLinearTerminal) {
+                        train.direction = nextStopTarget.stopIdx === 0 ? 1 : -1;
+                        this.syncTrainDerivedFromRoute(train, route);
+                        this.emitLiveEvent(
+                            train,
+                            train.direction === -1 ? "Inversión de marcha en terminal" : "Salida despachada desde terminal"
+                        );
                     }
 
-                    // Curva cinemática realista: aceleración de salida y frenado progresivo anticipado (adaptado al clima)
-                    const brakingZone = Math.min(0.42, 0.16 * brakingMult);
-                    let kinematicsFactor = 1.0;
-                    let isBrakingNow = false;
-                    let brakingReason = "";
+                    const baseDwell = isBrt ? 2.4 : (train.isPremium ? 4.2 : 3.0);
+                    const transferDwell = arrivedStop?.is_transfer ? 1.0 : 0.0;
+                    const terminalDwell = isLinearTerminal ? 0.9 : 0.0;
+                    const extraWeatherDwell = (weatherFactor <= 0.55 && (currentInfra === "superficial" || currentInfra === "elevado")) ? 2.2 : 0.0;
 
-                    if (train.segmentProgress < 0.14) {
-                        kinematicsFactor = 0.45 + 0.55 * (train.segmentProgress / 0.14);
-                    } else if (train.segmentProgress > (1.0 - brakingZone)) {
-                        const brakeRatio = (train.segmentProgress - (1.0 - brakingZone)) / brakingZone;
-                        kinematicsFactor = Math.max(0.28, 1.0 - 0.72 * brakeRatio);
-                        isBrakingNow = true;
-                        brakingReason = brakingMult > 1.05
-                            ? `Frenado anticipado (${Math.round(brakingMult * 100)}%) hacia ${nextStop?.station_name || "andén"}`
-                            : `Frenado de aproximación a ${nextStop?.station_name || "andén"}`;
-                    }
+                    train.dwellRemainingSec = baseDwell + transferDwell + terminalDwell + extraWeatherDwell;
+                    train.brakingReason = extraWeatherDwell > 0
+                        ? "Retención segura en andén por clima severo"
+                        : "Detenido en andén";
+                    train.status = extraWeatherDwell > 0
+                        ? "Retención segura en andén por clima severo"
+                        : (isBrt ? "Ascenso/descenso en parabús BRT" : "Ascenso/descenso en andén (PSD abiertas)");
+                    continue;
+                }
 
-                    if (weatherFactor < 0.85) {
-                        isBrakingNow = true;
-                        if (!brakingReason) {
-                            brakingReason = `Reducción preventiva por ${WeatherEngine.current?.condition_label || "clima"} (${Math.round(weatherFactor * 100)}%)`;
-                        }
-                    } else if (alertFactor < 0.85) {
-                        isBrakingNow = true;
-                        if (!brakingReason) {
-                            brakingReason = `Regulación PCCO (${Math.round(alertFactor * 100)}%)`;
-                        }
-                    }
+                train.distancePx = this.wrapDistance(route, train.distancePx + train.direction * stepDist);
+                train.currentSpeedKmh = Math.round(nextV / this.PX_PER_KMH_SEC);
 
-                    const combinedFactor = Math.max(0.08, alertFactor * weatherFactor);
-                    const segmentRate = (baseSpeed / 1600.0) * combinedFactor * kinematicsFactor;
-                    train.isBraking = isBrakingNow;
-                    train.brakingReason = brakingReason;
-                    train.currentSpeedKmh = Math.round(baseSpeed * combinedFactor * kinematicsFactor);
-                    if (isBrakingNow && train.segmentProgress > (1.0 - brakingZone)) {
-                        train.status = brakingReason;
-                    } else if (weatherFactor < 0.85) {
-                        train.status = `Precaución climática (${Math.round(weatherFactor * 100)}%)`;
-                    } else if (alertFactor < 0.85) {
-                        train.status = "Marcha regulada PCCO";
-                    } else {
-                        train.status = train.isPremium ? "Expreso en vía" : "En tránsito";
-                    }
-                    train.segmentProgress += segmentRate * simDt;
+                const isApproachingStop = vBrakePx <= vCruisePx * 0.92 && Number.isFinite(distToStopPx);
+                let isBrakingNow = headwayActive || isApproachingStop;
+                let brakingReason = "";
 
-                    if (train.segmentProgress >= 1.0) {
-                        train.segmentProgress = 0.0;
-                        const n = train.routeStops.length;
+                if (headwayActive) {
+                    brakingReason = isBrt
+                        ? "Regulación de intervalo SAE-BRT"
+                        : `Control CBTC · Distancia segura (${Math.round(hwInfo.gapAheadPx)} u)`;
+                } else if (isApproachingStop && nextStopTarget?.stop) {
+                    brakingReason = brakingMult > 1.05
+                        ? `Frenado anticipado (${Math.round(brakingMult * 100)}%) hacia ${nextStopTarget.stop.station_name}`
+                        : `Frenado de aproximación a ${nextStopTarget.stop.station_name}`;
+                } else if (weatherFactor < 0.85) {
+                    isBrakingNow = true;
+                    brakingReason = `Reducción preventiva por ${WeatherEngine.current?.condition_label || "clima"} (${Math.round(weatherFactor * 100)}%)`;
+                } else if (alertFactor < 0.85) {
+                    isBrakingNow = true;
+                    brakingReason = `Regulación PCCO (${Math.round(alertFactor * 100)}%)`;
+                }
 
-                        if (train.isCircular) {
-                            train.currentStopIndex = (train.currentStopIndex + train.direction + n) % n;
-                        } else {
-                            train.currentStopIndex += train.direction;
-                            // Si llega a una estación terminal, invierte el sentido de marcha y regresa
-                            if (train.currentStopIndex >= n - 1) {
-                                train.currentStopIndex = n - 1;
-                                train.direction = -1;
-                                this.emitLiveEvent(train, "Inversión de marcha en terminal");
-                            } else if (train.currentStopIndex <= 0) {
-                                train.currentStopIndex = 0;
-                                train.direction = 1;
-                                this.emitLiveEvent(train, "Salida despachada desde terminal");
-                            }
-                        }
+                train.isBraking = isBrakingNow;
+                train.brakingReason = brakingReason;
+                if (brakingReason) {
+                    train.status = brakingReason;
+                } else if (weatherFactor < 0.85) {
+                    train.status = `Precaución climática (${Math.round(weatherFactor * 100)}%)`;
+                } else if (alertFactor < 0.85) {
+                    train.status = "Marcha regulada PCCO";
+                } else {
+                    train.status = train.isPremium ? "Expreso en vía" : "En tránsito";
+                }
 
-                        const arrivedStop = train.routeStops[train.currentStopIndex];
-                        const extraWeatherDwell = (weatherFactor <= 0.55 && (currentInfra === "superficial" || currentInfra === "elevado")) ? 2.2 : 0.0;
-                        // Los trenes Expresos Premium de Línea A solo hacen parada en las 20 estaciones clave
-                        if (train.isPremium && !arrivedStop.is_premium_stop) {
-                            train.dwellRemainingSec = 0;
-                            train.status = "Paso directo sin parada (Premium)";
-                        } else {
-                            train.dwellRemainingSec = (train.isPremium ? 4.5 : 3.2) + extraWeatherDwell;
-                            train.status = extraWeatherDwell > 0
-                                ? "Retención segura en andén por clima severo"
-                                : "Ascenso/descenso en andén (PSD abiertas)";
-                        }
-                    }
+                this.syncTrainDerivedFromRoute(train, route);
+            }
+        },
 
-                    this.updateTrainPositionGeometry(train);
+        step(now) {
+            const ts = Number.isFinite(now) ? now : (typeof performance !== "undefined" ? performance.now() : Date.now());
+            const rawDt = Math.max(0, Math.min(0.1, (ts - this.lastFrameTime) / 1000.0));
+            this.lastFrameTime = ts;
+
+            const speedMult = NetworkStore.simSpeedMultiplier;
+            if (speedMult > 0 && rawDt > 0) {
+                const totalSimDt = rawDt * speedMult;
+                const steps = Math.max(1, Math.min(this.MAX_SUBSTEPS_PER_FRAME, Math.ceil(totalSimDt / this.MAX_SUBSTEP_SEC)));
+                const dt = totalSimDt / steps;
+                for (let s = 0; s < steps; s++) {
+                    this.stepSubInterval(dt);
                 }
             }
 
             // Actualizar posiciones DOM/SVG y marcadores Leaflet sin recrear nodos
-            SchematicMapEngine.syncTrainsDOM();
-            if (NetworkStore.viewMode === "geo") {
+            if (typeof SchematicMapEngine !== "undefined") {
+                SchematicMapEngine.syncTrainsDOM();
+            }
+            if (NetworkStore.viewMode === "geo" && typeof GeoMapEngine !== "undefined") {
                 GeoMapEngine.syncTrainsGeo();
             }
 
             // Actualizar panel inspector si hay un tren o estación seleccionados
-            if (NetworkStore.selectedTrainId && Math.floor(now / 350) !== Math.floor((now - 16) / 350)) {
+            if (NetworkStore.selectedTrainId && Math.floor(ts / 350) !== Math.floor((ts - 16) / 350)) {
                 ControlCenterUI.renderTrainInspector(NetworkStore.selectedTrainId);
             }
-            if (NetworkStore.selectedStationId && Math.floor(now / 800) !== Math.floor((now - 16) / 800)) {
+            if (NetworkStore.selectedStationId && Math.floor(ts / 800) !== Math.floor((ts - 16) / 800)) {
                 ControlCenterUI.updateStationArrivalsLive(NetworkStore.selectedStationId);
             }
 
-            requestAnimationFrame((t) => this.step(t));
+            if (typeof requestAnimationFrame === "function") {
+                requestAnimationFrame((t) => this.step(t));
+            }
         },
 
         emitLiveEvent(train, actionText) {
             this.eventCounter++;
             if (this.eventCounter % 7 !== 0) return; // Dosificar el ticker para lectura cómoda
-            const stop = train.routeStops[train.currentStopIndex];
-            if (!stop) return;
+            const stop = train.routeStops && train.routeStops[train.currentStopIndex];
+            if (!stop || typeof ControlCenterUI === "undefined" || typeof ControlCenterUI.appendTickerEvent !== "function") return;
             ControlCenterUI.appendTickerEvent(
                 train.lineCode,
                 train.color,
@@ -5953,7 +6749,7 @@
             }
             const pts = [];
             for (const sp of stops) {
-                const st = NetworkStore.stationsById.get(sp.station_id) || sp;
+                const st = NetworkStore.stationsById.get(normStationId(sp.station_id)) || sp;
                 if (st == null || st.x == null || st.y == null) continue;
                 pts.push([Number(st.x), Number(st.y)]);
             }
@@ -5993,23 +6789,13 @@
             };
         },
 
-        renderTracksAndStations() {
-            const tracksLayer = document.getElementById("svgLayerTracks");
-            const trackHitsLayer = document.getElementById("svgLayerTrackHits");
-            const stationsLayer = document.getElementById("svgLayerStations");
-            const terminalBadgesLayer = document.getElementById("svgLayerTerminalBadges");
-            const tagsLayer = document.getElementById("svgLayerStationTags");
-            const labelsLayer = document.getElementById("svgLayerLabels");
-            if (!tracksLayer || !stationsLayer || !labelsLayer) return;
+        canonicalEdgeKey(id1, id2) {
+            const a = String(normStationId(id1));
+            const b = String(normStationId(id2));
+            return a <= b ? `${a}:${b}` : `${b}:${a}`;
+        },
 
-            let tracksCasingHtml = "";
-            let tracksHtml = "";
-            let trackHitsHtml = "";
-            const visibleStationIds = new Set();
-            const widthScale = NetworkStore.trackWidthScale || 1.0;
-            const visibleTrackSegs = [];
-
-            // Pre-calcular tramos compartidos por 2+ líneas para dibujarlos en paralelo limpio sin encimarse
+        computeSharedEdgeMap() {
             const sharedEdgeMap = new Map();
             for (const line of NetworkStore.lines) {
                 if (!this.isLineVisible(line)) continue;
@@ -6027,15 +6813,35 @@
                         const s1 = stops[i];
                         const s2 = stops[(i + 1) % n];
                         if (!this.isSegmentMatchingInfraFilter(s1)) continue;
-                        if ((Array.isArray(s1.waypoints) && s1.waypoints.length > 0)) continue;
-                        const a = Math.min(Number(s1.station_id), Number(s2.station_id));
-                        const b = Math.max(Number(s1.station_id), Number(s2.station_id));
-                        const edgeKey = `${a}:${b}`;
+                        if (sanitizeWaypoints(s1.waypoints).length > 0) continue;
+                        const edgeKey = this.canonicalEdgeKey(s1.station_id, s2.station_id);
                         if (!sharedEdgeMap.has(edgeKey)) sharedEdgeMap.set(edgeKey, []);
                         sharedEdgeMap.get(edgeKey).push(`${line.code}|${branchName}|${i}`);
                     }
                 }
             }
+            return sharedEdgeMap;
+        },
+
+        renderTracksAndStations() {
+            const tracksLayer = document.getElementById("svgLayerTracks");
+            const trackHitsLayer = document.getElementById("svgLayerTrackHits");
+            const stationsLayer = document.getElementById("svgLayerStations");
+            const terminalBadgesLayer = document.getElementById("svgLayerTerminalBadges");
+            const tagsLayer = document.getElementById("svgLayerStationTags");
+            const labelsLayer = document.getElementById("svgLayerLabels");
+            if (!tracksLayer || !stationsLayer || !labelsLayer) return;
+
+            let tracksCasingHtml = "";
+            let tracksHtml = "";
+            let trackHitsHtml = "";
+            const visibleStationIds = new Set();
+            const widthScale = NetworkStore.trackWidthScale || 1.0;
+            const visibleTrackSegs = [];
+
+            // Pre-calcular tramos compartidos por 2+ líneas para dibujarlos en paralelo limpio sin encimarse
+            const sharedEdgeMap = this.computeSharedEdgeMap();
+            this._lastSharedEdgeMap = sharedEdgeMap;
 
             // 1. Renderizar trazados por línea y segmento con uniones limpias y paralelismo en tramos compartidos
             for (const line of NetworkStore.lines) {
@@ -6061,8 +6867,8 @@
                     for (let i = 0; i < limit; i++) {
                         const s1 = stops[i];
                         const s2 = stops[(i + 1) % n];
-                        const st1 = NetworkStore.stationsById.get(s1.station_id) || s1;
-                        const st2 = NetworkStore.stationsById.get(s2.station_id) || s2;
+                        const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id)) || s1;
+                        const st2 = NetworkStore.stationsById.get(normStationId(s2.station_id)) || s2;
 
                         const matchesInfra = this.isSegmentMatchingInfraFilter(s1);
                         const segOpacity = matchesInfra ? lineOpacity : 0.07;
@@ -6084,7 +6890,7 @@
                         ) * widthScale;
                         const p1 = this.logicalToSvgCoords(st1.x, st1.y);
                         const p2 = this.logicalToSvgCoords(st2.x, st2.y);
-                        const wps = Array.isArray(s1.waypoints) ? s1.waypoints : [];
+                        const wps = sanitizeWaypoints(s1.waypoints);
                         const scaledWps = wps.map(wp => {
                             const spWp = this.logicalToSvgCoords(wp[0], wp[1]);
                             return [spWp.x, spWp.y];
@@ -6094,15 +6900,14 @@
 
                         // Desplazamiento paralelo en tramos compartidos rectos
                         if (visible && matchesInfra && wps.length === 0) {
-                            const aId = Math.min(Number(s1.station_id), Number(s2.station_id));
-                            const bId = Math.max(Number(s1.station_id), Number(s2.station_id));
-                            const edgeList = sharedEdgeMap.get(`${aId}:${bId}`);
+                            const edgeKey = this.canonicalEdgeKey(s1.station_id, s2.station_id);
+                            const edgeList = sharedEdgeMap.get(edgeKey);
                             if (edgeList && edgeList.length > 1) {
                                 const segTag = `${line.code}|${branchName}|${i}`;
                                 const idxInEdge = edgeList.indexOf(segTag);
                                 if (idxInEdge >= 0) {
                                     usedSharedOffset = true;
-                                    const dirSign = Number(s1.station_id) <= Number(s2.station_id) ? 1 : -1;
+                                    const dirSign = String(normStationId(s1.station_id)) <= String(normStationId(s2.station_id)) ? 1 : -1;
                                     const dx = p2.x - p1.x;
                                     const dy = p2.y - p1.y;
                                     const len = Math.hypot(dx, dy) || 1;
@@ -6574,6 +7379,9 @@
             if (typeof RealtimeAlertEngine !== "undefined" && typeof RealtimeAlertEngine.renderMapBeacons === "function") {
                 RealtimeAlertEngine.renderMapBeacons();
             }
+            if (typeof TrainSimulationEngine !== "undefined" && typeof TrainSimulationEngine.syncWithRenderedTracks === "function") {
+                TrainSimulationEngine.syncWithRenderedTracks(sharedEdgeMap, { isDragging: Boolean(this.dragTarget) });
+            }
         },
 
         renderCorridors() {
@@ -6810,8 +7618,8 @@
                 if (!g) continue;
 
                 const line = NetworkStore.linesByCode.get(train.lineCode);
-                const visible = line && this.isLineVisible(line);
-                if (!visible) {
+                const visible = TrainSimulationEngine.isTrainVisibleOnMap(train);
+                if (!visible || !line) {
                     g.setAttribute("display", "none");
                     continue;
                 }
@@ -8062,7 +8870,9 @@
                     }).bindTooltip(`${train.id} · ${train.lineName}`);
                 }
                 m.on("click", () => ControlCenterUI.selectTrain(train.id));
-                m.addTo(this.trainLayerGroup);
+                if (TrainSimulationEngine.isTrainVisibleOnMap(train)) {
+                    m.addTo(this.trainLayerGroup);
+                }
                 TrainSimulationEngine.geoTrainMarkers.set(train.id, m);
             }
 
@@ -8070,12 +8880,21 @@
         },
 
         syncTrainsGeo() {
-            if (!this.map) return;
+            if (!this.map || !this.trainLayerGroup) return;
             for (const train of TrainSimulationEngine.trains) {
                 const m = TrainSimulationEngine.geoTrainMarkers.get(train.id);
-                if (m) {
-                    m.setLatLng([train.lat, train.lng]);
+                if (!m) continue;
+                const visible = TrainSimulationEngine.isTrainVisibleOnMap(train);
+                if (!visible) {
+                    if (typeof this.trainLayerGroup.hasLayer === "function" ? this.trainLayerGroup.hasLayer(m) : true) {
+                        this.trainLayerGroup.removeLayer(m);
+                    }
+                    continue;
                 }
+                if (typeof this.trainLayerGroup.hasLayer === "function" && !this.trainLayerGroup.hasLayer(m)) {
+                    m.addTo(this.trainLayerGroup);
+                }
+                m.setLatLng([train.lat, train.lng]);
             }
         }
     };
@@ -9791,18 +10610,24 @@
                 const firstStopName = ln.stops[0]?.station_name || "Terminal A";
                 const lastStopName = ln.stops[ln.stops.length - 1]?.station_name || "Terminal B";
 
-                // Calcular ETA realista basado en distancia euclidiana y frecuencia de línea
+                // Calcular ETA realista basado en distancia real sobre vía compilada
                 for (const tr of lineTrains) {
                     if (tr.isPremium && !st.is_premium_stop) continue; // Los Premium no paran en estaciones ordinarias
-                    const distPx = Math.hypot(tr.x - st.x, tr.y - st.y);
-                    const etaSec = Math.max(8, Math.round((distPx / Math.max(25, tr.currentSpeedKmh || 45)) * 18));
-                    const dest = tr.direction === 1 ? lastStopName : firstStopName;
+                    const trackEta = TrainSimulationEngine.computeEtaToStation(tr, st.id);
+                    if (tr.routeKey && trackEta === null) continue;
+                    const etaSec = trackEta !== null
+                        ? trackEta
+                        : Math.max(8, Math.round((Math.hypot(tr.x - st.x, tr.y - st.y) / Math.max(25, tr.currentSpeedKmh || 45)) * 18));
+                    const trStops = (Array.isArray(tr.routeStops) && tr.routeStops.length > 0) ? tr.routeStops : ln.stops;
+                    const rFirst = trStops[0]?.station_name || firstStopName;
+                    const rLast = trStops[trStops.length - 1]?.station_name || lastStopName;
+                    const dest = tr.direction === 1 ? rLast : rFirst;
                     upcoming.push({
                         lineCode: ln.code,
                         color: ln.color,
                         textColor: ln.text_color,
                         trainId: tr.id,
-                        dest: ln.is_circular ? (tr.direction === 1 ? "Circuito Horario" : "Circuito Antihorario") : `Dir. ${dest}`,
+                        dest: tr.isCircular ? (tr.direction === 1 ? "Circuito Horario" : "Circuito Antihorario") : `Dir. ${dest}`,
                         isPremium: tr.isPremium,
                         etaSec
                     });
@@ -9863,15 +10688,19 @@
 
             const ln = NetworkStore.linesByCode.get(tr.lineCode);
             const currStop = tr.routeStops[tr.currentStopIndex];
-            const nextIdx = TrainSimulationEngine.getNextStopIndex(tr);
-            const nextStop = tr.routeStops[nextIdx];
+            const nextInfo = typeof TrainSimulationEngine.getNextScheduledStopInfo === "function"
+                ? TrainSimulationEngine.getNextScheduledStopInfo(tr)
+                : null;
+            const nextIdx = nextInfo ? nextInfo.stopIdx : TrainSimulationEngine.getNextStopIndex(tr);
+            const nextStop = nextInfo?.stop || tr.routeStops[nextIdx];
+            const adjNextStop = tr.routeStops[TrainSimulationEngine.getNextStopIndex(tr)];
             const terminalStop = tr.direction === 1
                 ? tr.routeStops[tr.routeStops.length - 1]
                 : tr.routeStops[0];
 
-            const etaNextSec = Math.max(2, Math.round((1 - tr.segmentProgress) * 28));
-            const chainageKm = currStop && nextStop
-                ? (currStop.chainage_km + (nextStop.chainage_km - currStop.chainage_km) * tr.segmentProgress).toFixed(3)
+            const etaNextSec = nextInfo ? nextInfo.etaSec : Math.max(2, Math.round((1 - tr.segmentProgress) * 28));
+            const chainageKm = currStop && adjNextStop
+                ? (currStop.chainage_km + (adjNextStop.chainage_km - currStop.chainage_km) * tr.segmentProgress).toFixed(3)
                 : "0.000";
 
             contentEl.innerHTML = `
@@ -13947,6 +14776,13 @@
             console.error("Error inicializando SMyT:", err);
             showToast("Error cargando datos de la red. Reintenta recargar la página.");
         }
+    }
+
+    if (typeof globalThis !== "undefined" && globalThis.__SIMMA_TEST_HOOKS__) {
+        globalThis.__SIMMA_TEST_HOOKS__.NetworkStore = NetworkStore;
+        globalThis.__SIMMA_TEST_HOOKS__.TrainSimulationEngine = TrainSimulationEngine;
+        globalThis.__SIMMA_TEST_HOOKS__.SchematicMapEngine = SchematicMapEngine;
+        globalThis.__SIMMA_TEST_HOOKS__.GeoMapEngine = GeoMapEngine;
     }
 
     document.addEventListener("DOMContentLoaded", bootstrap);

@@ -347,6 +347,7 @@ class TestCircularLayout:
 
         line_a.refresh_from_db()
         assert (line_a.custom_geometry or {}).get("line_a_auto_circularized_v2") is True
+        assert (line_a.custom_geometry or {}).get("line_a_rectified_interior_v3") is True
         coords_after = [(st.x, st.y) for st in Station.objects.filter(id__in=[s.id for s in stops_st]).order_by("id")]
         fit_cx, fit_cy, fit_r = fit_circle_kasa(coords_after)
         assert all(abs(math.hypot(x - fit_cx, y - fit_cy) - fit_r) <= 0.3 for x, y in coords_after)
@@ -361,3 +362,88 @@ class TestCircularLayout:
         assert second_res is None
         edited_st.refresh_from_db()
         assert abs(edited_st.x - (coords_after[0][0] + 45.0)) < 0.1
+
+    def test_circularize_zero_fisheye_preserves_straight_interior_lines_and_rectifies_warped(self, db, monkeypatch, tmp_path):
+        """
+        Caso A: interior octilineal recto + anillo poligonal -> tras circularizar, todos los tramos
+        interiores conservan exactamente 0°/45°/90° (cero ojo de pez) y los conectores al anillo son octilineales.
+        Caso B: anillo circular + interior deformado por ojo de pez (~12°) -> al rectificar, el radio se amplía
+        y los tramos interiores vuelven a ejes exactos 0°/45°/90° sin perder estaciones ni tramos.
+        """
+        from network import seed
+        from network.circular_layout import _octilinear_deviation_deg
+
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", tmp_path / "user_network_edits.json")
+        cx, cy = 2120.0, 1860.0
+
+        # --- Caso A: Interior recto y anillo poligonal achatado ---
+        line_a = TransitLine.objects.create(
+            code="AC",
+            name="Circuito Sin Ojo de Pez",
+            route_title="Circuito",
+            color="#0F7173",
+            text_color="#FFFFFF",
+            network_type="metro",
+            line_subtype="convencional",
+            is_circular=True,
+        )
+        oct_pts = [
+            (2120.0, 1060.0), (2680.0, 1290.0), (2920.0, 1860.0), (2680.0, 2430.0),
+            (2120.0, 2660.0), (1560.0, 2430.0), (1320.0, 1860.0), (1560.0, 1290.0),
+        ]
+        ring_sts = []
+        for idx, (x, y) in enumerate(oct_pts):
+            st = Station.objects.create(code=f"zf-r-{idx}", name=f"R {idx}", x=x, y=y, lat=19.42, lng=-99.14)
+            ring_sts.append(st)
+            LineStation.objects.create(line=line_a, station=st, sequence=idx, branch="main")
+
+        # Línea interior horizontal + diagonal exacta a 45° conectada a los extremos del anillo
+        l_int = TransitLine.objects.create(
+            code="INT",
+            name="Interior Recta",
+            route_title="Interior",
+            color="#D9232E",
+            text_color="#FFFFFF",
+            network_type="metro",
+            line_subtype="convencional",
+        )
+        st_in1 = Station.objects.create(code="zf-in-1", name="In 1", x=1450.0, y=1860.0, lat=19.42, lng=-99.14)
+        st_in2 = Station.objects.create(code="zf-in-2", name="In 2", x=2120.0, y=1860.0, lat=19.42, lng=-99.14)
+        st_in3 = Station.objects.create(code="zf-in-3", name="In 3", x=2620.0, y=1360.0, lat=19.42, lng=-99.14)
+        LineStation.objects.create(line=l_int, station=ring_sts[6], sequence=0, branch="main")
+        LineStation.objects.create(line=l_int, station=st_in1, sequence=1, branch="main")
+        LineStation.objects.create(line=l_int, station=st_in2, sequence=2, branch="main")
+        LineStation.objects.create(line=l_int, station=st_in3, sequence=3, branch="main")
+        LineStation.objects.create(line=l_int, station=ring_sts[1], sequence=4, branch="main")
+
+        res_a = circularize_circular_line(line_a, morph_neighbors=True, adapt_branches=True, rectify_interior=True, expand_ring=True, persist=True)
+        assert res_a["rectified_interior_count"] == 0  # El interior ya era recto, no se tocó
+
+        st_in1.refresh_from_db()
+        st_in2.refresh_from_db()
+        st_in3.refresh_from_db()
+        assert (st_in1.x, st_in1.y) == (1450.0, 1860.0)
+        assert (st_in2.x, st_in2.y) == (2120.0, 1860.0)
+        assert (st_in3.x, st_in3.y) == (2620.0, 1360.0)
+
+        # --- Caso B: Simular deformación ojo de pez previa (~12°) fuera del núcleo con anillo ya circular ---
+        # Mantener st_in2 en el núcleo y torcer st_in1 y st_in3 (en la corona exterior del interior) fuera de ejes 0°/45°/90°
+        st_in1.x, st_in1.y = 1450.0, 1995.0  # ~11.4° respecto a (2120, 1860)
+        st_in1.save()
+        st_in3.x, st_in3.y = 2620.0, 1480.0  # desviado de la diagonal 45° (2620, 1360)
+        st_in3.save()
+        r_before = res_a["radius"]
+
+        res_b = circularize_circular_line(line_a, morph_neighbors=True, adapt_branches=True, rectify_interior=True, expand_ring=True, persist=True)
+        assert res_b["rectified_interior_count"] >= 3
+        assert res_b["radius"] > r_before
+
+        st_in1.refresh_from_db()
+        st_in2.refresh_from_db()
+        st_in3.refresh_from_db()
+
+        dev_12 = _octilinear_deviation_deg(st_in2.x - st_in1.x, st_in2.y - st_in1.y)
+        dev_23 = _octilinear_deviation_deg(st_in3.x - st_in2.x, st_in3.y - st_in2.y)
+        assert dev_12 <= 0.5
+        assert dev_23 <= 0.5
+        assert LineStation.objects.filter(line=l_int).count() == 5

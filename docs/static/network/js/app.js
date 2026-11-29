@@ -367,6 +367,175 @@
         return { cx, cy, R: sumR / n };
     }
 
+    const TAN_22_5 = Math.tan((22.5 * Math.PI) / 180.0);
+
+    function pointInPolygon(x, y, poly) {
+        const n = Array.isArray(poly) ? poly.length : 0;
+        if (n < 3) return false;
+        let inside = false;
+        for (let i = 0, j = n - 1; i < n; j = i++) {
+            const xi = poly[i][0], yi = poly[i][1];
+            const xj = poly[j][0], yj = poly[j][1];
+            if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / ((yj - yi) + 1e-12) + xi)) {
+                inside = !inside;
+            }
+        }
+        return inside;
+    }
+
+    function octilinearDeviationDeg(dx, dy) {
+        const ang = (((Math.atan2(dy, dx) * 180.0) / Math.PI) % 360.0 + 360.0) % 360.0;
+        return Math.abs(((ang + 22.5) % 45.0) - 22.5);
+    }
+
+    function classifyOctilinearAxis(dx, dy) {
+        const adx = Math.abs(dx);
+        const ady = Math.abs(dy);
+        if (ady <= adx * TAN_22_5) return "H";
+        if (adx <= ady * TAN_22_5) return "V";
+        return (dx * dy) >= 0 ? "D+" : "D-";
+    }
+
+    function computeOctilinearConnectorWaypoints(pFrom, pTo, cx, cy, radius, keepInside) {
+        const x1 = Number(pFrom[0]), y1 = Number(pFrom[1]);
+        const x2 = Number(pTo[0]), y2 = Number(pTo[1]);
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const adx = Math.abs(dx);
+        const ady = Math.abs(dy);
+        if (adx < 1.0 || ady < 1.0 || Math.abs(adx - ady) < 1.0) return [];
+        const sx = dx >= 0 ? 1.0 : -1.0;
+        const sy = dy >= 0 ? 1.0 : -1.0;
+        const wpA = adx >= ady
+            ? [Math.round((x2 - sx * ady) * 10) / 10, Math.round(y1 * 10) / 10]
+            : [Math.round(x1 * 10) / 10, Math.round((y2 - sy * adx) * 10) / 10];
+        const wpB = adx >= ady
+            ? [Math.round((x1 + sx * ady) * 10) / 10, Math.round(y2 * 10) / 10]
+            : [Math.round(x2 * 10) / 10, Math.round((y1 + sy * adx) * 10) / 10];
+        const ort1 = [Math.round(x1 * 10) / 10, Math.round(y2 * 10) / 10];
+        const ort2 = [Math.round(x2 * 10) / 10, Math.round(y1 * 10) / 10];
+        const ra = Math.hypot(wpA[0] - cx, wpA[1] - cy);
+        const rb = Math.hypot(wpB[0] - cx, wpB[1] - cy);
+        if (keepInside) {
+            if (ra < radius - 6.0) return [wpA];
+            if (rb < radius - 6.0) return [wpB];
+            return Math.hypot(ort1[0] - cx, ort1[1] - cy) <= Math.hypot(ort2[0] - cx, ort2[1] - cy) ? [ort1] : [ort2];
+        }
+        if (rb > radius + 6.0) return [wpB];
+        if (ra > radius + 6.0) return [wpA];
+        return Math.hypot(ort1[0] - cx, ort1[1] - cy) >= Math.hypot(ort2[0] - cx, ort2[1] - cy) ? [ort1] : [ort2];
+    }
+
+    function rectifyInteriorOctilinear(interiorIds, coordsById, allSegments, cx, cy, refRadius) {
+        if (!interiorIds || interiorIds.size === 0) return { rectCoords: new Map(), rectWps: new Map() };
+        const nodes = new Map();
+        const origNodes = new Map();
+        const isCore = new Map();
+        const coreLimit = 0.55 * Math.max(120.0, refRadius);
+        for (const nid of interiorIds) {
+            const p = coordsById.get(nid);
+            nodes.set(nid, [p[0], p[1]]);
+            origNodes.set(nid, [p[0], p[1]]);
+            isCore.set(nid, Math.hypot(p[0] - cx, p[1] - cy) <= coreLimit);
+        }
+
+        const segChains = new Map();
+        const edges = [];
+        let wpCounter = 0;
+        for (const seg of allSegments) {
+            if (!interiorIds.has(seg.uId) || !interiorIds.has(seg.vId)) continue;
+            const chain = [seg.uId];
+            for (const wp of (seg.wps || [])) {
+                if (Array.isArray(wp) && wp.length >= 2) {
+                    const vid = `__wp_${wpCounter++}`;
+                    const wx = Number(wp[0]), wy = Number(wp[1]);
+                    nodes.set(vid, [wx, wy]);
+                    origNodes.set(vid, [wx, wy]);
+                    isCore.set(vid, Math.hypot(wx - cx, wy - cy) <= coreLimit);
+                    chain.push(vid);
+                }
+            }
+            chain.push(seg.vId);
+            segChains.set(seg.segKey, chain);
+            for (let i = 0; i < chain.length - 1; i++) {
+                const a = chain[i], b = chain[i + 1];
+                const pa = nodes.get(a), pb = nodes.get(b);
+                const dx = pb[0] - pa[0], dy = pb[1] - pa[1];
+                if (Math.hypot(dx, dy) < 1.0) continue;
+                edges.push([a, b, classifyOctilinearAxis(dx, dy)]);
+            }
+        }
+        if (edges.length === 0) return { rectCoords: new Map(origNodes), rectWps: new Map() };
+
+        const maxDisp = Math.max(240.0, 0.25 * Math.max(120.0, refRadius));
+        for (let iter = 0; iter < 220; iter++) {
+            for (const [a, b, axis] of edges) {
+                const ca = isCore.get(a), cb = isCore.get(b);
+                if (ca && cb) continue;
+                let fa = 0.5, fb = 0.5;
+                if (ca && !cb) { fa = 0.0; fb = 1.0; }
+                else if (cb && !ca) { fa = 1.0; fb = 0.0; }
+                const pa = nodes.get(a), pb = nodes.get(b);
+                if (axis === "H") {
+                    const diff = pb[1] - pa[1];
+                    pa[1] += diff * fa;
+                    pb[1] -= diff * fb;
+                } else if (axis === "V") {
+                    const diff = pb[0] - pa[0];
+                    pa[0] += diff * fa;
+                    pb[0] -= diff * fb;
+                } else if (axis === "D+") {
+                    const err = (pb[0] - pa[0]) - (pb[1] - pa[1]);
+                    pa[0] += 0.5 * err * fa;
+                    pa[1] -= 0.5 * err * fa;
+                    pb[0] -= 0.5 * err * fb;
+                    pb[1] += 0.5 * err * fb;
+                } else {
+                    const err = (pb[0] - pa[0]) + (pb[1] - pa[1]);
+                    pa[0] += 0.5 * err * fa;
+                    pa[1] += 0.5 * err * fa;
+                    pb[0] -= 0.5 * err * fb;
+                    pb[1] -= 0.5 * err * fb;
+                }
+            }
+            for (const [nid, pos] of nodes.entries()) {
+                const orig = origNodes.get(nid);
+                const dxo = pos[0] - orig[0], dyo = pos[1] - orig[1];
+                const dist = Math.hypot(dxo, dyo);
+                if (dist > maxDisp) {
+                    const sc = maxDisp / dist;
+                    pos[0] = orig[0] + dxo * sc;
+                    pos[1] = orig[1] + dyo * sc;
+                }
+            }
+        }
+
+        const rectCoords = new Map();
+        for (const [nid, pos] of nodes.entries()) {
+            if (typeof nid !== "string" || !nid.startsWith("__wp_")) {
+                rectCoords.set(nid, [Math.round(pos[0] * 2.0) / 2.0, Math.round(pos[1] * 2.0) / 2.0]);
+            }
+        }
+        const rectWps = new Map();
+        for (const [segKey, chain] of segChains.entries()) {
+            const rebuilt = [];
+            for (let i = 0; i < chain.length - 1; i++) {
+                const a = chain[i], b = chain[i + 1];
+                const pa = rectCoords.has(a) ? rectCoords.get(a) : [Math.round(nodes.get(a)[0] * 2.0) / 2.0, Math.round(nodes.get(a)[1] * 2.0) / 2.0];
+                const pb = rectCoords.has(b) ? rectCoords.get(b) : [Math.round(nodes.get(b)[0] * 2.0) / 2.0, Math.round(nodes.get(b)[1] * 2.0) / 2.0];
+                const dx = pb[0] - pa[0], dy = pb[1] - pa[1];
+                if (Math.hypot(dx, dy) >= 1.0 && octilinearDeviationDeg(dx, dy) > 0.45) {
+                    rebuilt.push(...computeOctilinearConnectorWaypoints(pa, pb, cx, cy, refRadius * 2.0, true));
+                }
+                if (i + 1 < chain.length - 1) {
+                    rebuilt.push([Math.round(pb[0] * 10) / 10, Math.round(pb[1] * 10) / 10]);
+                }
+            }
+            rectWps.set(segKey, rebuilt);
+        }
+        return { rectCoords, rectWps };
+    }
+
     // Helper: Distancia mínima punto-segmento y punto-polilínea para inserción topológica por cercanía
     function pointToSegmentDist(px, py, ax, ay, bx, by) {
         const dx = bx - ax;
@@ -830,7 +999,7 @@
         },
 
         autoCircularizeLineAIfNeeded() {
-            const flagKey = "simma_line_a_auto_circularized_v2";
+            const flagKey = "simma_line_a_rectified_interior_v3";
             try {
                 if (typeof localStorage !== "undefined" && localStorage.getItem(flagKey) === "1") {
                     return false;
@@ -845,7 +1014,9 @@
                 .sort((a, b) => Number(a.sequence) - Number(b.sequence));
             if (mainStops.length < 10) return false;
 
+            const ringIds = new Set();
             const coords = mainStops.map(sp => {
+                ringIds.add(Number(sp.station_id));
                 const st = NetworkStore.stationsById.get(sp.station_id) || sp;
                 return [Number(st.x) || 0, Number(st.y) || 0];
             });
@@ -855,8 +1026,51 @@
                 ([x, y]) => Math.abs(Math.hypot(x - fit.cx, y - fit.cy) - fit.R) <= 2.5
             );
 
-            if (!isPerfect) {
-                this.applyLocalMutation("/api/lines/A/circularize/", { morph_neighbors: true, adapt_branches: true }, true);
+            // Detectar si las líneas interiores quedaron deformadas por efecto ojo de pez previo
+            let hasWarpedInterior = false;
+            if (isPerfect) {
+                const interiorIds = new Set();
+                for (const st of NetworkStore.stations) {
+                    const stId = Number(st.id);
+                    if (!ringIds.has(stId) && pointInPolygon(Number(st.x), Number(st.y), coords)) {
+                        interiorIds.add(stId);
+                    }
+                }
+                for (const ln of NetworkStore.lines) {
+                    const branches = new Map();
+                    for (const sp of (ln.stops || [])) {
+                        const bk = sp.branch || "main";
+                        if (!branches.has(bk)) branches.set(bk, []);
+                        branches.get(bk).push(sp);
+                    }
+                    for (const [bk, chain] of branches.entries()) {
+                        if (ln.code === "A" && bk === "main") continue;
+                        chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
+                        for (let i = 0; i < chain.length - 1; i++) {
+                            const s1 = chain[i], s2 = chain[i + 1];
+                            if (!interiorIds.has(Number(s1.station_id)) || !interiorIds.has(Number(s2.station_id))) continue;
+                            const st1 = NetworkStore.stationsById.get(s1.station_id) || s1;
+                            const st2 = NetworkStore.stationsById.get(s2.station_id) || s2;
+                            const pts = [[Number(st1.x), Number(st1.y)], ...(Array.isArray(s1.waypoints) ? s1.waypoints.map(w => [Number(w[0]), Number(w[1])]) : []), [Number(st2.x), Number(st2.y)]];
+                            for (let k = 0; k < pts.length - 1; k++) {
+                                const dx = pts[k + 1][0] - pts[k][0], dy = pts[k + 1][1] - pts[k][1];
+                                if (Math.hypot(dx, dy) >= 2.0 && octilinearDeviationDeg(dx, dy) > 1.0) {
+                                    hasWarpedInterior = true;
+                                    break;
+                                }
+                            }
+                            if (hasWarpedInterior) break;
+                        }
+                        if (hasWarpedInterior) break;
+                    }
+                    if (hasWarpedInterior) break;
+                }
+            }
+
+            const needsRun = !isPerfect || hasWarpedInterior;
+            if (needsRun) {
+                const opts = { morph_neighbors: true, adapt_branches: true, rectify_interior: true, expand_ring: true };
+                this.applyLocalMutation("/api/lines/A/circularize/", opts, true);
                 if (this.isServerAvailable) {
                     const apiBase = this.getApiBase();
                     const fullUrl = apiBase ? `${apiBase}/api/lines/A/circularize/` : "/api/lines/A/circularize/";
@@ -864,7 +1078,7 @@
                         fetch(fullUrl, {
                             method: "POST",
                             headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({ morph_neighbors: true, adapt_branches: true })
+                            body: JSON.stringify(opts)
                         }).catch(() => {});
                     }
                 }
@@ -873,9 +1087,10 @@
             try {
                 if (typeof localStorage !== "undefined") {
                     localStorage.setItem(flagKey, "1");
+                    localStorage.setItem("simma_line_a_auto_circularized_v2", "1");
                 }
             } catch (e) {}
-            return !isPerfect;
+            return needsRun;
         },
 
         async post(endpoint, payload) {
@@ -2015,7 +2230,7 @@
                 }
             }
 
-            // J0) Proyectar línea circular estilo Metro de Moscú preservando orden de paradas y adaptando ramales
+            // J0) Proyectar línea circular estilo Metro de Moscú preservando orden de paradas y rectitud interior 0°/45°/90°
             if (endpoint.includes("/lines/") && endpoint.includes("/circularize/")) {
                 const match = endpoint.match(/\/lines\/([^\/]+)\/circularize\//);
                 const lineCode = match ? decodeURIComponent(match[1]) : payload?.code;
@@ -2029,15 +2244,16 @@
                     return { ok: false, error: `La Línea ${lineCode} requiere al menos 4 paradas para circularizarse.` };
                 }
 
-                const origCoords = mainStops.map(sp => {
+                const origRingCoords = mainStops.map(sp => {
                     const st = NetworkStore.stationsById.get(sp.station_id) || sp;
                     return [Number(st.x) || 0, Number(st.y) || 0];
                 });
+                const ringIdsOrdered = mainStops.map(sp => Number(sp.station_id));
+                const ringStationIds = new Set(ringIdsOrdered);
 
                 const isLineA = String(lineCode).trim().toUpperCase() === "A";
-                const fit = fitCircleKasa(origCoords);
+                const fit = fitCircleKasa(origRingCoords);
                 const nearDefaultOrigin = Math.hypot(fit.cx - 2120.0, fit.cy - 1860.0) <= 120.0;
-
                 const hasExplicitCenter = Array.isArray(payload?.center) && payload.center.length >= 2;
                 const cx = hasExplicitCenter
                     ? Number(payload.center[0])
@@ -2046,27 +2262,190 @@
                     ? Number(payload.center[1])
                     : (isLineA && nearDefaultOrigin ? 1860.0 : Math.round(fit.cy * 10) / 10);
 
-                const minCircR = (origCoords.length * 28.0) / (Math.PI * 2);
-                const radius = payload?.target_radius != null
-                    ? Number(payload.target_radius)
-                    : ((isLineA && !hasExplicitCenter && nearDefaultOrigin && fit.R <= 1100.0 * 1.15)
-                        ? 1100.0
-                        : Math.max(120.0, Math.round(fit.R * 10) / 10, Math.round(minCircR * 10) / 10));
-
-                const origRadii = origCoords.map(([x, y]) => Math.max(1.0, Math.hypot(x - cx, y - cy)));
-                const minOrigR = Math.min(...origRadii);
-                const innerPreserveR = Math.min(680.0, minOrigR * 0.58, radius * 0.62);
                 const morphNeighbors = payload?.morph_neighbors !== false;
                 const adaptBranches = payload?.adapt_branches !== false;
+                const rectifyInterior = payload?.rectify_interior !== false;
+                const expandRing = payload?.expand_ring !== false;
 
-                // Desenvolver ángulos y aplicar regresión isotónica circular (PAVA) preservando orden exacto
-                const n = origCoords.length;
+                const coordsById = new Map();
+                for (const st of NetworkStore.stations) {
+                    coordsById.set(Number(st.id), [Number(st.x) || 0, Number(st.y) || 0]);
+                }
+                mainStops.forEach((sp, idx) => {
+                    const sid = Number(sp.station_id);
+                    if (!coordsById.has(sid)) coordsById.set(sid, origRingCoords[idx]);
+                });
+
+                const lineChains = [];
+                const allSegments = [];
+                let adaptedBranchesCount = 0;
+                for (const otherLn of NetworkStore.lines) {
+                    const branchesMap = new Map();
+                    for (const sp of (otherLn.stops || [])) {
+                        const bKey = sp.branch || "main";
+                        if (!branchesMap.has(bKey)) branchesMap.set(bKey, []);
+                        branchesMap.get(bKey).push(sp);
+                    }
+                    for (const [bKey, chain] of branchesMap.entries()) {
+                        chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
+                        lineChains.push({ line: otherLn, branch: bKey, chain });
+                        if (otherLn.code === lineCode && bKey === "main") continue;
+                        if (chain.some(s => ringStationIds.has(Number(s.station_id)))) adaptedBranchesCount++;
+                        for (let i = 0; i < chain.length - 1; i++) {
+                            const s1 = chain[i], s2 = chain[i + 1];
+                            allSegments.push({
+                                segKey: `${otherLn.code}|${bKey}|${i}`,
+                                uId: Number(s1.station_id),
+                                vId: Number(s2.station_id),
+                                wps: Array.isArray(s1.waypoints) ? s1.waypoints.map(w => [Number(w[0]), Number(w[1])]) : []
+                            });
+                        }
+                    }
+                }
+
+                const interiorIds = new Set();
+                const exteriorIds = new Set();
+                for (const st of NetworkStore.stations) {
+                    const stId = Number(st.id);
+                    if (ringStationIds.has(stId)) continue;
+                    if (pointInPolygon(Number(st.x) || 0, Number(st.y) || 0, origRingCoords)) {
+                        interiorIds.add(stId);
+                    } else {
+                        exteriorIds.add(stId);
+                    }
+                }
+
+                // Detectar y rectificar distorsión interior previa sin tocar redes limpias
+                let hasDistortion = false;
+                for (const seg of allSegments) {
+                    if (!interiorIds.has(seg.uId) || !interiorIds.has(seg.vId)) continue;
+                    const pts = [coordsById.get(seg.uId), ...seg.wps, coordsById.get(seg.vId)];
+                    for (let i = 0; i < pts.length - 1; i++) {
+                        const dx = pts[i + 1][0] - pts[i][0], dy = pts[i + 1][1] - pts[i][1];
+                        if (Math.hypot(dx, dy) >= 2.0 && octilinearDeviationDeg(dx, dy) > 0.6) {
+                            hasDistortion = true;
+                            break;
+                        }
+                    }
+                    if (hasDistortion) break;
+                }
+
+                let rectWps = new Map();
+                let rectifiedInteriorCount = 0;
+                if (morphNeighbors && rectifyInterior && hasDistortion) {
+                    const rectRes = rectifyInteriorOctilinear(interiorIds, coordsById, allSegments, cx, cy, fit.R);
+                    rectWps = rectRes.rectWps;
+                    rectifiedInteriorCount = rectRes.rectCoords.size;
+                    for (const [iid, nxy] of rectRes.rectCoords.entries()) {
+                        coordsById.set(iid, nxy);
+                    }
+                    for (const seg of allSegments) {
+                        if (rectWps.has(seg.segKey)) seg.wps = rectWps.get(seg.segKey);
+                    }
+                }
+
+                // Calcular radio máximo interior y dimensionar círculo amplio con holgura
+                let maxInR = 0.0;
+                for (const iid of interiorIds) {
+                    const [ix, iy] = coordsById.get(iid);
+                    maxInR = Math.max(maxInR, Math.hypot(ix - cx, iy - cy));
+                }
+                for (const seg of allSegments) {
+                    if (interiorIds.has(seg.uId) && interiorIds.has(seg.vId)) {
+                        for (const wp of seg.wps) {
+                            maxInR = Math.max(maxInR, Math.hypot(wp[0] - cx, wp[1] - cy));
+                        }
+                    }
+                }
+
+                const minCircR = (origRingCoords.length * 28.0) / (Math.PI * 2);
+                let radius;
+                if (payload?.target_radius != null) {
+                    radius = Number(payload.target_radius);
+                } else if (isLineA && !hasExplicitCenter && nearDefaultOrigin && maxInR <= 1280.0 - 60.0) {
+                    radius = 1280.0;
+                } else {
+                    const baseR = fit.R * (expandRing ? 1.16 : 1.0);
+                    const paddedInR = interiorIds.size > 0 ? maxInR + Math.max(110.0, fit.R * 0.10) : 0.0;
+                    radius = Math.max(120.0, Math.round(baseR * 10) / 10, Math.round(paddedInR * 10) / 10, Math.round(minCircR * 10) / 10);
+                }
+
+                // Si target_radius explícito es menor que el interior, aplicar solo escala uniforme de similitud (0% deformación)
+                let interiorScale = 1.0;
+                if (morphNeighbors && payload?.target_radius != null && interiorIds.size > 0 && maxInR > radius - 20.0 && maxInR > 1.0) {
+                    interiorScale = (radius - 32.0) / maxInR;
+                    for (const iid of interiorIds) {
+                        const [ix, iy] = coordsById.get(iid);
+                        coordsById.set(iid, [
+                            Math.round((cx + (ix - cx) * interiorScale) * 10) / 10,
+                            Math.round((cy + (iy - cy) * interiorScale) * 10) / 10
+                        ]);
+                    }
+                    for (const seg of allSegments) {
+                        if (interiorIds.has(seg.uId) && interiorIds.has(seg.vId) && seg.wps.length > 0) {
+                            seg.wps = seg.wps.map(wp => [
+                                Math.round((cx + (wp[0] - cx) * interiorScale) * 10) / 10,
+                                Math.round((cy + (wp[1] - cy) * interiorScale) * 10) / 10
+                            ]);
+                        }
+                    }
+                }
+
+                // Alineación cardinal suave (±6°) + PAVA circular preservando orden
+                const ringIdxById = new Map();
+                ringIdsOrdered.forEach((rid, idx) => ringIdxById.set(rid, idx));
+                const approaches = new Map();
+                for (const seg of allSegments) {
+                    let rIdx = -1, pAdj = null;
+                    if (ringIdxById.has(seg.uId) && interiorIds.has(seg.vId)) {
+                        rIdx = ringIdxById.get(seg.uId);
+                        pAdj = seg.wps.length > 0 ? seg.wps[0] : coordsById.get(seg.vId);
+                    } else if (ringIdxById.has(seg.vId) && interiorIds.has(seg.uId)) {
+                        rIdx = ringIdxById.get(seg.vId);
+                        pAdj = seg.wps.length > 0 ? seg.wps[seg.wps.length - 1] : coordsById.get(seg.uId);
+                    }
+                    if (rIdx < 0 || !pAdj) continue;
+                    const [ox, oy] = origRingCoords[rIdx];
+                    const dx = ox - pAdj[0], dy = oy - pAdj[1];
+                    if (Math.hypot(dx, dy) < 2.0) continue;
+                    if (Math.abs(dy) <= Math.abs(dx) * TAN_22_5 && Math.abs(pAdj[1] - cy) < 0.94 * radius) {
+                        if (!approaches.has(rIdx)) approaches.set(rIdx, []);
+                        approaches.get(rIdx).push(["H", pAdj[1]]);
+                    } else if (Math.abs(dx) <= Math.abs(dy) * TAN_22_5 && Math.abs(pAdj[0] - cx) < 0.94 * radius) {
+                        if (!approaches.has(rIdx)) approaches.set(rIdx, []);
+                        approaches.get(rIdx).push(["V", pAdj[0]]);
+                    }
+                }
+
+                const n = origRingCoords.length;
                 const twoPi = Math.PI * 2;
-                const rawAngles = origCoords.map(([x, y]) => Math.atan2(y - cy, x - cx));
+                const rawAngles = origRingCoords.map(([x, y]) => Math.atan2(y - cy, x - cx));
+                const targetAngles = [...rawAngles];
+                const maxAngShift = (6.0 * Math.PI) / 180.0;
+                for (const [rIdx, items] of approaches.entries()) {
+                    if (items.length !== 1) continue;
+                    const [axis, coordVal] = items[0];
+                    const [ox, oy] = origRingCoords[rIdx];
+                    let thCand;
+                    if (axis === "H") {
+                        const dyc = coordVal - cy;
+                        const dxc = Math.sqrt(Math.max(0.0, radius * radius - dyc * dyc));
+                        const xCand = cx + (ox >= cx ? dxc : -dxc);
+                        thCand = Math.atan2(dyc, xCand - cx);
+                    } else {
+                        const dxc = coordVal - cx;
+                        const dyc = Math.sqrt(Math.max(0.0, radius * radius - dxc * dxc));
+                        const yCand = cy + (oy >= cy ? dyc : -dyc);
+                        thCand = Math.atan2(yCand - cy, dxc);
+                    }
+                    const diff = Math.abs((((thCand - rawAngles[rIdx] + Math.PI) % twoPi + twoPi) % twoPi) - Math.PI);
+                    if (diff <= maxAngShift) targetAngles[rIdx] = thCand;
+                }
+
                 let area2 = 0;
                 for (let i = 0; i < n; i++) {
-                    const x1 = origCoords[i][0] - cx, y1 = origCoords[i][1] - cy;
-                    const x2 = origCoords[(i + 1) % n][0] - cx, y2 = origCoords[(i + 1) % n][1] - cy;
+                    const x1 = origRingCoords[i][0] - cx, y1 = origRingCoords[i][1] - cy;
+                    const x2 = origRingCoords[(i + 1) % n][0] - cx, y2 = origRingCoords[(i + 1) % n][1] - cy;
                     area2 += (x1 * y2) - (x2 * y1);
                 }
                 const winding = area2 >= 0 ? 1 : -1;
@@ -2074,12 +2453,12 @@
                 let u = [0.0];
                 const stepDeltas = [];
                 for (let i = 1; i < n; i++) {
-                    const d = ((((rawAngles[i] - rawAngles[i - 1] + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
+                    const d = ((((targetAngles[i] - targetAngles[i - 1] + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
                     const step = d * winding;
                     stepDeltas.push(step);
                     u.push(u[u.length - 1] + step);
                 }
-                const dClose = ((((rawAngles[0] - rawAngles[n - 1] + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
+                const dClose = ((((targetAngles[0] - targetAngles[n - 1] + Math.PI) % twoPi) + twoPi) % twoPi) - Math.PI;
                 const closeStep = dClose * winding;
                 stepDeltas.push(closeStep);
                 const totalTurn = u[u.length - 1] + closeStep;
@@ -2087,15 +2466,15 @@
                 const maxStep = Math.PI / 3;
                 const alreadyMonotonic = stepDeltas.every(d => d > 0.001 && d < maxStep) && Math.abs(totalTurn - twoPi) < 0.08;
 
-                let ringAngles = rawAngles;
+                let ringAngles = targetAngles;
                 if (!alreadyMonotonic) {
                     if (Math.abs(totalTurn - twoPi) > 0.6) {
                         const segLens = [];
                         let totalLen = 0;
                         for (let i = 0; i < n; i++) {
                             const seg = Math.max(1, Math.hypot(
-                                origCoords[(i + 1) % n][0] - origCoords[i][0],
-                                origCoords[(i + 1) % n][1] - origCoords[i][1]
+                                origRingCoords[(i + 1) % n][0] - origRingCoords[i][0],
+                                origRingCoords[(i + 1) % n][1] - origRingCoords[i][1]
                             ));
                             segLens.push(seg);
                             totalLen += seg;
@@ -2107,7 +2486,6 @@
                             u.push(twoPi * (acc / totalLen));
                         }
                     }
-
                     const minGap = Math.min((twoPi / n) * 0.35, 0.04);
                     const z = u.map((val, idx) => val - idx * minGap);
                     const blocks = [];
@@ -2135,8 +2513,7 @@
                     const span = uMon[n - 1] - uMon[0];
                     if (span > maxSpan) {
                         const floorStep = minGap * 0.85;
-                        const diffs = [];
-                        const slacks = [];
+                        const diffs = [], slacks = [];
                         let totalSlack = 0;
                         for (let i = 0; i < n - 1; i++) {
                             const d = uMon[i + 1] - uMon[i];
@@ -2159,221 +2536,123 @@
                         }
                     }
                     const offset = u.reduce((acc, val, i) => acc + (val - uMon[i]), 0) / n;
-                    ringAngles = uMon.map(val => rawAngles[0] + winding * (val + offset));
+                    ringAngles = uMon.map(val => targetAngles[0] + winding * (val + offset));
                 }
 
-                const ringStationIds = new Set();
-                const ringPosById = new Map();
+                const newCoordsById = new Map(coordsById);
                 const ringDispById = new Map();
-                const rawFieldEntries = [];
-
-                mainStops.forEach((sp, idx) => {
+                ringIdsOrdered.forEach((rid, idx) => {
                     const th = ringAngles[idx];
-                    const ox = origCoords[idx][0], oy = origCoords[idx][1];
+                    const [ox, oy] = origRingCoords[idx];
                     const nx = Math.round((cx + radius * Math.cos(th)) * 10) / 10;
                     const ny = Math.round((cy + radius * Math.sin(th)) * 10) / 10;
-                    ringStationIds.add(Number(sp.station_id));
-                    ringPosById.set(Number(sp.station_id), [nx, ny]);
-                    ringDispById.set(Number(sp.station_id), [nx - ox, ny - oy]);
-                    rawFieldEntries.push([
-                        Math.atan2(oy - cy, ox - cx),
-                        Math.max(1.0, Math.hypot(ox - cx, oy - cy)),
-                        nx - ox,
-                        ny - oy
-                    ]);
+                    newCoordsById.set(rid, [nx, ny]);
+                    ringDispById.set(rid, [nx - ox, ny - oy]);
                 });
 
-                rawFieldEntries.sort((a, b) => a[0] - b[0]);
-                const mergedField = [];
-                for (let i = 0; i < rawFieldEntries.length;) {
-                    const e0 = rawFieldEntries[i];
-                    let sa = e0[0], sr = e0[1], sdx = e0[2], sdy = e0[3], cnt = 1;
-                    let j = i + 1;
-                    while (j < rawFieldEntries.length && Math.abs(rawFieldEntries[j][0] - e0[0]) < 1e-3) {
-                        sa += rawFieldEntries[j][0];
-                        sr += rawFieldEntries[j][1];
-                        sdx += rawFieldEntries[j][2];
-                        sdy += rawFieldEntries[j][3];
-                        cnt++;
-                        j++;
-                    }
-                    mergedField.push([sa / cnt, sr / cnt, sdx / cnt, sdy / cnt]);
-                    i = j;
-                }
-                const field = mergedField.length >= 3
-                    ? mergedField.map((curr, idx) => {
-                        const prev = mergedField[(idx - 1 + mergedField.length) % mergedField.length];
-                        const next = mergedField[(idx + 1) % mergedField.length];
-                        return [
-                            curr[0],
-                            0.2 * prev[1] + 0.6 * curr[1] + 0.2 * next[1],
-                            0.2 * prev[2] + 0.6 * curr[2] + 0.2 * next[2],
-                            0.2 * prev[3] + 0.6 * curr[3] + 0.2 * next[3]
-                        ];
-                    })
-                    : mergedField;
-
-                const sampleField = (ang) => {
-                    const k = field.length;
-                    if (k === 0) return [radius, 0, 0];
-                    if (k === 1) return [field[0][1], field[0][2], field[0][3]];
-                    let idxB = 0;
-                    while (idxB < k && field[idxB][0] < ang) idxB++;
-                    let a, b, angA, angB;
-                    if (idxB === 0) {
-                        a = field[k - 1]; b = field[0];
-                        angA = a[0] - twoPi; angB = b[0];
-                    } else if (idxB === k) {
-                        a = field[k - 1]; b = field[0];
-                        angA = a[0]; angB = b[0] + twoPi;
-                    } else {
-                        a = field[idxB - 1]; b = field[idxB];
-                        angA = a[0]; angB = b[0];
-                    }
-                    const sp = angB - angA;
-                    const t = Math.abs(sp) < 1e-9 ? 0 : Math.max(0, Math.min(1, (ang - angA) / sp));
-                    return [
-                        a[1] + t * (b[1] - a[1]),
-                        a[2] + t * (b[2] - a[2]),
-                        a[3] + t * (b[3] - a[3])
-                    ];
-                };
-
-                const clampRel = (nx, ny, rOrig, rPoly) => {
-                    const vx = nx - cx, vy = ny - cy;
-                    const newR = Math.hypot(vx, vy);
-                    if (newR < 1e-6) return [nx, ny];
-                    const ux = vx / newR, uy = vy / newR;
-                    if (rOrig < rPoly - 2.0) {
-                        const maxAllowed = Math.max(innerPreserveR, radius - Math.max(18.0, Math.min(rPoly - rOrig, 48.0)));
-                        if (newR > maxAllowed) return [cx + maxAllowed * ux, cy + maxAllowed * uy];
-                    } else if (rOrig > rPoly + 2.0) {
-                        const minAllowed = radius + Math.max(18.0, Math.min(rOrig - rPoly, 48.0));
-                        if (newR < minAllowed) return [cx + minAllowed * ux, cy + minAllowed * uy];
-                    }
-                    return [nx, ny];
-                };
-
-                const morphPt = (px, py) => {
-                    const vx = px - cx, vy = py - cy;
-                    const r = Math.hypot(vx, vy);
-                    if (r <= innerPreserveR || r < 1e-6) return [Math.round(px * 10) / 10, Math.round(py * 10) / 10];
-                    const ang = Math.atan2(vy, vx);
-                    const [rPoly, dxRing, dyRing] = sampleField(ang);
-                    let nx, ny;
-                    if (r < rPoly) {
-                        const spanR = Math.max(1.0, rPoly - innerPreserveR);
-                        const t = Math.max(0, Math.min(1, (r - innerPreserveR) / spanR));
-                        const s = t * t * (3.0 - 2.0 * t);
-                        nx = px + s * dxRing;
-                        ny = py + s * dyRing;
-                    } else {
-                        nx = px + dxRing;
-                        ny = py + dyRing;
-                    }
-                    [nx, ny] = clampRel(nx, ny, r, rPoly);
-                    return [Math.round(nx * 10) / 10, Math.round(ny * 10) / 10];
-                };
-
-                // Acoplamiento de ramales (ramales no-main de Línea A y líneas radiales conectadas)
-                const coupledAcc = new Map();
-                let adaptedBranchesCount = 0;
-                if (morphNeighbors && adaptBranches) {
-                    const hopWeights = { 1: 0.55, 2: 0.28, 3: 0.12 };
-                    for (const otherLn of NetworkStore.lines) {
-                        const branchesMap = new Map();
-                        for (const sp of (otherLn.stops || [])) {
-                            const bKey = sp.branch || "main";
-                            if (!branchesMap.has(bKey)) branchesMap.set(bKey, []);
-                            branchesMap.get(bKey).push(sp);
+                // Traslación rígida por componente conectado para estaciones exteriores
+                const extShifts = new Map();
+                if (morphNeighbors && exteriorIds.size > 0) {
+                    const adjExt = new Map();
+                    const ringLinks = new Map();
+                    for (const seg of allSegments) {
+                        if (exteriorIds.has(seg.uId) && exteriorIds.has(seg.vId)) {
+                            if (!adjExt.has(seg.uId)) adjExt.set(seg.uId, new Set());
+                            if (!adjExt.has(seg.vId)) adjExt.set(seg.vId, new Set());
+                            adjExt.get(seg.uId).add(seg.vId);
+                            adjExt.get(seg.vId).add(seg.uId);
+                        } else if (exteriorIds.has(seg.uId) && ringStationIds.has(seg.vId)) {
+                            if (!ringLinks.has(seg.uId)) ringLinks.set(seg.uId, []);
+                            ringLinks.get(seg.uId).push(seg.vId);
+                        } else if (exteriorIds.has(seg.vId) && ringStationIds.has(seg.uId)) {
+                            if (!ringLinks.has(seg.vId)) ringLinks.set(seg.vId, []);
+                            ringLinks.get(seg.vId).push(seg.uId);
                         }
-                        for (const [bKey, chain] of branchesMap.entries()) {
-                            if (otherLn.code === lineCode && bKey === "main") continue;
-                            chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
-                            if (!chain.some(s => ringStationIds.has(Number(s.station_id)))) continue;
-                            adaptedBranchesCount++;
-                            for (let idx = 0; idx < chain.length; idx++) {
-                                const sid = Number(chain[idx].station_id);
-                                if (!ringStationIds.has(sid)) continue;
-                                const [rdx, rdy] = ringDispById.get(sid);
-                                for (const dir of [-1, 1]) {
-                                    for (const hop of [1, 2, 3]) {
-                                        const pos = idx + dir * hop;
-                                        if (pos < 0 || pos >= chain.length) break;
-                                        const nbrId = Number(chain[pos].station_id);
-                                        if (ringStationIds.has(nbrId)) break;
-                                        const nbrSt = NetworkStore.stationsById.get(nbrId);
-                                        if (!nbrSt) break;
-                                        if (Math.hypot(Number(nbrSt.x) - cx, Number(nbrSt.y) - cy) <= innerPreserveR) break;
-                                        const w = hopWeights[hop];
-                                        const prev = coupledAcc.get(nbrId) || [0, 0, 0, hop];
-                                        prev[0] += w * rdx;
-                                        prev[1] += w * rdy;
-                                        prev[2] += w;
-                                        prev[3] = Math.min(prev[3], hop);
-                                        coupledAcc.set(nbrId, prev);
-                                    }
+                    }
+                    const visited = new Set();
+                    const minReqR = radius + 55.0;
+                    for (const seedId of exteriorIds) {
+                        if (visited.has(seedId)) continue;
+                        const compNodes = [];
+                        const q = [seedId];
+                        visited.add(seedId);
+                        while (q.length > 0) {
+                            const curr = q.shift();
+                            compNodes.push(curr);
+                            for (const nxt of (adjExt.get(curr) || [])) {
+                                if (!visited.has(nxt)) {
+                                    visited.add(nxt);
+                                    q.push(nxt);
                                 }
                             }
                         }
-                    }
-                }
-
-                const cleanIncidentWps = (pStart, pEnd, wps) => {
-                    if (!wps || wps.length === 0) return [];
-                    const pts = [pStart];
-                    for (const wp of wps) {
-                        const wx = Number(wp[0]), wy = Number(wp[1]);
-                        if (Math.hypot(wx - pts[pts.length - 1][0], wy - pts[pts.length - 1][1]) >= 12.0 &&
-                            Math.hypot(wx - pEnd[0], wy - pEnd[1]) >= 12.0) {
-                            pts.push([wx, wy]);
+                        const connRings = [];
+                        for (const nid of compNodes) {
+                            for (const rid of (ringLinks.get(nid) || [])) connRings.push(rid);
+                        }
+                        let dxC = 0.0, dyC = 0.0;
+                        if (connRings.length > 0) {
+                            for (const rid of connRings) {
+                                const [rdx, rdy] = ringDispById.get(rid);
+                                dxC += rdx;
+                                dyC += rdy;
+                            }
+                            dxC /= connRings.length;
+                            dyC /= connRings.length;
+                        }
+                        let gx = 0, gy = 0;
+                        for (const nid of compNodes) {
+                            const [ox, oy] = coordsById.get(nid);
+                            gx += ox + dxC;
+                            gy += oy + dyC;
+                        }
+                        gx /= compNodes.length;
+                        gy /= compNodes.length;
+                        let gvx = gx - cx, gvy = gy - cy;
+                        let gNorm = Math.hypot(gvx, gvy);
+                        if (gNorm < 1e-6) {
+                            let bestN = compNodes[0], bestR = -1;
+                            for (const nid of compNodes) {
+                                const [ox, oy] = coordsById.get(nid);
+                                const r = Math.hypot(ox - cx, oy - cy);
+                                if (r > bestR) { bestR = r; bestN = nid; }
+                            }
+                            gvx = coordsById.get(bestN)[0] - cx;
+                            gvy = coordsById.get(bestN)[1] - cy;
+                            gNorm = Math.max(1.0, Math.hypot(gvx, gvy));
+                        }
+                        const rux = gvx / gNorm, ruy = gvy / gNorm;
+                        let extra = 0.0;
+                        for (const nid of compNodes) {
+                            const [ox, oy] = coordsById.get(nid);
+                            const px = ox + dxC - cx, py = oy + dyC - cy;
+                            if (Math.hypot(px, py) < minReqR) {
+                                const b = px * rux + py * ruy;
+                                const cVal = (px * px + py * py) - (minReqR * minReqR);
+                                const disc = Math.max(0.0, b * b - cVal);
+                                const tNeed = -b + Math.sqrt(disc);
+                                if (tNeed > extra) extra = tNeed;
+                            }
+                        }
+                        const finalShift = [Math.round((dxC + extra * rux) * 10) / 10, Math.round((dyC + extra * ruy) * 10) / 10];
+                        for (const nid of compNodes) {
+                            extShifts.set(nid, finalShift);
+                            const [ox, oy] = coordsById.get(nid);
+                            newCoordsById.set(nid, [Math.round((ox + finalShift[0]) * 10) / 10, Math.round((oy + finalShift[1]) * 10) / 10]);
                         }
                     }
-                    pts.push(pEnd);
-                    if (pts.length <= 2) return [];
-                    const filtered = [pts[0]];
-                    for (let i = 1; i < pts.length - 1; i++) {
-                        const ax = filtered[filtered.length - 1][0], ay = filtered[filtered.length - 1][1];
-                        const bx = pts[i][0], by = pts[i][1];
-                        const cxp = pts[i + 1][0], cyp = pts[i + 1][1];
-                        const v1x = bx - ax, v1y = by - ay;
-                        const v2x = cxp - bx, v2y = cyp - by;
-                        const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
-                        if (l1 < 12.0 || l2 < 12.0) continue;
-                        const cosAng = (v1x * v2x + v1y * v2y) / (l1 * l2);
-                        if (cosAng < -0.7) continue;
-                        filtered.push([bx, by]);
-                    }
-                    return filtered.slice(1).map(p => [Math.round(p[0] * 10) / 10, Math.round(p[1] * 10) / 10]);
-                };
+                }
 
                 const kmPerDegLat = (Math.PI / 180.0) * 6371.0088;
                 const kmPerDegLon = kmPerDegLat * Math.cos(19.420000 * Math.PI / 180.0);
                 let movedCount = 0;
+                const oldCoordsSnapshot = new Map();
 
                 for (const st of NetworkStore.stations) {
                     const stId = Number(st.id);
                     const oldX = Number(st.x), oldY = Number(st.y);
-                    let nextCoords = null;
-                    if (ringPosById.has(stId)) {
-                        nextCoords = ringPosById.get(stId);
-                    } else if (morphNeighbors) {
-                        const [fx, fy] = morphPt(oldX, oldY);
-                        const coupled = coupledAcc.get(stId);
-                        if (coupled && coupled[2] > 0) {
-                            const avgDx = coupled[0] / coupled[2];
-                            const avgDy = coupled[1] / coupled[2];
-                            const blend = coupled[3] <= 1 ? 0.50 : (coupled[3] <= 2 ? 0.28 : 0.14);
-                            let bx = (1.0 - blend) * fx + blend * (oldX + avgDx);
-                            let by = (1.0 - blend) * fy + blend * (oldY + avgDy);
-                            const rOrig = Math.hypot(oldX - cx, oldY - cy);
-                            const [rPoly] = sampleField(Math.atan2(oldY - cy, oldX - cx));
-                            [bx, by] = clampRel(bx, by, rOrig, rPoly);
-                            nextCoords = [Math.round(bx * 10) / 10, Math.round(by * 10) / 10];
-                        } else {
-                            nextCoords = [fx, fy];
-                        }
-                    }
+                    oldCoordsSnapshot.set(stId, [oldX, oldY]);
+                    const nextCoords = newCoordsById.get(stId);
                     if (!nextCoords) continue;
                     const [nx, ny] = nextCoords;
                     if (Math.abs(nx - oldX) >= 0.05 || Math.abs(ny - oldY) >= 0.05) {
@@ -2391,10 +2670,10 @@
                     }
                 }
 
-                for (const otherLn of NetworkStore.lines) {
+                for (const { line: otherLn, branch: bKey, chain } of lineChains) {
                     let wpsChanged = false;
-                    const branchesMap = new Map();
-                    for (const sp of (otherLn.stops || [])) {
+                    for (let i = 0; i < chain.length; i++) {
+                        const sp = chain[i];
                         const st = NetworkStore.stationsById.get(sp.station_id);
                         if (st) {
                             sp.x = st.x;
@@ -2402,32 +2681,57 @@
                             sp.lat = st.lat;
                             sp.lng = st.lng;
                         }
-                        const bKey = sp.branch || "main";
-                        if (!branchesMap.has(bKey)) branchesMap.set(bKey, []);
-                        branchesMap.get(bKey).push(sp);
-                    }
-                    for (const [bKey, chain] of branchesMap.entries()) {
-                        chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
-                        for (let i = 0; i < chain.length; i++) {
-                            const sp = chain[i];
-                            if (otherLn.code === lineCode && bKey === "main") {
-                                if (Array.isArray(sp.waypoints) && sp.waypoints.length > 0) {
-                                    sp.waypoints = [];
-                                    wpsChanged = true;
-                                }
-                            } else if (morphNeighbors && Array.isArray(sp.waypoints) && sp.waypoints.length > 0) {
-                                let newWps = sp.waypoints.map(wp => morphPt(Number(wp[0]), Number(wp[1])));
-                                if (adaptBranches && i + 1 < chain.length) {
-                                    const nextSp = chain[i + 1];
-                                    if (ringStationIds.has(Number(sp.station_id)) || ringStationIds.has(Number(nextSp.station_id))) {
-                                        newWps = cleanIncidentWps([sp.x, sp.y], [nextSp.x, nextSp.y], newWps);
-                                    }
-                                }
-                                if (JSON.stringify(newWps) !== JSON.stringify(sp.waypoints)) {
-                                    sp.waypoints = newWps;
-                                    wpsChanged = true;
-                                }
+                        if (otherLn.code === lineCode && bKey === "main") {
+                            if (Array.isArray(sp.waypoints) && sp.waypoints.length > 0) {
+                                sp.waypoints = [];
+                                wpsChanged = true;
                             }
+                            continue;
+                        }
+                        if (i + 1 >= chain.length) continue;
+                        const nextSp = chain[i + 1];
+                        const uId = Number(sp.station_id);
+                        const vId = Number(nextSp.station_id);
+                        const segKey = `${otherLn.code}|${bKey}|${i}`;
+                        let newWps = Array.isArray(sp.waypoints) ? sp.waypoints.map(w => [Number(w[0]), Number(w[1])]) : [];
+
+                        if (interiorIds.has(uId) && interiorIds.has(vId)) {
+                            if (rectWps.has(segKey)) {
+                                newWps = rectWps.get(segKey);
+                            } else if (interiorScale !== 1.0 && newWps.length > 0) {
+                                newWps = newWps.map(wp => [
+                                    Math.round((cx + (wp[0] - cx) * interiorScale) * 10) / 10,
+                                    Math.round((cy + (wp[1] - cy) * interiorScale) * 10) / 10
+                                ]);
+                            }
+                        } else if (morphNeighbors && exteriorIds.has(uId) && exteriorIds.has(vId)) {
+                            const sh = extShifts.get(uId) || [0, 0];
+                            if ((Math.abs(sh[0]) > 0.05 || Math.abs(sh[1]) > 0.05) && newWps.length > 0) {
+                                newWps = newWps.map(wp => [
+                                    Math.round((wp[0] + sh[0]) * 10) / 10,
+                                    Math.round((wp[1] + sh[1]) * 10) / 10
+                                ]);
+                            }
+                        } else if (morphNeighbors && adaptBranches && (ringStationIds.has(uId) !== ringStationIds.has(vId))) {
+                            const otherId = ringStationIds.has(uId) ? vId : uId;
+                            const ringId = ringStationIds.has(uId) ? uId : vId;
+                            const keepIn = interiorIds.has(otherId);
+                            if (keepIn) {
+                                const wpsBase = computeOctilinearConnectorWaypoints(
+                                    newCoordsById.get(otherId), newCoordsById.get(ringId), cx, cy, radius, true
+                                );
+                                newWps = ringStationIds.has(uId) ? [...wpsBase].reverse() : wpsBase;
+                            } else {
+                                const wpsBase = computeOctilinearConnectorWaypoints(
+                                    newCoordsById.get(ringId), newCoordsById.get(otherId), cx, cy, radius, false
+                                );
+                                newWps = ringStationIds.has(uId) ? wpsBase : [...wpsBase].reverse();
+                            }
+                        }
+
+                        if (JSON.stringify(newWps) !== JSON.stringify(sp.waypoints || [])) {
+                            sp.waypoints = newWps;
+                            wpsChanged = true;
                         }
                     }
                     if (updateStorage && wpsChanged && otherLn.code !== lineCode) {
@@ -2440,9 +2744,29 @@
                 if (morphNeighbors && Array.isArray(NetworkStore.transferCorridors) && NetworkStore.transferCorridors.length > 0) {
                     let corrChanged = false;
                     for (const corr of NetworkStore.transferCorridors) {
-                        if (Array.isArray(corr.waypoints) && corr.waypoints.length > 0) {
-                            corr.waypoints = corr.waypoints.map(wp => morphPt(Number(wp[0]), Number(wp[1])));
-                            corrChanged = true;
+                        const s1Id = Number(corr.from_station_id || corr.station1_id || corr.fromStationId);
+                        const s2Id = Number(corr.to_station_id || corr.station2_id || corr.toStationId);
+                        if (!newCoordsById.has(s1Id) || !newCoordsById.has(s2Id)) continue;
+                        const p1 = newCoordsById.get(s1Id), p2 = newCoordsById.get(s2Id);
+                        const o1 = oldCoordsSnapshot.get(s1Id), o2 = oldCoordsSnapshot.get(s2Id);
+                        const m1 = o1 && Math.hypot(p1[0] - o1[0], p1[1] - o1[1]) > 0.1;
+                        const m2 = o2 && Math.hypot(p2[0] - o2[0], p2[1] - o2[1]) > 0.1;
+                        if (exteriorIds.has(s1Id) && exteriorIds.has(s2Id) && Array.isArray(corr.waypoints) && corr.waypoints.length > 0) {
+                            const sh1 = extShifts.get(s1Id) || [0, 0], sh2 = extShifts.get(s2Id) || [0, 0];
+                            if (sh1[0] === sh2[0] && sh1[1] === sh2[1] && (Math.abs(sh1[0]) > 0.05 || Math.abs(sh1[1]) > 0.05)) {
+                                corr.waypoints = corr.waypoints.map(wp => [Math.round((Number(wp[0]) + sh1[0]) * 10) / 10, Math.round((Number(wp[1]) + sh1[1]) * 10) / 10]);
+                                corrChanged = true;
+                            }
+                        } else if (m1 || m2 || (Array.isArray(corr.waypoints) && corr.waypoints.length > 0)) {
+                            const keepIn = interiorIds.has(s1Id) || interiorIds.has(s2Id);
+                            let nw = computeOctilinearConnectorWaypoints(p1, p2, cx, cy, radius, keepIn);
+                            if (nw.length === 0 && Array.isArray(corr.waypoints) && corr.waypoints.length > 0) {
+                                nw = [[Math.round(((p1[0] + p2[0]) * 0.5) * 10) / 10, Math.round(((p1[1] + p2[1]) * 0.5) * 10) / 10]];
+                            }
+                            if (JSON.stringify(nw) !== JSON.stringify(corr.waypoints || [])) {
+                                corr.waypoints = nw;
+                                corrChanged = true;
+                            }
                         }
                     }
                     if (updateStorage && corrChanged) {
@@ -2469,6 +2793,7 @@
                     radius: Math.round(radius * 10) / 10,
                     moved_stations_count: movedCount,
                     adapted_branches_count: adaptedBranchesCount,
+                    rectified_interior_count: rectifiedInteriorCount,
                     order_preserved: true
                 };
             }
@@ -10216,7 +10541,12 @@
 
         async circularizeLine(lineCode) {
             try {
-                const res = await ApiClient.circularizeLine(lineCode, { morph_neighbors: true, adapt_branches: true });
+                const res = await ApiClient.circularizeLine(lineCode, {
+                    morph_neighbors: true,
+                    adapt_branches: true,
+                    rectify_interior: true,
+                    expand_ring: true
+                });
                 if (!res.ok) {
                     showToast(res.error || "No se pudo dar forma circular a la línea");
                     return;
@@ -10229,7 +10559,7 @@
                 }
                 const msgMode = res.server ? "" : " (guardado localmente)";
                 const branchesNote = payload.adapted_branches_count ? ` y ${payload.adapted_branches_count} ramales adaptados` : "";
-                showToast(`⭕ Línea ${lineCode} en círculo perfecto estilo Moscú (${payload.stops_count || ""} paradas · orden conservado${branchesNote})${msgMode}`);
+                showToast(`⭕ Línea ${lineCode} en círculo perfecto (${payload.stops_count || ""} paradas · interior recto a 0°/45°/90°${branchesNote})${msgMode}`);
             } catch (err) {
                 console.error(err);
                 showToast("Error al circularizar la línea");

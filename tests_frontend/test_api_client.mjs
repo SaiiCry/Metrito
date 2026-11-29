@@ -797,26 +797,50 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.ok(appCode.includes("js-ctx-circularize-line"));
         assert.ok(appCode.includes("A ${rStr} ${rStr}"));
 
-        // Validar que en data/network.json exportado la Línea A forma un círculo exacto de radio 1100 px
+        // Validar que en data/network.json exportado la Línea A forma un círculo exacto de radio 1280 px sin ojo de pez interior
         const lineA = netData.lines.find(l => l.code === "A");
         assert.ok(lineA);
         assert.equal(lineA.is_circular, true);
         assert.equal(lineA.stops.length, 124);
         const stMap = new Map(netData.stations.map(s => [s.id, s]));
+        const ringIds = new Set();
         for (let i = 0; i < lineA.stops.length; i++) {
             assert.equal(lineA.stops[i].sequence, i);
+            ringIds.add(lineA.stops[i].station_id);
             const st = stMap.get(lineA.stops[i].station_id);
             const r = Math.hypot(st.x - 2120.0, st.y - 1860.0);
-            assert.ok(Math.abs(r - 1100.0) <= 0.25, `Estación ${st.name} fuera de círculo: r=${r}`);
+            assert.ok(Math.abs(r - 1280.0) <= 0.25, `Estación ${st.name} fuera de círculo: r=${r}`);
+        }
+        // Verificar 0 tramos interiores fuera de ángulos 0° / 45° / 90°
+        for (const ln of netData.lines) {
+            if (ln.code === "A") continue;
+            for (let i = 0; i < ln.stops.length - 1; i++) {
+                const s1 = ln.stops[i], s2 = ln.stops[i + 1];
+                if ((s1.branch || "main") !== (s2.branch || "main")) continue;
+                if (ringIds.has(s1.station_id) || ringIds.has(s2.station_id)) continue;
+                const p1 = stMap.get(s1.station_id), p2 = stMap.get(s2.station_id);
+                if (Math.hypot(p1.x - 2120.0, p1.y - 1860.0) < 1280.0 && Math.hypot(p2.x - 2120.0, p2.y - 1860.0) < 1280.0) {
+                    const pts = [[p1.x, p1.y], ...(s1.waypoints || []), [p2.x, p2.y]];
+                    for (let k = 0; k < pts.length - 1; k++) {
+                        const dx = pts[k + 1][0] - pts[k][0], dy = pts[k + 1][1] - pts[k][1];
+                        if (Math.hypot(dx, dy) < 2.0) continue;
+                        const ang = (((Math.atan2(dy, dx) * 180.0) / Math.PI) % 360.0 + 360.0) % 360.0;
+                        const dev = Math.abs(((ang + 22.5) % 45.0) - 22.5);
+                        assert.ok(dev <= 0.5, `Tramo interior torcido en Línea ${ln.code}: dev=${dev.toFixed(2)}°`);
+                    }
+                }
+            }
         }
     });
 
-    it("cartografia/red_metro.json tiene Línea A circular perfecta y app.js usa ajuste Kåsa sin hardcodeo de origen", async () => {
+    it("cartografia/red_metro.json tiene Línea A circular perfecta (R=1280) sin distorsión interior y app.js incluye rectificador", async () => {
         const fs = await import("node:fs");
         const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
         const redMetro = JSON.parse(fs.readFileSync(new URL("../cartografia/red_metro.json", import.meta.url), "utf8"));
 
         assert.ok(appCode.includes("function fitCircleKasa"));
+        assert.ok(appCode.includes("function rectifyInteriorOctilinear"));
+        assert.ok(appCode.includes("simma_line_a_rectified_interior_v3"));
         assert.ok(appCode.includes("autoCircularizeLineAIfNeeded"));
 
         const detIdx = appCode.indexOf("detectCircularRingGeometry(line, stops)");
@@ -829,11 +853,26 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.ok(lineaA);
         assert.equal(lineaA.estaciones.length, 124);
         const estMap = new Map(redMetro.estaciones.map(e => [e.id, e]));
+        const ringIds = new Set(lineaA.estaciones);
         for (const eid of lineaA.estaciones) {
             const est = estMap.get(eid);
             assert.ok(est, `Falta estación ${eid}`);
             const r = Math.hypot(est.coordenadas.x - 2120.0, est.coordenadas.y - 1860.0);
-            assert.ok(Math.abs(r - 1100.0) <= 0.25, `Estación ${est.nombre} fuera de círculo en red_metro.json: r=${r}`);
+            assert.ok(Math.abs(r - 1280.0) <= 0.25, `Estación ${est.nombre} fuera de círculo en red_metro.json: r=${r}`);
+        }
+        for (const tr of redMetro.tramos) {
+            if (tr.linea === lineaA.id) continue;
+            if (ringIds.has(tr.origen) || ringIds.has(tr.destino)) continue;
+            const po = estMap.get(tr.origen).coordenadas, pd = estMap.get(tr.destino).coordenadas;
+            if (Math.hypot(po.x - 2120.0, po.y - 1860.0) < 1280.0 && Math.hypot(pd.x - 2120.0, pd.y - 1860.0) < 1280.0) {
+                for (let k = 0; k < tr.puntos.length - 1; k++) {
+                    const dx = tr.puntos[k + 1][0] - tr.puntos[k][0], dy = tr.puntos[k + 1][1] - tr.puntos[k][1];
+                    if (Math.hypot(dx, dy) < 2.0) continue;
+                    const ang = (((Math.atan2(dy, dx) * 180.0) / Math.PI) % 360.0 + 360.0) % 360.0;
+                    const dev = Math.abs(((ang + 22.5) % 45.0) - 22.5);
+                    assert.ok(dev <= 0.5, `Tramo interior torcido en red_metro.json (${tr.id}): dev=${dev.toFixed(2)}°`);
+                }
+            }
         }
     });
 });

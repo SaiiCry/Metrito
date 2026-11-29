@@ -210,7 +210,7 @@ def api_network_data(request):
 
     lines_qs = list(TransitLine.objects.prefetch_related("line_stations__station", "alerts").all())
     line_a_obj = next((l for l in lines_qs if l.code == "A"), None)
-    if line_a_obj is not None and not (isinstance(line_a_obj.custom_geometry, dict) and line_a_obj.custom_geometry.get("line_a_auto_circularized_v2") is True):
+    if line_a_obj is not None and not (isinstance(line_a_obj.custom_geometry, dict) and line_a_obj.custom_geometry.get("line_a_rectified_interior_v3") is True):
         try:
             from .circular_layout import ensure_line_a_circular_in_db
             ensure_line_a_circular_in_db(persist=True)
@@ -3260,6 +3260,8 @@ def api_circularize_line(request, line_code):
 
     morph_neighbors = bool(payload.get("morph_neighbors", True))
     adapt_branches = bool(payload.get("adapt_branches", True))
+    rectify_interior = bool(payload.get("rectify_interior", True))
+    expand_ring = bool(payload.get("expand_ring", True))
     center_param = payload.get("center")
     center_tuple = None
     if isinstance(center_param, (list, tuple)) and len(center_param) >= 2:
@@ -3275,6 +3277,8 @@ def api_circularize_line(request, line_code):
             center=center_tuple,
             morph_neighbors=morph_neighbors,
             adapt_branches=adapt_branches,
+            rectify_interior=rectify_interior,
+            expand_ring=expand_ring,
             persist=True,
             mark_custom_modified=True,
         )

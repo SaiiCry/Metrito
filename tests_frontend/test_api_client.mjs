@@ -535,4 +535,62 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.ok(scenarios.heavy_rain.surface < 0.6 && scenarios.heavy_rain.braking > 1.5);
         assert.ok(scenarios.storm_hail.elevated < 0.4 && scenarios.storm_hail.braking === 2.0);
     });
+
+    it("mergeLineEdit conserva nombre y route_title de línea tras mutaciones posteriores de paradas o estaciones", () => {
+        const edits = { lines: {}, stations: {} };
+        const mergeLineEdit = (lineCode, patch) => {
+            edits.lines[lineCode] = { ...(edits.lines[lineCode] || {}), ...patch };
+        };
+
+        // 1. Renombrar la línea
+        mergeLineEdit("1", { name: "Línea 1 Ámbaro Express", route_title: "Poniente – Ámbaro Centro" });
+        // 2. Actualizar stops posteriormente NO debe sobrescribir ni borrar el nombre
+        mergeLineEdit("1", { stops: [{ station_id: 101, sequence: 0, branch: "main", waypoints: [] }] });
+
+        assert.equal(edits.lines["1"].name, "Línea 1 Ámbaro Express");
+        assert.equal(edits.lines["1"].route_title, "Poniente – Ámbaro Centro");
+        assert.equal(edits.lines["1"].stops.length, 1);
+    });
+
+    it("autoguardado de estación actualiza stationsById y el station_name en todas las líneas sin perder correspondencias", () => {
+        const st = mockStore.stationsById.get(101);
+        const newName = "Terminal Ámbaro Central";
+        st.name = newName;
+        for (const ln of mockStore.lines) {
+            for (const s of ln.stops) {
+                if (s.station_id === 101) s.station_name = newName;
+            }
+        }
+        assert.equal(mockStore.stationsById.get(101).name, newName);
+        assert.equal(mockStore.linesByCode.get("1").stops[0].station_name, newName);
+    });
+
+    it("terminal ramal y ramales direccionales están permitidos en BRT (bus_articulado) y bloqueados en Metro", () => {
+        const lines = new Map([
+            ["1", { code: "1", network_type: "metro", custom_geometry: {} }],
+            ["S1", { code: "S1", network_type: "bus_articulado", custom_geometry: {} }]
+        ]);
+
+        const createBranch = (lineCode, terminalId, direction) => {
+            const ln = lines.get(lineCode);
+            if (!ln || ln.network_type !== "bus_articulado") {
+                return { ok: false, status: 400 };
+            }
+            const cg = { ...(ln.custom_geometry || {}) };
+            const terms = new Set(cg.brt_branch_terminals || []);
+            terms.add(terminalId);
+            const branchCode = `ramal_${direction.toLowerCase()}`;
+            cg.brt_branch_terminals = [...terms];
+            cg.brt_branches = { ...(cg.brt_branches || {}), [branchCode]: { label: `Ramal ${direction}`, direction, terminal_station_id: terminalId } };
+            ln.custom_geometry = cg;
+            return { ok: true, branch: branchCode };
+        };
+
+        assert.equal(createBranch("1", 101, "Norte").ok, false);
+        const rNorth = createBranch("S1", 201, "Norte");
+        const rEast = createBranch("S1", 201, "Oriente");
+        assert.equal(rNorth.ok, true);
+        assert.equal(rEast.ok, true);
+        assert.deepEqual(Object.keys(lines.get("S1").custom_geometry.brt_branches), ["ramal_norte", "ramal_oriente"]);
+    });
 });

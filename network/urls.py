@@ -17,6 +17,7 @@ urlpatterns = [
     path("api/stations/create/", views.api_create_station, name="api_create_station"),
     path("api/stations/<int:station_id>/delete/", views.api_delete_station, name="api_delete_station"),
     path("api/lines/create/", views.api_create_line, name="api_create_line"),
+    path("api/brt/branches/create/", views.api_manage_brt_branch, name="api_manage_brt_branch"),
     path("api/line-segments/create/", views.api_create_line_segment, name="api_create_line_segment"),
     path("api/correspondences/create/", views.api_create_correspondence, name="api_create_correspondence"),
     path("api/correspondences/remove/", views.api_create_correspondence, name="api_remove_correspondence"),

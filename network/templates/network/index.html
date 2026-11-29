@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SIMMA · Sistema Integrado de Metro y Movilidad de Asura (PCCO y Cartografía Editable)</title>
+    <title>SIMMA · Sistema Integrado de Metro y Movilidad · Ciudad de Ámbaro</title>
     <!-- Leaflet CSS para la vista geográfica alternativa -->
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
     <link rel="stylesheet" href="{% static 'network/css/styles.css' %}">
@@ -20,7 +20,7 @@
                 <div class="brand-main">
                     <span class="brand-acronym">SIMMA</span>
                     <span class="brand-divider">·</span>
-                    <h1 class="brand-name">Sistema Integrado de Metro y Movilidad de Asura</h1>
+                    <h1 class="brand-name">Sistema Integrado de Metro y Movilidad · Ciudad de Ámbaro</h1>
                 </div>
                 <p class="brand-subtitle">Puesto Central de Control Operativo (PCCO) · 34 Líneas (22 Metro + A–G + 5 BRT) · 828 Estaciones · 54 u/km</p>
             </div>
@@ -77,20 +77,23 @@
                 <span class="stat-label">ALERTAS</span>
                 <span class="stat-value tabular status-warn" id="kpiActiveAlerts">0</span>
             </div>
-            <div class="telemetry-stat weather-pill-wrap" id="topbarWeatherPill" title="Clima en tiempo real del Norte del Estado de México (Cuautitlán / Tlalnepantla / Ecatepec / Zumpango)">
-                <span class="stat-label" id="topbarWeatherCondition">CLIMA EDOMEX NTE</span>
-                <span class="stat-value tabular" id="topbarWeatherTemp">--°C</span>
-            </div>
-            <div class="clock-box" title="Hora Oficial de México (America/Mexico_City)">
-                <div class="clock-main-col">
-                    <span class="clock-time tabular" id="operationalClock">--:--:--</span>
-                    <span class="clock-meta tabular" id="mexicoClockMeta">CDMX / EDOMEX · CST</span>
-                </div>
-                <div class="sim-speed-group" role="group" aria-label="Velocidad de simulación de trenes">
-                    <button type="button" class="speed-chip active" data-speed="1">1×</button>
-                    <button type="button" class="speed-chip" data-speed="3">3×</button>
-                    <button type="button" class="speed-chip" data-speed="8">8×</button>
-                    <button type="button" class="speed-chip" data-speed="0" id="btnPauseSim" title="Pausar / Reanudar movimiento de trenes">⏸</button>
+            <div class="topbar-env-cluster" aria-label="Clima y hora oficial de Ciudad de Ámbaro">
+                <button type="button" class="topbar-weather-pill" id="topbarWeatherPill" title="Clima en Ciudad de Ámbaro (Referencia: Norte del Estado de México)">
+                    <span class="stat-value tabular" id="topbarWeatherTemp">--°C</span>
+                    <span class="stat-label" id="topbarWeatherCondition">CD. ÁMBARO · CLIMA</span>
+                </button>
+                <div class="clock-box" title="Hora Oficial de Ciudad de Ámbaro (Zona Horaria Centro de México · America/Mexico_City)">
+                    <div class="clock-main-col">
+                        <span class="clock-time tabular" id="operationalClock">--:--:--</span>
+                        <span class="clock-meta tabular" id="mexicoClockMeta">CD. DE ÁMBARO · CST</span>
+                    </div>
+                    <div class="clock-divider" aria-hidden="true"></div>
+                    <div class="sim-speed-group" role="group" aria-label="Velocidad de simulación de trenes">
+                        <button type="button" class="speed-chip active" data-speed="1">1×</button>
+                        <button type="button" class="speed-chip" data-speed="3">3×</button>
+                        <button type="button" class="speed-chip" data-speed="8">8×</button>
+                        <button type="button" class="speed-chip" data-speed="0" id="btnPauseSim" title="Pausar / Reanudar movimiento de trenes">⏸</button>
+                    </div>
                 </div>
             </div>
             <button type="button" class="icon-btn" id="btnThemeToggle" title="Cambiar tema visual (Oscuro PCCO / Claro Editorial)" aria-label="Cambiar tema visual">
@@ -259,6 +262,11 @@
                     <select id="edActiveLineSelect" class="ed-active-line-select" style="font-weight:600; padding:3px 8px; border-radius:4px; border:1px solid #cbd5e1; background:white; font-size:12px; cursor:pointer;" title="Línea activa con la que se trazan y unen estaciones en el plano"></select>
                 </div>
 
+                <div class="ed-toolbar-group hidden" id="edBrtBranchGroup">
+                    <label for="edActiveBranchSelect" class="ed-toolbar-label" style="font-weight:700; color:#047857;">RAMAL BRT:</label>
+                    <select id="edActiveBranchSelect" class="ed-active-line-select" style="font-weight:600; padding:3px 8px; border-radius:4px; border:1px solid #6ee7b7; background:#ecfdf5; color:#065f46; font-size:12px; cursor:pointer;" title="Rama activa del sistema de Autobuses Articulados (BRT)"></select>
+                </div>
+
                 <div class="ed-toolbar-divider"></div>
 
                 <div class="ed-toolbar-group">
@@ -317,7 +325,7 @@
             <div class="schematic-viewport" id="schematicViewport">
                 <!-- Tarjeta de título cartográfico oficial -->
                 <div class="metro-schematic-title-card" id="metroTitleCard" aria-hidden="true">
-                    <div class="metro-title-sub-kr">SISTEMA INTEGRADO DE MOVILIDAD · VALLE DE MÉXICO Y EDOMEX NORTE</div>
+                    <div class="metro-title-sub-kr">CIUDAD DE ÁMBARO · SISTEMA INTEGRADO DE MOVILIDAD</div>
                     <div class="metro-title-main">RED METROPOLITANA DE TRANSPORTE</div>
                     <div class="metro-title-meta">PLANO ESQUEMÁTICO OFICIAL · ESTACIONES &amp; CORRESPONDENCIAS</div>
                 </div>
@@ -524,12 +532,12 @@
                     </div>
                 </div>
 
-                <!-- Tarjeta Meteorológica en Tiempo Real: Norte del Estado de México -->
+                <!-- Tarjeta Meteorológica en Tiempo Real: Ciudad de Ámbaro (Clima Norte EdoMex) -->
                 <div class="weather-edomex-card" id="weatherEdomexCard">
                     <div class="weather-card-top">
                         <div>
-                            <span class="section-eyebrow">CLIMA · NORTE DEL ESTADO DE MÉXICO</span>
-                            <div class="weather-location-sub" id="weatherLocationLabel">Cuautitlán · Tlalnepantla · Ecatepec · Zumpango</div>
+                            <span class="section-eyebrow">CLIMA · CIUDAD DE ÁMBARO (NORTE EDOMEX)</span>
+                            <div class="weather-location-sub" id="weatherLocationLabel">Cd. de Ámbaro · Ref. Norte del Estado de México (2,250 m)</div>
                         </div>
                         <button type="button" class="btn-secondary btn-xs" id="btnRefreshWeather" title="Actualizar datos meteorológicos reales">↻ Actualizar</button>
                     </div>
@@ -653,7 +661,10 @@
                     </div>
                     <div class="form-row-2">
                         <div class="form-group">
-                            <label for="editLineName">Nombre Oficial</label>
+                            <div class="label-with-autosave">
+                                <label for="editLineName">Nombre Oficial</label>
+                                <span id="editLineAutoSaveStatus" class="autosave-pill"></span>
+                            </div>
                             <input type="text" id="editLineName" class="form-control" required>
                         </div>
                         <div class="form-group">
@@ -690,15 +701,15 @@
                     <div class="form-row-3">
                         <div class="form-group">
                             <label for="editLineFreq">Frecuencia (seg)</label>
-                            <input type="number" id="editLineFreq" class="form-control tabular" min="45" max="900" required>
+                            <input type="number" id="editLineFreq" class="form-control tabular" min="30" max="1200" step="any" required>
                         </div>
                         <div class="form-group">
                             <label for="editLinePremFreq">Frec. Premium (seg)</label>
-                            <input type="number" id="editLinePremFreq" class="form-control tabular" min="60" max="1200" placeholder="Opcional (ej. 300)">
+                            <input type="number" id="editLinePremFreq" class="form-control tabular" min="30" max="1800" step="any" placeholder="Opcional (ej. 300)">
                         </div>
                         <div class="form-group">
                             <label for="editLineSpeed">Vel. Máx (km/h)</label>
-                            <input type="number" id="editLineSpeed" class="form-control tabular" min="20" max="140" step="1" required>
+                            <input type="number" id="editLineSpeed" class="form-control tabular" min="15" max="160" step="any" required>
                         </div>
                     </div>
                     <div class="form-row-3">
@@ -712,17 +723,17 @@
                         </div>
                         <div class="form-group">
                             <label for="editLineOccupancy">Ocupación (%)</label>
-                            <input type="number" id="editLineOccupancy" class="form-control tabular" min="0" max="100">
+                            <input type="number" id="editLineOccupancy" class="form-control tabular" min="0" max="100" step="any">
                         </div>
                     </div>
                     <div class="form-row-2">
                         <div class="form-group">
                             <label for="editLineLength">Longitud (km)</label>
-                            <input type="number" id="editLineLength" class="form-control tabular" step="0.01">
+                            <input type="number" id="editLineLength" class="form-control tabular" step="any">
                         </div>
                         <div class="form-group">
                             <label for="editLineRadius">Radio Mín. Curva (m)</label>
-                            <input type="number" id="editLineRadius" class="form-control tabular" step="5">
+                            <input type="number" id="editLineRadius" class="form-control tabular" step="any">
                         </div>
                     </div>
                     <div class="form-group">
@@ -730,6 +741,15 @@
                         <textarea id="editLineNote" class="form-control" rows="2"></textarea>
                     </div>
                     <button type="submit" class="btn-primary btn-block">Guardar Cambios en Línea</button>
+
+                    <!-- Gestor de Terminales Ramal y Extensiones (Exclusivo Sistemas BRT) -->
+                    <div class="route-editor-box hidden" id="brtBranchesManagerBox">
+                        <div class="section-header-row">
+                            <span class="section-eyebrow" style="color:#047857;">RAMALES Y TERMINALES RAMAL (SOLO BRT)</span>
+                        </div>
+                        <p class="form-hint">Los sistemas de autobuses articulados pueden abrir ramales en distintas direcciones (Norte, Oriente, Sur, Poniente) desde una Terminal Ramal.</p>
+                        <div id="brtBranchesList" class="brt-branches-list"></div>
+                    </div>
 
                     <!-- Editor de Trayecto (Secuencia de Paradas) y Moldeado de Trazos -->
                     <div class="route-editor-box">
@@ -759,7 +779,10 @@
                 <form id="formEditStation" class="editor-form hidden">
                     <input type="hidden" id="editStationId" value="">
                     <div class="form-group">
-                        <label for="editStationName">Nombre de la Estación</label>
+                        <div class="label-with-autosave">
+                            <label for="editStationName">Nombre de la Estación</label>
+                            <span id="editStationNameSaveStatus" class="autosave-pill"></span>
+                        </div>
                         <input type="text" id="editStationName" class="form-control" required>
                     </div>
                     <div class="form-row-2">

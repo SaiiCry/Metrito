@@ -563,3 +563,155 @@ class TestLineSegmentsAndWaypointsEndpoints:
         st_delta.refresh_from_db()
         assert st_delta.is_transfer is True
         assert LineStation.objects.filter(line=line_1, station=st_delta).exists()
+
+    def test_rename_line_persists_across_user_layer_export_and_apply(self, api_client, minimal_network, tmp_path, monkeypatch):
+        """
+        Renombrar una línea vía POST /api/lines/<code>/update/ (incluso con campos numéricos opcionales vacíos)
+        debe guardarse en BD y preservarse al exportar y reaplicar la capa de usuario.
+        """
+        from network import seed
+
+        layer_path = tmp_path / "user_network_edits.json"
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", layer_path)
+
+        line_1 = minimal_network["line_1"]
+        resp = api_client.post(
+            f"/api/lines/{line_1.code}/update/",
+            data=json.dumps({
+                "name": "Línea 1 Ámbaro Express",
+                "route_title": "Poniente – Centro Ámbaro",
+                "premium_frequency_seconds": "",
+                "max_speed_kmh": "",
+                "current_occupancy_pct": "",
+                "length_km": "",
+                "min_curve_radius_m": "",
+            }),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["line"]["name"] == "Línea 1 Ámbaro Express"
+        assert data["line"]["route_title"] == "Poniente – Centro Ámbaro"
+
+        line_1.refresh_from_db()
+        assert line_1.name == "Línea 1 Ámbaro Express"
+        assert line_1.is_custom_modified is True
+
+        seed.export_user_network_layer()
+        exported = json.loads(layer_path.read_text(encoding="utf-8"))
+        assert any(
+            m["code"] == line_1.code and m["name"] == "Línea 1 Ámbaro Express"
+            for m in exported["modified_lines"]
+        )
+
+        # Simular reinicio sobre BD base y reaplicar capa de usuario
+        line_1.name = "Línea Base Antigua"
+        line_1.route_title = "Ruta Antigua"
+        line_1.save()
+
+        seed.apply_user_network_layer()
+        line_1.refresh_from_db()
+        assert line_1.name == "Línea 1 Ámbaro Express"
+        assert line_1.route_title == "Poniente – Centro Ámbaro"
+
+    def test_brt_branch_terminal_and_directional_branches_exclusive_to_brt(self, api_client, line_factory, station_factory):
+        """
+        Solo los sistemas BRT (bus_articulado) pueden fijar una Terminal Ramal y crear ramales
+        hacia distintas direcciones sin afectar la troncal principal; Metro debe rechazarlo con 400.
+        """
+        metro_line = line_factory(code="M1", name="Metro Línea Prueba", network_type="metro")
+        st_m = station_factory(code="m-st-1", name="Estación Metro 1", x=1000.0, y=1000.0)
+        LineStation.objects.create(line=metro_line, station=st_m, sequence=0, branch="main")
+
+        # 1. Metro debe ser rechazado con 400
+        resp_metro = api_client.post(
+            "/api/brt/branches/create/",
+            data=json.dumps({
+                "action": "create_branch",
+                "line_code": metro_line.code,
+                "terminal_station_id": st_m.id,
+                "direction": "Norte",
+                "label": "Ramal Prohibido",
+            }),
+            content_type="application/json",
+        )
+        assert resp_metro.status_code == 400
+
+        # 2. BRT (bus_articulado) sí permite terminal ramal y múltiples ramales direccionales
+        brt_line = line_factory(code="S1", name="BRT Troncal Ámbaro", network_type="bus_articulado")
+        st_main_0 = station_factory(code="brt-0", name="Origen BRT", x=1000.0, y=1500.0)
+        st_hub = station_factory(code="brt-hub", name="Nodo Distribuidor BRT", x=1400.0, y=1500.0)
+        st_main_2 = station_factory(code="brt-2", name="Destino Troncal BRT", x=1800.0, y=1500.0)
+        LineStation.objects.create(line=brt_line, station=st_main_0, sequence=0, branch="main")
+        LineStation.objects.create(line=brt_line, station=st_hub, sequence=1, branch="main")
+        LineStation.objects.create(line=brt_line, station=st_main_2, sequence=2, branch="main")
+
+        resp_norte = api_client.post(
+            "/api/brt/branches/create/",
+            data=json.dumps({
+                "action": "create_branch",
+                "line_code": brt_line.code,
+                "terminal_station_id": st_hub.id,
+                "direction": "Norte",
+                "label": "Ramal Norte",
+            }),
+            content_type="application/json",
+        )
+        assert resp_norte.status_code == 200
+        branch_norte = resp_norte.json().get("branch_code") or resp_norte.json()["branch"]["code"]
+
+        resp_oriente = api_client.post(
+            "/api/brt/branches/create/",
+            data=json.dumps({
+                "action": "create_branch",
+                "line_code": brt_line.code,
+                "terminal_station_id": st_hub.id,
+                "direction": "Oriente",
+                "label": "Ramal Oriente",
+            }),
+            content_type="application/json",
+        )
+        assert resp_oriente.status_code == 200
+        branch_oriente = resp_oriente.json().get("branch_code") or resp_oriente.json()["branch"]["code"]
+        assert branch_norte != branch_oriente
+
+        # Crear y conectar estaciones en cada ramal sin alterar la troncal main
+        r_st_n = api_client.post(
+            "/api/stations/create/",
+            data=json.dumps({"name": "Extensión Norte 1", "x": 1400.0, "y": 1150.0, "lines": [brt_line.code], "branch": branch_norte}),
+            content_type="application/json",
+        )
+        assert r_st_n.status_code == 200
+        st_norte_id = r_st_n.json()["station"]["id"]
+
+        st_oriente = station_factory(code="brt-e-1", name="Extensión Oriente 1", x=1850.0, y=1320.0)
+        r_seg_e = api_client.post(
+            "/api/line-segments/create/",
+            data=json.dumps({
+                "line_code": brt_line.code,
+                "from_station_id": st_hub.id,
+                "to_station_id": st_oriente.id,
+                "auto_correspondence": True,
+                "branch": branch_oriente,
+            }),
+            content_type="application/json",
+        )
+        assert r_seg_e.status_code == 200
+
+        main_ids = list(LineStation.objects.filter(line=brt_line, branch="main").order_by("sequence").values_list("station_id", flat=True))
+        assert main_ids == [st_main_0.id, st_hub.id, st_main_2.id]
+        assert LineStation.objects.filter(line=brt_line, branch=branch_norte, station_id=st_norte_id).exists()
+        assert LineStation.objects.filter(line=brt_line, branch=branch_oriente, station_id=st_oriente.id).exists()
+
+        # Eliminar un ramal limpia sus metadatos y paradas
+        resp_del = api_client.post(
+            "/api/brt/branches/create/",
+            data=json.dumps({"action": "delete_branch", "line_code": brt_line.code, "branch": branch_oriente}),
+            content_type="application/json",
+        )
+        assert resp_del.status_code == 200
+        assert not LineStation.objects.filter(line=brt_line, branch=branch_oriente).exists()
+        brt_line.refresh_from_db()
+        assert branch_oriente not in (brt_line.custom_geometry or {}).get("brt_branches", {})
+        assert branch_norte in (brt_line.custom_geometry or {}).get("brt_branches", {})

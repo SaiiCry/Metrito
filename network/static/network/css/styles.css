@@ -294,16 +294,19 @@ textarea:focus-visible,
     display: flex;
     align-items: center;
     gap: 8px;
+    height: 38px;
     background-color: var(--bg-canvas);
-    padding: 4px 8px;
+    padding: 4px 9px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-hairline);
+    white-space: nowrap;
 }
 
 .clock-time {
     font-size: 13px;
     font-weight: 700;
     letter-spacing: 0.03em;
+    line-height: 1.1;
 }
 
 .sim-speed-group {
@@ -2830,44 +2833,173 @@ body.tool-active-add_corridor #schematicViewport {
 }
 
 /* ==========================================================================
-   Mejoras de Diseño PCCO, Reloj de México, Clima EdoMex Norte y Trenes
+   Mejoras de Diseño PCCO, Reloj de Ciudad de Ámbaro, Clima y Ramales BRT
    ========================================================================== */
-.clock-main-col {
+.topbar-env-cluster {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.topbar-weather-pill {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    line-height: 1.15;
-}
-
-.clock-meta {
-    font-size: 9.5px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-    text-transform: uppercase;
-}
-
-.weather-pill-wrap {
+    justify-content: center;
+    height: 38px;
     padding: 4px 10px;
     border-radius: var(--radius-md);
-    background: var(--bg-elevated);
+    background: var(--bg-canvas);
     border: 1px solid var(--border-hairline);
     cursor: pointer;
+    white-space: nowrap;
+    line-height: 1.1;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.weather-pill-wrap:hover {
+.topbar-weather-pill:hover {
     border-color: var(--border-strong);
 }
 
-.weather-pill-wrap.weather-warn {
+.topbar-weather-pill .stat-value {
+    font-size: 12.5px;
+    font-weight: 700;
+    line-height: 1.1;
+}
+
+.topbar-weather-pill .stat-label {
+    font-size: 9px;
+    line-height: 1.1;
+    margin-top: 2px;
+}
+
+.topbar-weather-pill.weather-warn {
     border-color: rgba(245, 158, 11, 0.55);
     background: rgba(245, 158, 11, 0.12);
 }
 
-.weather-pill-wrap.weather-crit {
+.topbar-weather-pill.weather-crit {
     border-color: rgba(239, 68, 68, 0.65);
     background: rgba(239, 68, 68, 0.14);
+}
+
+.clock-main-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: center;
+    line-height: 1.1;
+}
+
+.clock-meta {
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    margin-top: 2px;
+}
+
+.clock-divider {
+    width: 1px;
+    height: 22px;
+    background: var(--border-hairline);
+    flex-shrink: 0;
+}
+
+.label-with-autosave {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 4px;
+}
+
+.label-with-autosave label {
+    margin-bottom: 0;
+}
+
+.autosave-pill {
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--text-muted);
+    transition: color 150ms ease;
+}
+
+.autosave-pill.saving {
+    color: var(--status-warn);
+}
+
+.autosave-pill.saved {
+    color: var(--status-ok);
+}
+
+.autosave-pill.error {
+    color: var(--status-crit);
+}
+
+.inspector-inline-name-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.inspector-inline-name-input {
+    font-size: 16px;
+    font-weight: 800;
+    color: var(--text-primary);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 2px 6px;
+    margin-left: -6px;
+    width: 100%;
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.inspector-inline-name-input:hover,
+.inspector-inline-name-input:focus {
+    background: var(--bg-surface);
+    border-color: var(--border-strong) !important;
+}
+
+.line-card-route {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.brt-branch-box {
+    background: rgba(16, 185, 129, 0.07);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    border-radius: var(--radius-md);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.brt-branches-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 6px;
+}
+
+.brt-branch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 6px;
+    font-size: 11px;
 }
 
 .weather-edomex-card {

@@ -317,10 +317,12 @@ class TestStationUpdateEndpoint:
         assert ordered_ids == [s0.id, s1.id, new_id, s2.id, s3.id]
 
     def test_weather_edomex_norte_endpoint_returns_valid_protocol(self, api_client, db):
-        """Verifica que /api/weather/edomex-norte/ entregue clima y protocolo de frenado/velocidad."""
+        """Verifica que /api/weather/edomex-norte/ entregue clima y protocolo de frenado/velocidad para Ciudad de Ámbaro."""
         resp = api_client.get("/api/weather/edomex-norte/")
         assert resp.status_code == 200
         data = resp.json()
+        assert data["city"] == "Ciudad de Ámbaro"
+        assert "Ciudad de Ámbaro" in data["location"]
         assert "Norte del Estado de México" in data["location"]
         assert data["timezone"] == "America/Mexico_City"
         assert "protocol" in data

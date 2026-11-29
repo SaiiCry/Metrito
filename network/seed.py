@@ -606,10 +606,22 @@ def export_user_network_layer(deleted_station_code: str = None, deleted_station_
             "code": l.code,
             "name": l.name,
             "route_title": l.route_title,
+            "direction_axis": l.direction_axis,
+            "network_type": l.network_type,
+            "line_subtype": l.line_subtype,
             "color": l.color,
             "text_color": l.text_color,
             "length_km": l.length_km,
             "frequency_seconds": l.frequency_seconds,
+            "premium_frequency_seconds": l.premium_frequency_seconds,
+            "max_speed_kmh": l.max_speed_kmh,
+            "premium_speed_kmh": l.premium_speed_kmh,
+            "first_train_time": l.first_train_time,
+            "last_train_time": l.last_train_time,
+            "current_occupancy_pct": l.current_occupancy_pct,
+            "min_curve_radius_m": l.min_curve_radius_m,
+            "status": l.status,
+            "status_note": l.status_note,
             "custom_geometry": l.custom_geometry,
         })
 
@@ -789,7 +801,13 @@ def apply_user_network_layer(layer_data: Dict[str, Any] = None) -> Dict[str, Any
         for l_data in layer_data.get("modified_lines", []):
             ln = TransitLine.objects.filter(code=l_data["code"]).first()
             if ln:
-                for k in ["name", "route_title", "color", "text_color", "length_km", "frequency_seconds", "custom_geometry"]:
+                for k in [
+                    "name", "route_title", "direction_axis", "network_type", "line_subtype",
+                    "color", "text_color", "length_km", "frequency_seconds",
+                    "premium_frequency_seconds", "max_speed_kmh", "premium_speed_kmh",
+                    "first_train_time", "last_train_time", "current_occupancy_pct",
+                    "min_curve_radius_m", "status", "status_note", "custom_geometry"
+                ]:
                     if k in l_data:
                         setattr(ln, k, l_data[k])
                 ln.is_custom_modified = True

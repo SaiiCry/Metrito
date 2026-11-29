@@ -46,6 +46,7 @@
         transferCorridorsById: new Map(),
         draftRouteStops: [],
         activeLineCode: "1",
+        activeBranchCode: "main",
         selectedStationId: null,
         selectedTrainId: null,
         alertFilter: "all",
@@ -549,6 +550,18 @@
             } catch (e) {}
         },
 
+        mergeLineEdit(edits, lineCode, patch) {
+            if (!edits || !lineCode) return;
+            if (!edits.lines || typeof edits.lines !== "object") edits.lines = {};
+            edits.lines[lineCode] = Object.assign({}, edits.lines[lineCode] || {}, patch, {
+                is_custom_modified: true
+            });
+            const createdLn = (edits.createdLines || []).find(l => l.code === lineCode);
+            if (createdLn) {
+                Object.assign(createdLn, patch, { is_custom_modified: true });
+            }
+        },
+
         updateConnectionStatusBadge(isOnline) {
             if (typeof isOnline === "boolean") {
                 this.isServerAvailable = isOnline;
@@ -779,12 +792,20 @@
 
                 if (ln && Array.isArray(ln.stops)) {
                     ln.stops = ln.stops.filter(s => s.station_id !== stId && s.station_code !== st.code);
-                    ln.stops.forEach((s, idx) => { s.sequence = idx; });
+                    const bCnt = {};
+                    ln.stops.forEach(s => {
+                        const b = s.branch || "main";
+                        s.sequence = bCnt[b] || 0;
+                        bCnt[b] = s.sequence + 1;
+                    });
                     ln.declared_stations_count = ln.stops.length;
                     ln.is_custom_modified = true;
 
                     if (updateStorage) {
-                        edits.lines[lineCode] = { stops: ln.stops, declared_stations_count: ln.declared_stations_count, is_custom_modified: true };
+                        this.mergeLineEdit(edits, lineCode, {
+                            stops: ln.stops,
+                            declared_stations_count: ln.declared_stations_count
+                        });
                     }
                 }
 
@@ -968,7 +989,10 @@
                                 ln.declared_stations_count = ln.stops.length;
                                 ln.is_custom_modified = true;
                                 if (updateStorage) {
-                                    edits.lines[code] = { stops: ln.stops, declared_stations_count: ln.declared_stations_count, is_custom_modified: true };
+                                    this.mergeLineEdit(edits, code, {
+                                        stops: ln.stops,
+                                        declared_stations_count: ln.declared_stations_count
+                                    });
                                 }
                             }
                         }
@@ -1130,9 +1154,21 @@
                     const ln = NetworkStore.linesByCode.get(lineCode);
                     if (ln) {
                         if (!Array.isArray(ln.stops)) ln.stops = [];
-                        const s1Id = payload.s1_id ? Number(payload.s1_id) : null;
-                        const s2Id = payload.s2_id ? Number(payload.s2_id) : null;
-                        const ins = findBestInsertionForLine(lineCode, newSt.x, newSt.y, s1Id, s2Id);
+                        const reqBranch = String(payload.branch || "").trim();
+                        const useCustomBranch = Boolean(reqBranch && reqBranch !== "main" && ln.network_type === "bus_articulado");
+                        let ins;
+                        if (useCustomBranch) {
+                            const lastBranchIdx = ln.stops.reduce((acc, s, i) => ((s.branch || "main") === reqBranch ? i : acc), -1);
+                            ins = {
+                                branch: reqBranch,
+                                insertIdx: lastBranchIdx >= 0 ? lastBranchIdx + 1 : ln.stops.length,
+                                splitStopIdx: -1
+                            };
+                        } else {
+                            const s1Id = payload.s1_id ? Number(payload.s1_id) : null;
+                            const s2Id = payload.s2_id ? Number(payload.s2_id) : null;
+                            ins = findBestInsertionForLine(lineCode, newSt.x, newSt.y, s1Id, s2Id);
+                        }
 
                         const newStopObj = {
                             id: Date.now() + 1,
@@ -1160,14 +1196,17 @@
                             s.sequence = branchCounters[b] || 0;
                             branchCounters[b] = s.sequence + 1;
                         });
+                        if (useCustomBranch && ln.custom_geometry?.brt_branches?.[reqBranch]) {
+                            ln.custom_geometry.brt_branches[reqBranch].terminal_station_id = newSt.id;
+                        }
                         ln.declared_stations_count = ln.stops.length;
                         ln.is_custom_modified = true;
                         if (updateStorage) {
-                            edits.lines[lineCode] = {
+                            this.mergeLineEdit(edits, lineCode, {
                                 stops: ln.stops,
                                 declared_stations_count: ln.declared_stations_count,
-                                is_custom_modified: true
-                            };
+                                custom_geometry: ln.custom_geometry
+                            });
                         }
                     }
                 }
@@ -1337,11 +1376,10 @@
                     }
 
                     if (updateStorage) {
-                        edits.lines[lineCode] = {
+                        this.mergeLineEdit(edits, lineCode, {
                             stops: ln.stops,
-                            declared_stations_count: ln.declared_stations_count,
-                            is_custom_modified: true
-                        };
+                            declared_stations_count: ln.declared_stations_count
+                        });
                         this.saveStoredEdits(edits);
                     }
                     return { ok: true, server: false, line_code: lineCode };
@@ -1359,7 +1397,7 @@
                             stop.waypoints = payload.waypoints || [];
                             ln.is_custom_modified = true;
                             if (updateStorage) {
-                                edits.lines[ln.code] = { stops: ln.stops, is_custom_modified: true };
+                                this.mergeLineEdit(edits, ln.code, { stops: ln.stops });
                                 this.saveStoredEdits(edits);
                             }
                             return { ok: true, server: false, id: lsId, waypoints: stop.waypoints };
@@ -1395,6 +1433,127 @@
                 return { ok: true, server: false, line: newLine };
             }
 
+            // H2) Gestionar Ramales y Terminales Ramal (Exclusivo BRT)
+            if (endpoint.includes("/brt/branches/create/")) {
+                const lineCode = String(payload?.line_code || "").trim().toUpperCase();
+                const ln = NetworkStore.linesByCode.get(lineCode);
+                if (!ln) return { ok: false, error: `La línea '${lineCode}' no existe.` };
+                if (ln.network_type !== "bus_articulado") {
+                    return { ok: false, error: "Los ramales y terminales ramal solo están disponibles para sistemas BRT (Autobuses Articulados)." };
+                }
+
+                const action = String(payload?.action || "create_branch").toLowerCase();
+                if (!ln.custom_geometry || typeof ln.custom_geometry !== "object") ln.custom_geometry = {};
+                if (!ln.custom_geometry.brt_branches) ln.custom_geometry.brt_branches = {};
+                if (!Array.isArray(ln.custom_geometry.brt_branch_terminals)) ln.custom_geometry.brt_branch_terminals = [];
+
+                if (action === "toggle_branch_terminal") {
+                    const stId = Number(payload.station_id);
+                    const list = ln.custom_geometry.brt_branch_terminals;
+                    const idx = list.indexOf(stId);
+                    let isBranchTerm = false;
+                    if (idx >= 0) {
+                        list.splice(idx, 1);
+                    } else {
+                        list.push(stId);
+                        isBranchTerm = true;
+                    }
+                    ln.is_custom_modified = true;
+                    if (updateStorage) {
+                        this.mergeLineEdit(edits, ln.code, { custom_geometry: ln.custom_geometry });
+                        this.saveStoredEdits(edits);
+                    }
+                    return { ok: true, server: false, line_code: ln.code, station_id: stId, is_branch_terminal: isBranchTerm, custom_geometry: ln.custom_geometry };
+                }
+
+                if (action === "delete_branch") {
+                    const bCode = String(payload.branch_code || payload.branch || "").trim();
+                    if (!bCode || bCode === "main") return { ok: false, error: "No se puede eliminar la rama principal." };
+                    ln.stops = (ln.stops || []).filter(s => (s.branch || "main") !== bCode);
+                    delete ln.custom_geometry.brt_branches[bCode];
+                    ln.declared_stations_count = ln.stops.length;
+                    ln.is_custom_modified = true;
+                    if (updateStorage) {
+                        this.mergeLineEdit(edits, ln.code, {
+                            stops: ln.stops,
+                            declared_stations_count: ln.declared_stations_count,
+                            custom_geometry: ln.custom_geometry
+                        });
+                        this.saveStoredEdits(edits);
+                    }
+                    return { ok: true, server: false, deleted_branch: bCode, line_code: ln.code };
+                }
+
+                // Crear ramal nuevo desde hub_station_id
+                const hubId = Number(payload.hub_station_id || payload.terminal_station_id || payload.station_id);
+                const hubSt = NetworkStore.stationsById.get(hubId);
+                if (!hubSt) return { ok: false, error: "La estación terminal ramal no existe." };
+
+                const direction = String(payload.direction || "").trim();
+                const rawLabel = String(payload.branch_label || payload.label || "").trim() || (direction ? `Ramal ${direction}` : `Ramal ${Object.keys(ln.custom_geometry.brt_branches).length + 1}`);
+                let slug = rawLabel.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "ramal_1";
+                if (slug === "main") slug = "ramal_ext";
+                let branchCode = slug.slice(0, 36);
+                let sfx = 2;
+                while (ln.custom_geometry.brt_branches[branchCode] || (ln.stops || []).some(s => (s.branch || "main") === branchCode)) {
+                    branchCode = `${slug.slice(0, 32)}_${sfx++}`;
+                }
+
+                if (!Array.isArray(ln.stops)) ln.stops = [];
+                if (!ln.stops.some(s => Number(s.station_id) === hubId)) {
+                    ln.stops.push({
+                        id: Date.now() + 1,
+                        station_id: hubId,
+                        station_code: hubSt.code,
+                        station_name: hubSt.name,
+                        sequence: ln.stops.filter(s => (s.branch || "main") === "main").length,
+                        branch: "main",
+                        segment_infrastructure: hubSt.infrastructure_type || "superficial",
+                        segment_status: hubSt.operational_status || "operational",
+                        depth_meters: hubSt.depth_meters ?? 0,
+                        waypoints: []
+                    });
+                }
+
+                ln.stops.push({
+                    id: Date.now() + 2,
+                    station_id: hubId,
+                    station_code: hubSt.code,
+                    station_name: hubSt.name,
+                    sequence: 0,
+                    branch: branchCode,
+                    segment_infrastructure: hubSt.infrastructure_type || "superficial",
+                    segment_status: hubSt.operational_status || "operational",
+                    depth_meters: hubSt.depth_meters ?? 0,
+                    waypoints: []
+                });
+
+                if (!ln.custom_geometry.brt_branch_terminals.includes(hubId)) {
+                    ln.custom_geometry.brt_branch_terminals.push(hubId);
+                }
+                const branchObj = {
+                    code: branchCode,
+                    label: rawLabel,
+                    direction: direction || rawLabel,
+                    hub_station_id: hubId,
+                    hub_station_name: hubSt.name,
+                    terminal_station_id: hubId
+                };
+                ln.custom_geometry.brt_branches[branchCode] = branchObj;
+                ln.declared_stations_count = ln.stops.length;
+                ln.is_custom_modified = true;
+
+                if (updateStorage) {
+                    this.mergeLineEdit(edits, ln.code, {
+                        stops: ln.stops,
+                        declared_stations_count: ln.declared_stations_count,
+                        custom_geometry: ln.custom_geometry
+                    });
+                    this.saveStoredEdits(edits);
+                }
+                return { ok: true, server: false, line_code: ln.code, branch_code: branchCode, branch: branchObj, custom_geometry: ln.custom_geometry };
+            }
+
             // I) Conectar tramo entre estaciones
             if (endpoint.includes("/line-segments/create/")) {
                 const lineCode = payload.line_code;
@@ -1406,8 +1565,14 @@
 
                 if (ln && st1 && st2) {
                     if (!Array.isArray(ln.stops)) ln.stops = [];
-                    const fromIdx = ln.stops.findIndex(s => s.station_id === fromId);
-                    const toIdx = ln.stops.findIndex(s => s.station_id === toId);
+                    const reqBranch = String(payload.branch || "").trim();
+                    const useCustomBranch = Boolean(reqBranch && reqBranch !== "main" && ln.network_type === "bus_articulado");
+                    const fromIdx = useCustomBranch
+                        ? ln.stops.findIndex(s => s.station_id === fromId && (s.branch || "main") === reqBranch)
+                        : ln.stops.findIndex(s => s.station_id === fromId);
+                    const toIdx = useCustomBranch
+                        ? ln.stops.findIndex(s => s.station_id === toId && (s.branch || "main") === reqBranch)
+                        : ln.stops.findIndex(s => s.station_id === toId);
 
                     const computeOrthoWps = (a, b) => {
                         const dx = b.x - a.x;
@@ -1529,7 +1694,18 @@
                         }
                     }
 
-                    ln.stops.forEach((s, idx) => { s.sequence = idx; });
+                    const branchCounters = {};
+                    ln.stops.forEach(s => {
+                        const b = s.branch || "main";
+                        s.sequence = branchCounters[b] || 0;
+                        branchCounters[b] = s.sequence + 1;
+                    });
+                    if (useCustomBranch && ln.custom_geometry?.brt_branches?.[reqBranch]) {
+                        const branchStops = ln.stops.filter(s => (s.branch || "main") === reqBranch);
+                        if (branchStops.length > 0) {
+                            ln.custom_geometry.brt_branches[reqBranch].terminal_station_id = branchStops[branchStops.length - 1].station_id;
+                        }
+                    }
                     ln.declared_stations_count = ln.stops.length;
                     ln.is_custom_modified = true;
 
@@ -1539,7 +1715,11 @@
                     st2.is_transfer = st2.lines.length > 1;
 
                     if (updateStorage) {
-                        edits.lines[lineCode] = { stops: ln.stops, is_custom_modified: true };
+                        this.mergeLineEdit(edits, lineCode, {
+                            stops: ln.stops,
+                            declared_stations_count: ln.declared_stations_count,
+                            custom_geometry: ln.custom_geometry
+                        });
                         if (!edits.stations) edits.stations = {};
                         if (!edits.stations[fromId]) edits.stations[fromId] = {};
                         Object.assign(edits.stations[fromId], {
@@ -1592,8 +1772,7 @@
                     Object.assign(ln, payload);
                     ln.is_custom_modified = true;
                     if (updateStorage) {
-                        if (!edits.lines[lineCode]) edits.lines[lineCode] = {};
-                        Object.assign(edits.lines[lineCode], payload, { is_custom_modified: true });
+                        this.mergeLineEdit(edits, lineCode, payload);
                         this.saveStoredEdits(edits);
                     }
                     return { ok: true, server: false, line_code: lineCode };
@@ -2064,8 +2243,61 @@
             const dot = document.getElementById("activeLineBadgeDot");
             const ln = NetworkStore.linesByCode.get(String(code));
             if (dot && ln) dot.style.background = ln.color || "#0055A4";
+            this.initActiveBranchPicker(ln);
             if (NetworkStore.editMode) {
                 SchematicMapEngine.renderEditHandles();
+            }
+        },
+
+        setActiveBranch(branchCode = "main") {
+            const code = String(branchCode || "main").trim() || "main";
+            NetworkStore.activeBranchCode = code;
+            const sel = document.getElementById("edActiveBranchSelect");
+            if (sel && Array.from(sel.options).some(o => o.value === code)) {
+                sel.value = code;
+            }
+        },
+
+        initActiveBranchPicker(lineObj = null) {
+            const grp = document.getElementById("edBrtBranchGroup");
+            const sel = document.getElementById("edActiveBranchSelect");
+            if (!grp || !sel) return;
+            const ln = lineObj || NetworkStore.linesByCode.get(this.getActiveLineCode());
+            const isBrt = ln && ln.network_type === "bus_articulado";
+            grp.classList.toggle("hidden", !isBrt);
+            if (!isBrt) {
+                NetworkStore.activeBranchCode = "main";
+                sel.innerHTML = `<option value="main">Troncal principal</option>`;
+                return;
+            }
+            const brtMeta = (ln.custom_geometry && ln.custom_geometry.brt_branches) || {};
+            const branchMap = new Map([["main", "Troncal principal"]]);
+            Object.entries(brtMeta).forEach(([bKey, info]) => {
+                if (bKey && bKey !== "main") {
+                    const label = (info && info.label) ? info.label : bKey;
+                    const dir = (info && info.direction) ? ` (${info.direction})` : "";
+                    branchMap.set(bKey, `${label}${dir}`);
+                }
+            });
+            (ln.stops || []).forEach(s => {
+                if (s.branch && s.branch !== "main" && !branchMap.has(s.branch)) {
+                    branchMap.set(s.branch, s.branch);
+                }
+            });
+            if (!branchMap.has(NetworkStore.activeBranchCode)) {
+                NetworkStore.activeBranchCode = "main";
+            }
+            sel.innerHTML = Array.from(branchMap.entries()).map(([val, text]) =>
+                `<option value="${escapeHtml(val)}" ${NetworkStore.activeBranchCode === val ? "selected" : ""}>${escapeHtml(text)}</option>`
+            ).join("");
+            sel.value = NetworkStore.activeBranchCode;
+            if (!sel._hasBranchPickerSync) {
+                sel._hasBranchPickerSync = true;
+                sel.addEventListener("change", (e) => {
+                    this.setActiveBranch(e.target.value);
+                    const lbl = e.target.selectedOptions[0]?.textContent || e.target.value;
+                    showToast(`Ramal activo (BRT): ${lbl}`);
+                });
             }
         },
 
@@ -2080,6 +2312,7 @@
             const dot = document.getElementById("activeLineBadgeDot");
             const curLn = NetworkStore.linesByCode.get(activeCode);
             if (dot && curLn) dot.style.background = curLn.color || "#0055A4";
+            this.initActiveBranchPicker(curLn);
 
             if (!sel._hasLinePickerSync) {
                 sel._hasLinePickerSync = true;
@@ -2413,20 +2646,25 @@
             }
         },
 
-        async connectStationsDirectly(fromId, toId, targetLineCode = null) {
+        async connectStationsDirectly(fromId, toId, targetLineCode = null, targetBranch = null) {
             const st1 = NetworkStore.stationsById.get(fromId);
             const st2 = NetworkStore.stationsById.get(toId);
             if (!st1 || !st2) return;
 
             const lineCode = targetLineCode || this.detectLineForConnection(st1, st2);
             this.setActiveLine(lineCode);
+            const lnObj = NetworkStore.linesByCode.get(lineCode);
+            const branchCode = (lnObj && lnObj.network_type === "bus_articulado")
+                ? (targetBranch || NetworkStore.activeBranchCode || "main")
+                : "main";
 
             try {
                 const res = await ApiClient.post("/api/line-segments/create/", {
                     line_code: lineCode,
                     from_station_id: fromId,
                     to_station_id: toId,
-                    auto_correspondence: true
+                    auto_correspondence: true,
+                    branch: branchCode
                 });
 
                 if (!res.ok) {
@@ -2448,10 +2686,10 @@
                     lineCode,
                     fromId,
                     toId,
-                    description: `Unir ${st1.name} ↔ ${st2.name} en Línea ${lineCode}`
+                    description: `Unir ${st1.name} ↔ ${st2.name} en Línea ${lineCode}${branchCode !== "main" ? ` (${branchCode})` : ""}`
                 });
 
-                showToast(`✓ Conectado: ${st1.name} ↔ ${st2.name} en Línea ${lineCode}`);
+                showToast(`✓ Conectado: ${st1.name} ↔ ${st2.name} en Línea ${lineCode}${branchCode !== "main" ? ` · Ramal` : ""}`);
 
                 // Finalizar la conexión: limpiar la guía inmediatamente y desactivar la herramienta
                 this.cancel();
@@ -2469,6 +2707,10 @@
                 this.setActiveLine(lineCode);
             }
             const hasSource = this.segmentSourceStationId !== null;
+            const lnObj = NetworkStore.linesByCode.get(lineCode);
+            const branchCode = (lnObj && lnObj.network_type === "bus_articulado")
+                ? (NetworkStore.activeBranchCode || "main")
+                : "main";
             try {
                 const newName = `Estación ${NetworkStore.stations.length + 1}`;
                 const res = await ApiClient.post("/api/stations/create/", {
@@ -2477,6 +2719,7 @@
                     y: Math.round(y * 2) / 2,
                     initial_line: hasSource ? null : lineCode,
                     lines: hasSource ? [] : [lineCode],
+                    branch: branchCode,
                     infrastructure_type: "subterraneo",
                     operational_status: "operational",
                     platforms_count: 2
@@ -2492,7 +2735,7 @@
                 await refreshNetworkDataAndRender();
 
                 if (hasSource && newStId) {
-                    await this.connectStationsDirectly(this.segmentSourceStationId, newStId, lineCode);
+                    await this.connectStationsDirectly(this.segmentSourceStationId, newStId, lineCode, branchCode);
                 } else if (newStId) {
                     this.segmentSourceStationId = newStId;
                     const nodeEl = document.querySelector(`.svg-station-node[data-station-id="${newStId}"]`);
@@ -4518,6 +4761,57 @@
                             `;
                         }
                     }
+                }
+
+                // 2A-bis. Emblema de Terminal Ramal (EXCLUSIVO sistemas BRT bus_articulado)
+                for (const tLine of NetworkStore.lines) {
+                    if (tLine.network_type !== "bus_articulado") continue;
+                    const cg = tLine.custom_geometry || {};
+                    const branchTermIds = Array.isArray(cg.brt_branch_terminals) ? cg.brt_branch_terminals.map(Number) : [];
+                    if (!branchTermIds.includes(Number(st.id))) continue;
+                    const tLineVis = this.isLineVisible(tLine);
+                    const badgeOp = tLineVis ? 0.96 : 0.08;
+                    const { ux, uy } = this.computeTerminalBadgeVector(st, tLine);
+                    const baseDist = radius + 24.0;
+                    const perpX = -uy;
+                    const perpY = ux;
+                    let rbx = sp.x + ux * baseDist;
+                    let rby = sp.y + uy * baseDist;
+                    for (const off of [28, -28, 56, -56, 0]) {
+                        const cx = sp.x + ux * baseDist + perpX * off;
+                        const cy = sp.y + uy * baseDist + perpY * off;
+                        const collides = placedTerminalCenters.some(p => Math.hypot(p[0] - cx, p[1] - cy) < 30.0);
+                        if (!collides) {
+                            rbx = cx;
+                            rby = cy;
+                            break;
+                        }
+                    }
+                    placedTerminalCenters.push([rbx, rby]);
+                    if (tLineVis) {
+                        labelObstacles.push({
+                            kind: "terminal",
+                            stationId: st.id,
+                            x1: rbx - 22,
+                            y1: rby - 12,
+                            x2: rbx + 22,
+                            y2: rby + 12
+                        });
+                    }
+                    if (rbx > sp.x + 10 && Math.abs(rby - sp.y) < 20) {
+                        rightBadgeMaxX = Math.max(rightBadgeMaxX, rbx + 21);
+                    }
+                    const fgText = getBadgeTextColor(tLine.color, tLine.text_color || "#FFFFFF");
+                    terminalBadgesHtml += `
+                        <g class="svg-terminal-badge brt-branch-terminal-badge" data-station-id="${st.id}" data-line-code="${escapeHtml(tLine.code)}"
+                           transform="translate(${rbx.toFixed(1)}, ${rby.toFixed(1)})" opacity="${badgeOp}">
+                            <title>⑂ Terminal Ramal BRT (${escapeHtml(tLine.name)}): ${escapeHtml(st.name)}</title>
+                            <rect x="-21" y="-10.5" width="42" height="21" rx="8"
+                                  fill="${tLine.color}" stroke="#FFFFFF" stroke-width="2" stroke-dasharray="3.5 2" />
+                            <text x="0" y="0" dy="0.35em" text-anchor="middle"
+                                  fill="${fgText}" font-size="10.2" font-weight="800">${escapeHtml(tLine.code)}·R</text>
+                        </g>
+                    `;
                 }
 
                 // 2B. Tags con iconos vectoriales a un costado de la estación
@@ -6691,7 +6985,7 @@
                         </span>
                         <div class="line-card-body">
                             <div class="line-card-top">
-                                <span class="line-card-title">${escapeHtml(ln.route_title)}</span>
+                                <span class="line-card-title">${escapeHtml(ln.name)}</span>
                                 <div class="line-card-actions" style="display:flex; align-items:center; gap:6px;">
                                     <button type="button" class="line-vis-btn ${isHidden ? 'hidden-state' : ''}"
                                             data-action="toggle-line-vis" data-line-code="${escapeHtml(ln.code)}"
@@ -6704,6 +6998,7 @@
                                     <span class="status-dot ${ln.status}" title="${escapeHtml(ln.status_label)}"></span>
                                 </div>
                             </div>
+                            ${ln.route_title && ln.route_title !== ln.name ? `<div class="line-card-route">${escapeHtml(ln.route_title)}</div>` : ""}
                             <div class="line-card-meta tabular">
                                 <span>${ln.operational_stations_count}/${ln.declared_stations_count} est.</span>
                                 <span>·</span>
@@ -6926,12 +7221,76 @@
                 "js-inspector-terminal-select"
             );
 
+            // Sección EXCLUSIVA para sistemas BRT (bus_articulado): terminales ramal y extensiones multi-dirección
+            const servedBrtLines = servedCodes
+                .map(c => NetworkStore.linesByCode.get(c))
+                .filter(ln => ln && ln.network_type === "bus_articulado");
+            const allBrtLines = NetworkStore.lines.filter(ln => ln.network_type === "bus_articulado");
+            const isOnBrtSystem = servedBrtLines.length > 0;
+            const brtCandidateLines = servedBrtLines.length > 0 ? servedBrtLines : allBrtLines;
+            let brtRamalSectionHtml = "";
+            if (isOnBrtSystem) {
+                const brtLineBadges = servedBrtLines.map(ln => {
+                    const cg = ln.custom_geometry || {};
+                    const termIds = new Set((cg.brt_branch_terminals || []).map(Number));
+                    const isRamalTerm = termIds.has(Number(st.id));
+                    const activeBranches = Object.entries(cg.brt_branches || {}).filter(([, info]) =>
+                        info && Number(info.terminal_station_id) === Number(st.id)
+                    );
+                    return `
+                        <div class="brt-branch-row">
+                            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                                <span class="line-badge-sm brt-badge" style="background:${ln.color}; color:${ln.text_color};">${escapeHtml(ln.code)}</span>
+                                <span style="font-size:11px; font-weight:700;">${isRamalTerm ? "⑂ Terminal Ramal activa" : "Estación troncal BRT"}</span>
+                                ${activeBranches.map(([, bInfo]) => `<span class="autosave-pill">${escapeHtml(bInfo.label || "Ramal")}</span>`).join("")}
+                            </div>
+                            <button type="button" class="btn-secondary btn-xs js-toggle-brt-branch-term"
+                                    data-station-id="${st.id}" data-line-code="${escapeHtml(ln.code)}">
+                                ${isRamalTerm ? "Quitar Term. Ramal" : "⑂ Fijar Terminal Ramal"}
+                            </button>
+                        </div>
+                    `;
+                }).join("");
+                const lineOpts = brtCandidateLines.map(ln =>
+                    `<option value="${escapeHtml(ln.code)}">${escapeHtml(ln.code)} · ${escapeHtml(ln.name)}</option>`
+                ).join("");
+                brtRamalSectionHtml = `
+                    <div class="brt-branch-box">
+                        <span class="section-eyebrow">⑂ TERMINAL RAMAL Y EXTENSIONES BRT (SOLO AUTOBUSES ARTICULADOS)</span>
+                        <p class="form-hint" style="margin:2px 0 8px;">Marca esta estación como Terminal Ramal en BRT y traza extensiones hacia cualquier punto cardinal (Norte, Oriente, Sur, Poniente) sin restringirte a un trazo recto.</p>
+                        <div class="brt-branches-list">${brtLineBadges}</div>
+                        <div class="editor-grid-2" style="margin-top:8px; gap:6px;">
+                            <select id="brtBranchLineSel" style="font-size:11px; padding:5px 7px;">${lineOpts}</select>
+                            <select id="brtBranchDirSel" style="font-size:11px; padding:5px 7px;">
+                                <option value="Norte">Hacia el Norte</option>
+                                <option value="Oriente">Hacia el Oriente</option>
+                                <option value="Sur">Hacia el Sur</option>
+                                <option value="Poniente">Hacia el Poniente</option>
+                                <option value="Norponiente">Hacia el Norponiente</option>
+                                <option value="Suroriente">Hacia el Suroriente</option>
+                            </select>
+                        </div>
+                        <div style="display:flex; gap:6px; margin-top:6px;">
+                            <input type="text" id="brtBranchCustomLabel" placeholder="Nombre opcional (ej. Ramal Norte)" style="flex:1; font-size:11px; padding:5px 8px;">
+                            <button type="button" class="btn-primary btn-xs js-create-brt-branch" data-station-id="${st.id}">
+                                ⑂ Crear y Trazar Ramal
+                            </button>
+                        </div>
+                    </div>
+                `;
+            }
+
             contentEl.innerHTML = `
                 <div class="inspector-card">
                     <div class="inspector-header">
-                        <div>
-                            <span class="section-eyebrow">ESTACIÓN · CÓDIGO ${escapeHtml(st.code)}</span>
-                            <h3 class="inspector-title">${escapeHtml(st.name)}</h3>
+                        <div style="flex:1; min-width:0;">
+                            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                                <span class="section-eyebrow">ESTACIÓN · CÓDIGO ${escapeHtml(st.code)}</span>
+                                <span id="inspectorInlineSaveStatus" class="autosave-pill"></span>
+                            </div>
+                            <input type="text" id="inspectorInlineStationName" class="inspector-inline-name-input"
+                                   value="${escapeHtml(st.name)}" data-station-id="${st.id}"
+                                   title="Escribe para autoguardar el nombre de la estación" aria-label="Nombre de estación">
                             <div class="served-lines-row">${badgesHtml}</div>
                         </div>
                         <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end;">
@@ -6996,6 +7355,7 @@
                         <span class="section-eyebrow">TERMINAL DE LÍNEA (ICONO CON NÚMERO AL LADO)</span>
                         ${terminalControlHtml}
                     </div>
+                    ${brtRamalSectionHtml}
 
                     <div>
                         <span class="section-eyebrow">TAGS CON ICONOS A UN COSTADO DE LA ESTACIÓN</span>
@@ -7356,6 +7716,144 @@
                 };
             });
             this.renderLineRouteEditor();
+            this.renderBrtBranchesManager(ln);
+        },
+
+        renderBrtBranchesManager(ln) {
+            const box = document.getElementById("brtBranchesManagerBox");
+            const listEl = document.getElementById("brtBranchesList");
+            if (!box || !listEl) return;
+            const isBrt = ln && ln.network_type === "bus_articulado";
+            box.classList.toggle("hidden", !isBrt);
+            if (!isBrt) {
+                listEl.innerHTML = "";
+                return;
+            }
+            const cg = ln.custom_geometry || {};
+            const meta = cg.brt_branches || {};
+            const branches = new Map();
+            Object.entries(meta).forEach(([k, v]) => {
+                if (k && k !== "main") branches.set(k, v || {});
+            });
+            (ln.stops || []).forEach(s => {
+                if (s.branch && s.branch !== "main" && !branches.has(s.branch)) {
+                    branches.set(s.branch, { label: s.branch, direction: "Libre", terminal_station_id: null });
+                }
+            });
+            if (branches.size === 0) {
+                listEl.innerHTML = `<div class="form-hint" style="margin:0;">Sin ramales creados aún. Selecciona una estación BRT en el mapa y elige "Fijar Terminal Ramal" o usa "Crear y Trazar Ramal".</div>`;
+                return;
+            }
+            listEl.innerHTML = Array.from(branches.entries()).map(([bCode, info]) => {
+                const termSt = info.terminal_station_id ? NetworkStore.stationsById.get(Number(info.terminal_station_id)) : null;
+                const stopCount = (ln.stops || []).filter(s => (s.branch || "main") === bCode).length;
+                const isActive = NetworkStore.activeLineCode === ln.code && NetworkStore.activeBranchCode === bCode;
+                return `
+                    <div class="brt-branch-row">
+                        <div style="min-width:0;">
+                            <div style="font-size:11px; font-weight:700;">
+                                ⑂ ${escapeHtml(info.label || bCode)}
+                                ${info.direction ? `<span style="color:var(--text-muted); font-weight:500;">(${escapeHtml(info.direction)})</span>` : ""}
+                            </div>
+                            <div style="font-size:10px; color:var(--text-muted);">
+                                ${termSt ? `Term. Ramal: ${escapeHtml(termSt.name)} · ` : ""}${stopCount} paradas
+                            </div>
+                        </div>
+                        <div style="display:flex; gap:4px; align-items:center;">
+                            <button type="button" class="btn-secondary btn-xs js-activate-brt-branch ${isActive ? 'active' : ''}"
+                                    data-line-code="${escapeHtml(ln.code)}" data-branch-code="${escapeHtml(bCode)}"
+                                    data-terminal-id="${info.terminal_station_id || ''}">
+                                ${isActive ? "✓ Trazando" : "Trazar"}
+                            </button>
+                            <button type="button" class="btn-secondary btn-xs js-delete-brt-branch"
+                                    data-line-code="${escapeHtml(ln.code)}" data-branch-code="${escapeHtml(bCode)}"
+                                    style="color:#ef4444;" title="Eliminar ramal">
+                                ✕
+                            </button>
+                        </div>
+                    </div>
+                `;
+            }).join("");
+        },
+
+        setAutoSaveIndicator(elId, state, text) {
+            const el = document.getElementById(elId);
+            if (!el) return;
+            el.classList.remove("saving", "saved", "error");
+            if (state) el.classList.add(state);
+            el.textContent = text || "";
+        },
+
+        async autoSaveLineName(lineCode, newName, newRouteTitle) {
+            const cleanName = String(newName || "").trim();
+            if (!lineCode || !cleanName) return;
+            const ln = NetworkStore.linesByCode.get(String(lineCode));
+            if (!ln) return;
+            const cleanRoute = String(newRouteTitle !== undefined ? newRouteTitle : (ln.route_title || "")).trim();
+            if (cleanName === ln.name && cleanRoute === (ln.route_title || "")) return;
+
+            this.setAutoSaveIndicator("editLineAutoSaveStatus", "saving", "Guardando...");
+            const res = await ApiClient.post(`/api/lines/${encodeURIComponent(lineCode)}/update/`, {
+                name: cleanName,
+                route_title: cleanRoute || ln.route_title
+            });
+            if (!res.ok) {
+                this.setAutoSaveIndicator("editLineAutoSaveStatus", "error", "Error al guardar");
+                return;
+            }
+            ln.name = cleanName;
+            if (cleanRoute) ln.route_title = cleanRoute;
+            ln.is_custom_modified = true;
+
+            const editSelOpt = document.querySelector(`#editLineSelect option[value="${CSS.escape(lineCode)}"]`);
+            if (editSelOpt) editSelOpt.textContent = `${ln.name}: ${ln.route_title}`;
+            const edToolbarOpt = document.querySelector(`#edActiveLineSelect option[value="${CSS.escape(lineCode)}"]`);
+            if (edToolbarOpt) edToolbarOpt.textContent = `Línea ${ln.code} · ${ln.name}`;
+
+            this.renderLinesDirectory();
+            this.setAutoSaveIndicator("editLineAutoSaveStatus", "saved", "✓ Guardado");
+        },
+
+        async autoSaveStationName(stationId, rawName, indicatorId = "editStationNameSaveStatus") {
+            const stId = Number(stationId);
+            const cleanName = String(rawName || "").trim();
+            if (!stId || !cleanName) return;
+            const st = NetworkStore.stationsById.get(stId);
+            if (!st || st.name === cleanName) return;
+
+            this.setAutoSaveIndicator(indicatorId, "saving", "Guardando...");
+            const res = await ApiClient.post(`/api/stations/${stId}/update/`, { name: cleanName });
+            if (!res.ok) {
+                this.setAutoSaveIndicator(indicatorId, "error", "Error");
+                return;
+            }
+            st.name = cleanName;
+            st.is_custom_modified = true;
+            for (const ln of NetworkStore.lines) {
+                for (const s of (ln.stops || [])) {
+                    if (Number(s.station_id) === stId) s.station_name = cleanName;
+                }
+            }
+            for (const s of (NetworkStore.draftRouteStops || [])) {
+                if (Number(s.station_id) === stId) s.station_name = cleanName;
+            }
+            const edNameEl = document.getElementById("editStationName");
+            if (edNameEl && Number(document.getElementById("editStationId")?.value) === stId && edNameEl.value !== cleanName) {
+                edNameEl.value = cleanName;
+            }
+            const inspNameEl = document.getElementById("inspectorInlineStationName");
+            if (inspNameEl && Number(inspNameEl.dataset.stationId) === stId && inspNameEl.value !== cleanName) {
+                inspNameEl.value = cleanName;
+            }
+            const corrNameEl = document.getElementById("corrSelectedStationName");
+            if (corrNameEl && NetworkStore.selectedStationId === stId) {
+                corrNameEl.textContent = cleanName;
+            }
+            this.renderLineRouteEditor();
+            SchematicMapEngine.renderTracksAndStations();
+            if (NetworkStore.viewMode === "geo") GeoMapEngine.renderGeoNetwork();
+            this.setAutoSaveIndicator("editStationNameSaveStatus", "saved", "✓ Autoguardado");
+            this.setAutoSaveIndicator("inspectorInlineSaveStatus", "saved", "✓ Autoguardado");
         },
 
         renderLineRouteEditor() {
@@ -8234,6 +8732,135 @@
                     }
                     return;
                 }
+
+                // Controles exclusivos BRT: fijar/quitar terminal ramal
+                const toggleBrtTermBtn = e.target.closest(".js-toggle-brt-branch-term");
+                if (toggleBrtTermBtn) {
+                    const stId = Number(toggleBrtTermBtn.dataset.stationId || NetworkStore.selectedStationId);
+                    const lineCode = toggleBrtTermBtn.dataset.lineCode;
+                    const res = await ApiClient.post("/api/brt/branches/create/", {
+                        action: "toggle_branch_terminal",
+                        line_code: lineCode,
+                        station_id: stId
+                    });
+                    if (!res.ok) {
+                        showToast(res.error || "Solo disponible en sistemas BRT (bus articulado)");
+                        return;
+                    }
+                    await refreshNetworkDataAndRender(false);
+                    this.selectStation(stId);
+                    if (document.getElementById("editLineSelect")?.value === lineCode) {
+                        this.loadLineIntoEditor(lineCode);
+                    }
+                    const isActive = Boolean(res.is_branch_terminal);
+                    showToast(`${isActive ? "⑂ Fijada" : "Quitada"} Terminal Ramal en Línea ${lineCode} (BRT)`);
+                    return;
+                }
+
+                // Crear un nuevo ramal direccional BRT y comenzar a trazarlo desde la estación
+                const createBrtBranchBtn = e.target.closest(".js-create-brt-branch");
+                if (createBrtBranchBtn) {
+                    const stId = Number(createBrtBranchBtn.dataset.stationId || NetworkStore.selectedStationId);
+                    const lineCode = document.getElementById("brtBranchLineSel")?.value;
+                    const direction = document.getElementById("brtBranchDirSel")?.value || "Norte";
+                    const customLabel = document.getElementById("brtBranchCustomLabel")?.value?.trim() || "";
+                    if (!lineCode || !stId) return;
+                    const res = await ApiClient.post("/api/brt/branches/create/", {
+                        action: "create_branch",
+                        line_code: lineCode,
+                        hub_station_id: stId,
+                        terminal_station_id: stId,
+                        direction,
+                        label: customLabel || `Ramal ${direction}`
+                    });
+                    if (!res.ok) {
+                        showToast(res.error || "No se pudo crear el ramal BRT");
+                        return;
+                    }
+                    const newBranchCode = res.branch_code || res.data?.branch_code || res.branch?.code || res.data?.branch?.code || (typeof res.branch === "string" ? res.branch : null);
+                    await refreshNetworkDataAndRender(false);
+                    if (newBranchCode) {
+                        VisualEditorTools.setActiveLine(lineCode);
+                        VisualEditorTools.setActiveBranch(newBranchCode);
+                        VisualEditorTools.setTool("connect_segment");
+                        VisualEditorTools.handleStationClickForSegment(stId);
+                    }
+                    this.selectStation(stId);
+                    if (document.getElementById("editLineSelect")?.value === lineCode) {
+                        this.loadLineIntoEditor(lineCode);
+                    }
+                    showToast(`⑂ ${customLabel || `Ramal ${direction}`} creado en Línea ${lineCode}. Haz clic en el mapa en cualquier dirección para extenderlo.`);
+                    return;
+                }
+
+                // Activar trazado de un ramal BRT existente desde el Editor de Línea
+                const actBrtBtn = e.target.closest(".js-activate-brt-branch");
+                if (actBrtBtn) {
+                    const lineCode = actBrtBtn.dataset.lineCode;
+                    const branchCode = actBrtBtn.dataset.branchCode;
+                    const termId = Number(actBrtBtn.dataset.terminalId);
+                    VisualEditorTools.setActiveLine(lineCode);
+                    VisualEditorTools.setActiveBranch(branchCode);
+                    VisualEditorTools.setTool("connect_segment");
+                    if (termId && NetworkStore.stationsById.has(termId)) {
+                        VisualEditorTools.handleStationClickForSegment(termId);
+                    }
+                    this.renderBrtBranchesManager(NetworkStore.linesByCode.get(lineCode));
+                    showToast(`⑂ Trazando en ramal ${branchCode} de Línea ${lineCode}. Haz clic para extender hacia cualquier dirección.`);
+                    return;
+                }
+
+                // Eliminar un ramal BRT desde el Editor de Línea
+                const delBrtBtn = e.target.closest(".js-delete-brt-branch");
+                if (delBrtBtn) {
+                    const lineCode = delBrtBtn.dataset.lineCode;
+                    const branchCode = delBrtBtn.dataset.branchCode;
+                    const res = await ApiClient.post("/api/brt/branches/create/", {
+                        action: "delete_branch",
+                        line_code: lineCode,
+                        branch: branchCode
+                    });
+                    if (!res.ok) {
+                        showToast(res.error || "No se pudo eliminar el ramal");
+                        return;
+                    }
+                    if (NetworkStore.activeBranchCode === branchCode) {
+                        VisualEditorTools.setActiveBranch("main");
+                    }
+                    await refreshNetworkDataAndRender(false);
+                    this.loadLineIntoEditor(lineCode);
+                    showToast(`✓ Ramal eliminado de Línea ${lineCode}`);
+                    return;
+                }
+            });
+
+            // Autoguardado inline del nombre de estación en el Inspector
+            let inspectorNameTimer = null;
+            const sidebarRightEl = document.getElementById("sidebarRight");
+            sidebarRightEl?.addEventListener("input", (e) => {
+                const inp = e.target.closest("#inspectorInlineStationName");
+                if (!inp) return;
+                const stId = Number(inp.dataset.stationId);
+                this.setAutoSaveIndicator("inspectorInlineSaveStatus", "saving", "Escribiendo...");
+                clearTimeout(inspectorNameTimer);
+                inspectorNameTimer = setTimeout(() => {
+                    this.autoSaveStationName(stId, inp.value, "inspectorInlineSaveStatus");
+                }, 550);
+            });
+            sidebarRightEl?.addEventListener("focusout", (e) => {
+                const inp = e.target.closest("#inspectorInlineStationName");
+                if (!inp) return;
+                clearTimeout(inspectorNameTimer);
+                this.autoSaveStationName(Number(inp.dataset.stationId), inp.value, "inspectorInlineSaveStatus");
+            });
+            sidebarRightEl?.addEventListener("keydown", (e) => {
+                const inp = e.target.closest("#inspectorInlineStationName");
+                if (inp && e.key === "Enter") {
+                    e.preventDefault();
+                    clearTimeout(inspectorNameTimer);
+                    this.autoSaveStationName(Number(inp.dataset.stationId), inp.value, "inspectorInlineSaveStatus");
+                    inp.blur();
+                }
             });
 
             // Simular Incidente Realista con 1 clic (aleatorio real en tiempo real)
@@ -8362,30 +8989,101 @@
             document.getElementById("formEditLine")?.addEventListener("submit", async (e) => {
                 e.preventDefault();
                 const code = document.getElementById("editLineSelect").value;
+                const cleanName = String(document.getElementById("editLineName").value || "").trim();
+                if (!cleanName) {
+                    showToast("El nombre de la línea no puede quedar vacío");
+                    return;
+                }
+                const premVal = String(document.getElementById("editLinePremFreq").value || "").trim();
+                const rawPrem = premVal ? parseInt(premVal, 10) : NaN;
                 const payload = {
-                    name: document.getElementById("editLineName").value,
+                    name: cleanName,
                     color: document.getElementById("editLineColor").value,
-                    route_title: document.getElementById("editLineRoute").value,
+                    route_title: String(document.getElementById("editLineRoute").value || "").trim() || cleanName,
                     network_type: document.getElementById("editLineNetworkType").value,
                     status: document.getElementById("editLineStatus").value,
-                    frequency_seconds: parseInt(document.getElementById("editLineFreq").value, 10),
-                    premium_frequency_seconds: document.getElementById("editLinePremFreq").value || null,
-                    max_speed_kmh: parseFloat(document.getElementById("editLineSpeed").value),
+                    premium_frequency_seconds: Number.isFinite(rawPrem) ? rawPrem : null,
                     first_train_time: document.getElementById("editLineFirstTrain").value,
                     last_train_time: document.getElementById("editLineLastTrain").value,
-                    current_occupancy_pct: parseInt(document.getElementById("editLineOccupancy").value, 10),
-                    length_km: parseFloat(document.getElementById("editLineLength").value),
-                    min_curve_radius_m: parseFloat(document.getElementById("editLineRadius").value),
                     status_note: document.getElementById("editLineNote").value
                 };
+                const rawFreq = parseInt(document.getElementById("editLineFreq").value, 10);
+                const rawSpeed = parseFloat(document.getElementById("editLineSpeed").value);
+                const rawOcc = parseInt(document.getElementById("editLineOccupancy").value, 10);
+                const rawLen = parseFloat(document.getElementById("editLineLength").value);
+                const rawRad = parseFloat(document.getElementById("editLineRadius").value);
+                if (Number.isFinite(rawFreq)) payload.frequency_seconds = rawFreq;
+                if (Number.isFinite(rawSpeed)) payload.max_speed_kmh = rawSpeed;
+                if (Number.isFinite(rawOcc)) payload.current_occupancy_pct = rawOcc;
+                if (Number.isFinite(rawLen)) payload.length_km = rawLen;
+                if (Number.isFinite(rawRad)) payload.min_curve_radius_m = rawRad;
+
                 const res = await ApiClient.post(`/api/lines/${encodeURIComponent(code)}/update/`, payload);
                 if (!res.ok) {
                     showToast(res.error || `Error al actualizar la Línea ${code}`);
                     return;
                 }
                 await refreshNetworkDataAndRender(true);
+                this.loadLineIntoEditor(code);
+                VisualEditorTools.initActiveLinePicker();
+                this.setAutoSaveIndicator("editLineAutoSaveStatus", "saved", "✓ Guardado");
                 const msgMode = res.server ? "" : " (guardado localmente)";
-                showToast(`✓ Línea ${code} actualizada y sincronizada en el mapa${msgMode}`);
+                showToast(`✓ Línea ${code} (${cleanName}) actualizada y guardada${msgMode}`);
+            });
+
+            // Autoguardado de nombre/ruta de línea y nombre de estación
+            let lineNameSaveTimer = null;
+            const triggerLineAutoSave = (immediate = false) => {
+                const code = document.getElementById("editLineSelect")?.value;
+                const nameVal = document.getElementById("editLineName")?.value;
+                const routeVal = document.getElementById("editLineRoute")?.value;
+                if (!code || !String(nameVal || "").trim()) return;
+                clearTimeout(lineNameSaveTimer);
+                if (immediate) {
+                    this.autoSaveLineName(code, nameVal, routeVal);
+                } else {
+                    this.setAutoSaveIndicator("editLineAutoSaveStatus", "saving", "Escribiendo...");
+                    lineNameSaveTimer = setTimeout(() => this.autoSaveLineName(code, nameVal, routeVal), 550);
+                }
+            };
+            document.getElementById("editLineName")?.addEventListener("input", () => triggerLineAutoSave(false));
+            document.getElementById("editLineName")?.addEventListener("blur", () => triggerLineAutoSave(true));
+            document.getElementById("editLineName")?.addEventListener("change", () => triggerLineAutoSave(true));
+            document.getElementById("editLineRoute")?.addEventListener("input", () => triggerLineAutoSave(false));
+            document.getElementById("editLineRoute")?.addEventListener("blur", () => triggerLineAutoSave(true));
+
+            document.getElementById("editLineNetworkType")?.addEventListener("change", (e) => {
+                const code = document.getElementById("editLineSelect")?.value;
+                const ln = NetworkStore.linesByCode.get(code);
+                const box = document.getElementById("brtBranchesManagerBox");
+                if (box) box.classList.toggle("hidden", e.target.value !== "bus_articulado");
+                if (ln && e.target.value === "bus_articulado") {
+                    this.renderBrtBranchesManager({ ...ln, network_type: "bus_articulado" });
+                }
+            });
+
+            let stationNameSaveTimer = null;
+            const editStNameEl = document.getElementById("editStationName");
+            editStNameEl?.addEventListener("input", (e) => {
+                const stId = Number(document.getElementById("editStationId")?.value || NetworkStore.selectedStationId);
+                if (!stId) return;
+                this.setAutoSaveIndicator("editStationNameSaveStatus", "saving", "Escribiendo...");
+                clearTimeout(stationNameSaveTimer);
+                stationNameSaveTimer = setTimeout(() => {
+                    this.autoSaveStationName(stId, e.target.value, "editStationNameSaveStatus");
+                }, 550);
+            });
+            editStNameEl?.addEventListener("blur", (e) => {
+                const stId = Number(document.getElementById("editStationId")?.value || NetworkStore.selectedStationId);
+                if (!stId) return;
+                clearTimeout(stationNameSaveTimer);
+                this.autoSaveStationName(stId, e.target.value, "editStationNameSaveStatus");
+            });
+            editStNameEl?.addEventListener("change", (e) => {
+                const stId = Number(document.getElementById("editStationId")?.value || NetworkStore.selectedStationId);
+                if (!stId) return;
+                clearTimeout(stationNameSaveTimer);
+                this.autoSaveStationName(stId, e.target.value, "editStationNameSaveStatus");
             });
 
             // Controles de Trayecto y Moldeado de Trazos de la Línea
@@ -9536,15 +10234,16 @@
                         );
                         data = {
                             ...classified,
-                            location: "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
-                            source: "Open-Meteo En Vivo (EdoMex Norte)"
+                            city: "Ciudad de Ámbaro",
+                            location: "Ciudad de Ámbaro · Clima Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+                            source: "Open-Meteo En Vivo (Cd. de Ámbaro · EdoMex Norte)"
                         };
                     }
                 } catch (e) {}
             }
 
             if (!data) {
-                // Modelo climatológico local calibrado al Norte del Estado de México según hora real de México
+                // Modelo climatológico local calibrado al Norte del Estado de México según hora real de Centro de México (Ciudad de Ámbaro)
                 const mx = NetworkStore.getMexicoNowParts();
                 const hour = mx.hour + mx.minute / 60;
                 const isRainSeason = mx.month >= 5 && mx.month <= 10;
@@ -9557,8 +10256,9 @@
                 const classified = this.classifyRawWeather(tempC, hum, wind, gusts, precip, wmo);
                 data = {
                     ...classified,
-                    location: "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
-                    source: "Modelo Climatológico EdoMex Norte"
+                    city: "Ciudad de Ámbaro",
+                    location: "Ciudad de Ámbaro · Clima Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+                    source: "Modelo Climatológico Cd. de Ámbaro (EdoMex Norte)"
                 };
             }
 
@@ -9569,7 +10269,8 @@
             const tpl = this.SCENARIOS[key] || this.SCENARIOS.clear;
             this.applyWeatherState({
                 ...tpl,
-                location: "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)"
+                city: "Ciudad de Ámbaro",
+                location: "Ciudad de Ámbaro · Clima Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)"
             }, true);
         },
 
@@ -9596,9 +10297,9 @@
             const pillTemp = document.getElementById("topbarWeatherTemp");
             if (pill && pillCond && pillTemp) {
                 const surfPct = Math.round((p.surface_speed_factor ?? 1.0) * 100);
-                pillCond.textContent = surfPct < 100 ? `EDOMEX NTE · VEL ${surfPct}%` : "EDOMEX NTE · NOMINAL";
+                pillCond.textContent = surfPct < 100 ? `ÁMBARO · VEL ${surfPct}%` : "CD. ÁMBARO · NOMINAL";
                 pillTemp.textContent = `${w.icon} ${w.temp_c}°C`;
-                pill.className = `telemetry-stat weather-pill-wrap ${p.severity === "critical" ? "weather-crit" : (p.severity === "warning" ? "weather-warn" : "")}`;
+                pill.className = `topbar-weather-pill ${p.severity === "critical" ? "weather-crit" : (p.severity === "warning" ? "weather-warn" : "")}`;
             }
 
             const card = document.getElementById("weatherEdomexCard");
@@ -9616,7 +10317,7 @@
             if (tempEl) tempEl.textContent = `${w.temp_c}°C`;
             if (badgeEl) badgeEl.textContent = w.condition_label;
             if (hwEl) hwEl.textContent = `Hum: ${w.humidity_pct}% · Viento: ${w.wind_kmh} km/h (rachas ${w.wind_gusts_kmh})`;
-            if (prEl) prEl.textContent = `Lluvia: ${w.precipitation_mm} mm/h · ${w.source || "EdoMex Norte"}`;
+            if (prEl) prEl.textContent = `Lluvia: ${w.precipitation_mm} mm/h · ${w.source || "Ciudad de Ámbaro (Norte EdoMex)"}`;
             if (protEl) {
                 const sPct = Math.round((p.surface_speed_factor ?? 1) * 100);
                 const ePct = Math.round((p.elevated_speed_factor ?? 1) * 100);
@@ -9814,8 +10515,8 @@
                 this.recomputeLineSpeedFactors();
                 ControlCenterUI.renderAlertsPanel();
                 this.renderMapBeacons();
-                ControlCenterUI.appendTickerEvent("CLIMA", "#30D158", `EdoMex Norte: ${weatherState.condition_label} (${weatherState.temp_c}°C) — Frenado y velocidad normalizados al 100%.`);
-                showToast(`⛅ Clima EdoMex Norte despejado (${weatherState.temp_c}°C) — Operación al 100%`);
+                ControlCenterUI.appendTickerEvent("CLIMA", "#30D158", `Ciudad de Ámbaro (Norte EdoMex): ${weatherState.condition_label} (${weatherState.temp_c}°C) — Frenado y velocidad normalizados al 100%.`);
+                showToast(`⛅ Clima Cd. de Ámbaro despejado (${weatherState.temp_c}°C) — Operación al 100%`);
                 return;
             }
 
@@ -9826,7 +10527,7 @@
 
             const weatherAlert = {
                 id: `weather-${Date.now()}`,
-                title: `Clima EdoMex Norte (${weatherState.condition_label}): Frenado ${brakePct}% · Sup ${surfPct}% / Elev ${elevPct}%`,
+                title: `Clima Cd. Ámbaro (${weatherState.condition_label}): Frenado ${brakePct}% · Sup ${surfPct}% / Elev ${elevPct}%`,
                 description: `${p.action_label}. Temp ${weatherState.temp_c}°C, Hum ${weatherState.humidity_pct}%, Viento ${weatherState.wind_kmh} km/h, Lluvia ${weatherState.precipitation_mm} mm/h. ${p.action_description}`,
                 severity: p.severity || "warning",
                 originalSeverity: p.severity || "warning",
@@ -9836,7 +10537,7 @@
                 line_code: exposedLine ? exposedLine.code : null,
                 line_color: exposedLine ? exposedLine.color : "#0284C7",
                 station_id: null,
-                station_name: "Corredor Norte EdoMex",
+                station_name: "Ciudad de Ámbaro (Norte EdoMex)",
                 speed_factor: Math.min(p.surface_speed_factor ?? 1, p.elevated_speed_factor ?? 1),
                 delay_seconds: Math.round((1 - Math.min(p.surface_speed_factor ?? 1, p.elevated_speed_factor ?? 1)) * 90),
                 is_active: true,
@@ -9851,7 +10552,7 @@
             ControlCenterUI.renderAlertsPanel();
             this.renderMapBeacons();
             ControlCenterUI.appendTickerEvent("CLIMA", "#0284C7", `${weatherState.icon} ${weatherAlert.title}`);
-            showToast(`${weatherState.icon} Protocolo Climático EdoMex: ${p.action_label}`);
+            showToast(`${weatherState.icon} Protocolo Climático Cd. Ámbaro: ${p.action_label}`);
         },
 
         tickLifecycle() {
@@ -9946,6 +10647,9 @@
         ControlCenterUI.renderLinesDirectory();
         ControlCenterUI.renderAlertsPanel();
         ControlCenterUI.renderMetricsTab();
+        if (typeof VisualEditorTools !== "undefined" && typeof VisualEditorTools.initActiveLinePicker === "function") {
+            VisualEditorTools.initActiveLinePicker();
+        }
         if (typeof ControlCenterUI.populateEditorSelects === "function") {
             ControlCenterUI.populateEditorSelects();
         }
@@ -9973,7 +10677,7 @@
         }
         const metaEl = document.getElementById("mexicoClockMeta");
         if (metaEl) {
-            metaEl.textContent = `CDMX / EDOMEX · ${mx.dateShort}`;
+            metaEl.textContent = `CD. DE ÁMBARO · ${mx.dateShort} · CST`;
         }
     }
 

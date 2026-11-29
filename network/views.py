@@ -290,6 +290,12 @@ def api_update_line(request, line_code):
     except json.JSONDecodeError:
         return JsonResponse({"error": "JSON inválido"}, status=400)
 
+    if "name" in payload and payload["name"] is not None:
+        clean_name = str(payload["name"]).strip()
+        if not clean_name:
+            return JsonResponse({"error": "El nombre de la línea no puede quedar vacío."}, status=400)
+        payload["name"] = clean_name
+
     editable_str = [
         "name", "route_title", "direction_axis", "network_type", "line_subtype",
         "color", "text_color", "status", "status_note", "first_train_time",
@@ -304,6 +310,7 @@ def api_update_line(request, line_code):
         "declared_stations_count", "operational_stations_count",
         "frequency_seconds", "premium_frequency_seconds", "current_occupancy_pct"
     ]
+    nullable_fields = {"premium_frequency_seconds", "premium_speed_kmh"}
 
     for field in editable_str:
         if field in payload and payload[field] is not None:
@@ -312,12 +319,30 @@ def api_update_line(request, line_code):
     for field in editable_float:
         if field in payload:
             val = payload[field]
-            setattr(line, field, float(val) if val not in (None, "") else None)
+            if val in (None, ""):
+                if field in nullable_fields:
+                    setattr(line, field, None)
+            else:
+                try:
+                    num = float(val)
+                    if not math.isnan(num) and not math.isinf(num):
+                        setattr(line, field, num)
+                except (ValueError, TypeError):
+                    pass
 
     for field in editable_int:
         if field in payload:
             val = payload[field]
-            setattr(line, field, int(val) if val not in (None, "") else None)
+            if val in (None, ""):
+                if field in nullable_fields:
+                    setattr(line, field, None)
+            else:
+                try:
+                    num = float(val)
+                    if not math.isnan(num) and not math.isinf(num):
+                        setattr(line, field, int(round(num)))
+                except (ValueError, TypeError):
+                    pass
 
     if "custom_geometry" in payload and isinstance(payload["custom_geometry"], dict):
         line.custom_geometry = payload["custom_geometry"]
@@ -325,7 +350,19 @@ def api_update_line(request, line_code):
     line.is_custom_modified = True
     line.save()
     export_user_network_layer()
-    return JsonResponse({"ok": True, "line_code": line.code})
+    return JsonResponse({
+        "ok": True,
+        "line_code": line.code,
+        "line": {
+            "code": line.code,
+            "name": line.name,
+            "route_title": line.route_title,
+            "color": line.color,
+            "network_type": line.network_type,
+            "status": line.status,
+            "custom_geometry": line.custom_geometry,
+        },
+    })
 
 
 @csrf_exempt
@@ -976,8 +1013,11 @@ def api_weather_edomex_norte(request):
                 temp_c, hum, wind, gusts, precip, wmo
             )
             payload = {
-                "location": "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+                "city": "Ciudad de Ámbaro",
+                "climate_reference": "Norte del Estado de México",
+                "location": "Ciudad de Ámbaro · Clima Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
                 "timezone": "America/Mexico_City",
+                "timezone_label": "Cd. de Ámbaro (Centro de México · CST)",
                 "observed_at": local_now.strftime("%H:%M:%S"),
                 "temp_c": temp_c,
                 "apparent_temp_c": apparent_c,
@@ -1011,8 +1051,11 @@ def api_weather_edomex_norte(request):
             temp_c, hum, wind, gusts, precip, wmo
         )
         payload = {
-            "location": "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+            "city": "Ciudad de Ámbaro",
+            "climate_reference": "Norte del Estado de México",
+            "location": "Ciudad de Ámbaro · Clima Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
             "timezone": "America/Mexico_City",
+            "timezone_label": "Cd. de Ámbaro (Centro de México · CST)",
             "observed_at": local_now.strftime("%H:%M:%S"),
             "temp_c": temp_c,
             "apparent_temp_c": round(temp_c - 0.5, 1),
@@ -1445,15 +1488,27 @@ def api_create_station(request):
             if line_obj:
                 s1_id = payload.get("s1_id")
                 s2_id = payload.get("s2_id")
+                requested_branch = str(payload.get("branch") or "").strip()
 
                 with transaction.atomic():
-                    branch_name, seq, split_ls_id = find_best_insertion_for_line(
-                        line_obj,
-                        station.x,
-                        station.y,
-                        preferred_s1_id=s1_id,
-                        preferred_s2_id=s2_id,
-                    )
+                    if requested_branch and requested_branch != "main" and line_obj.network_type == "bus_articulado":
+                        branch_name = requested_branch
+                        last_b_seq = (
+                            LineStation.objects.filter(line=line_obj, branch=branch_name)
+                            .order_by("-sequence")
+                            .values_list("sequence", flat=True)
+                            .first()
+                        )
+                        seq = (last_b_seq + 1) if last_b_seq is not None else 0
+                        split_ls_id = None
+                    else:
+                        branch_name, seq, split_ls_id = find_best_insertion_for_line(
+                            line_obj,
+                            station.x,
+                            station.y,
+                            preferred_s1_id=s1_id,
+                            preferred_s2_id=s2_id,
+                        )
                     _shift_branch_sequences(line_obj, branch_name, seq)
                     if split_ls_id:
                         LineStation.objects.filter(id=split_ls_id).update(waypoints=[])
@@ -1476,11 +1531,19 @@ def api_create_station(request):
                         waypoints=[],
                         correspondences_text="",
                     )
+                    if branch_name != "main" and line_obj.network_type == "bus_articulado":
+                        geom = dict(line_obj.custom_geometry) if isinstance(line_obj.custom_geometry, dict) else {}
+                        branches_meta = dict(geom.get("brt_branches") or {})
+                        if branch_name in branches_meta:
+                            branches_meta[branch_name] = {**branches_meta[branch_name], "terminal_station_id": station.id}
+                            geom["brt_branches"] = branches_meta
+                            line_obj.custom_geometry = geom
+
                     assigned_lines.append(line_obj.code)
                     line_obj.declared_stations_count = LineStation.objects.filter(line=line_obj).count()
                     line_obj.operational_stations_count = LineStation.objects.filter(line=line_obj, segment_status="operational").count()
                     line_obj.is_custom_modified = True
-                    line_obj.save(update_fields=["declared_stations_count", "operational_stations_count", "is_custom_modified"])
+                    line_obj.save(update_fields=["declared_stations_count", "operational_stations_count", "is_custom_modified", "custom_geometry"])
 
     if assigned_lines:
         corr_text = "/".join(sorted(assigned_lines))
@@ -1750,9 +1813,15 @@ def api_create_line_segment(request):
                     "error": f"Ya existe un tramo directo entre las estaciones '{st1.name}' y '{st2.name}' en la Línea {line.code}."
                 }, status=400)
 
-    st1_ls = LineStation.objects.filter(line=line, station=st1).first()
-    st2_ls = LineStation.objects.filter(line=line, station=st2).first()
-    target_branch = st1_ls.branch if st1_ls else (st2_ls.branch if st2_ls else "main")
+    requested_branch = str(payload.get("branch") or "").strip()
+    if requested_branch and requested_branch != "main" and line.network_type == "bus_articulado":
+        st1_ls = LineStation.objects.filter(line=line, station=st1, branch=requested_branch).first()
+        st2_ls = LineStation.objects.filter(line=line, station=st2, branch=requested_branch).first()
+        target_branch = requested_branch
+    else:
+        st1_ls = LineStation.objects.filter(line=line, station=st1).first()
+        st2_ls = LineStation.objects.filter(line=line, station=st2).first()
+        target_branch = st1_ls.branch if st1_ls else (st2_ls.branch if st2_ls else "main")
 
     # Calcular waypoints ortogonales automáticos (90° o 180°) si no se especificaron
     provided_wps = payload.get("waypoints")
@@ -1860,6 +1929,19 @@ def api_create_line_segment(request):
                 depth_meters=st2.depth_meters, waypoints=segment_wps
             )
 
+        if target_branch != "main" and line.network_type == "bus_articulado":
+            last_branch_ls = LineStation.objects.filter(line=line, branch=target_branch).order_by("-sequence").first()
+            if last_branch_ls:
+                geom = dict(line.custom_geometry) if isinstance(line.custom_geometry, dict) else {}
+                branches_meta = dict(geom.get("brt_branches") or {})
+                if target_branch in branches_meta:
+                    branches_meta[target_branch] = {
+                        **branches_meta[target_branch],
+                        "terminal_station_id": last_branch_ls.station_id,
+                    }
+                    geom["brt_branches"] = branches_meta
+                    line.custom_geometry = geom
+
         line.declared_stations_count = LineStation.objects.filter(line=line).count()
         line.operational_stations_count = LineStation.objects.filter(line=line, segment_status="operational").count()
         first_ls = LineStation.objects.filter(line=line, branch="main").order_by("sequence").first()
@@ -1867,7 +1949,7 @@ def api_create_line_segment(request):
         if first_ls and last_ls and not line.is_circular:
             line.route_title = f"{first_ls.station.name} – {last_ls.station.name}"
         line.is_custom_modified = True
-        line.save(update_fields=["declared_stations_count", "operational_stations_count", "route_title", "is_custom_modified"])
+        line.save(update_fields=["declared_stations_count", "operational_stations_count", "route_title", "is_custom_modified", "custom_geometry"])
 
         # Sincronizar correspondencias y estado de transbordo en ambas estaciones
         for st in (st1, st2):
@@ -2390,3 +2472,194 @@ def api_delete_transfer_corridor(request):
 
     export_user_network_layer()
     return JsonResponse({"ok": True, "deleted": True})
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def api_manage_brt_branch(request):
+    """
+    Gestiona terminales ramal y extensiones ramificadas EXCLUSIVAMENTE para sistemas BRT
+    (network_type == 'bus_articulado'). Permite crear ramales multidireccionales (Norte,
+    Oriente, Sur, Poniente, etc.), marcar/desmarcar terminales ramal y eliminar ramales.
+    """
+    try:
+        payload = json.loads(request.body.decode("utf-8"))
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    line_code = str(payload.get("line_code") or "").strip().upper()
+    line = TransitLine.objects.filter(code__iexact=line_code).first()
+    if not line:
+        return JsonResponse({"error": f"La línea '{line_code}' no existe."}, status=400)
+
+    if line.network_type != "bus_articulado":
+        return JsonResponse({
+            "error": "Los ramales y terminales ramal solo están disponibles para sistemas BRT (Autobuses Articulados)."
+        }, status=400)
+
+    action = str(payload.get("action") or "create_branch").strip().lower()
+    geom = dict(line.custom_geometry) if isinstance(line.custom_geometry, dict) else {}
+    brt_branches = dict(geom.get("brt_branches") or {})
+    brt_terminals = [int(x) for x in (geom.get("brt_branch_terminals") or []) if str(x).isdigit()]
+
+    if action == "toggle_branch_terminal":
+        st_id = payload.get("station_id")
+        if not st_id:
+            return JsonResponse({"error": "Se requiere 'station_id'."}, status=400)
+        st = Station.objects.filter(id=int(st_id)).first()
+        if not st:
+            return JsonResponse({"error": "La estación no existe."}, status=400)
+        if st.id in brt_terminals:
+            brt_terminals = [x for x in brt_terminals if x != st.id]
+            is_branch_term = False
+        else:
+            brt_terminals.append(st.id)
+            is_branch_term = True
+        geom["brt_branch_terminals"] = brt_terminals
+        geom["brt_branches"] = brt_branches
+        line.custom_geometry = geom
+        line.is_custom_modified = True
+        line.save(update_fields=["custom_geometry", "is_custom_modified"])
+        export_user_network_layer()
+        return JsonResponse({
+            "ok": True,
+            "line_code": line.code,
+            "station_id": st.id,
+            "is_branch_terminal": is_branch_term,
+            "custom_geometry": line.custom_geometry,
+        })
+
+    if action == "delete_branch":
+        branch_code = str(payload.get("branch_code") or payload.get("branch") or "").strip()
+        if not branch_code or branch_code == "main":
+            return JsonResponse({"error": "No se puede eliminar la rama principal 'main'."}, status=400)
+        with transaction.atomic():
+            LineStation.objects.filter(line=line, branch=branch_code).delete()
+            brt_branches.pop(branch_code, None)
+            geom["brt_branches"] = brt_branches
+            geom["brt_branch_terminals"] = brt_terminals
+            line.custom_geometry = geom
+            line.declared_stations_count = LineStation.objects.filter(line=line).count()
+            line.operational_stations_count = LineStation.objects.filter(line=line, segment_status="operational").count()
+            line.is_custom_modified = True
+            line.save(update_fields=["custom_geometry", "declared_stations_count", "operational_stations_count", "is_custom_modified"])
+        export_user_network_layer()
+        return JsonResponse({
+            "ok": True,
+            "deleted_branch": branch_code,
+            "line_code": line.code,
+            "custom_geometry": line.custom_geometry,
+        })
+
+    # action == "create_branch"
+    hub_id = payload.get("hub_station_id") or payload.get("terminal_station_id") or payload.get("station_id")
+    if not hub_id:
+        return JsonResponse({"error": "Se requiere 'hub_station_id' para iniciar el ramal BRT."}, status=400)
+    hub_st = Station.objects.filter(id=int(hub_id)).first()
+    if not hub_st:
+        return JsonResponse({"error": "La estación terminal ramal no existe."}, status=400)
+
+    direction = str(payload.get("direction") or "").strip()
+    raw_label = str(payload.get("branch_label") or payload.get("label") or "").strip()
+    if not raw_label:
+        raw_label = f"Ramal {direction}" if direction else f"Ramal {len(brt_branches) + 1}"
+
+    import re
+    slug_base = re.sub(r"[^a-z0-9]+", "_", raw_label.lower()).strip("_") or f"ramal_{len(brt_branches) + 1}"
+    if slug_base == "main":
+        slug_base = "ramal_ext"
+    branch_code = slug_base[:36]
+    suffix = 2
+    while branch_code in brt_branches or LineStation.objects.filter(line=line, branch=branch_code).exists():
+        branch_code = f"{slug_base[:32]}_{suffix}"
+        suffix += 1
+
+    ext_station = None
+    ext_station_id = payload.get("extension_station_id")
+    new_st_payload = payload.get("new_station")
+
+    with transaction.atomic():
+        # Asegurar que el hub pertenezca al sistema BRT (en 'main' si aún no estaba)
+        if not LineStation.objects.filter(line=line, station=hub_st).exists():
+            last_main = LineStation.objects.filter(line=line, branch="main").order_by("-sequence").values_list("sequence", flat=True).first()
+            LineStation.objects.create(
+                line=line,
+                station=hub_st,
+                sequence=(last_main + 1) if last_main is not None else 0,
+                branch="main",
+                segment_infrastructure=hub_st.infrastructure_type,
+                segment_status=hub_st.operational_status,
+                depth_meters=hub_st.depth_meters,
+            )
+
+        # Crear punto de partida (seq=0) en el nuevo ramal
+        LineStation.objects.create(
+            line=line,
+            station=hub_st,
+            sequence=0,
+            branch=branch_code,
+            segment_infrastructure=hub_st.infrastructure_type,
+            segment_status=hub_st.operational_status,
+            depth_meters=hub_st.depth_meters,
+            waypoints=[],
+        )
+
+        if ext_station_id:
+            ext_station = Station.objects.filter(id=int(ext_station_id)).first()
+        elif isinstance(new_st_payload, dict) and str(new_st_payload.get("name") or "").strip():
+            nx = float(new_st_payload.get("x", hub_st.x + 120.0))
+            ny = float(new_st_payload.get("y", hub_st.y))
+            nlat, nlng = xy_to_latlng(nx, ny)
+            ext_station = Station.objects.create(
+                code=f"estacion-brt-{uuid.uuid4().hex[:8]}",
+                name=str(new_st_payload["name"]).strip(),
+                x=round(nx, 1),
+                y=round(ny, 1),
+                lat=round(nlat, 6),
+                lng=round(nlng, 6),
+                infrastructure_type=str(new_st_payload.get("infrastructure_type", "superficial")),
+                operational_status="operational",
+                platform_type="brt_central",
+                is_user_created=True,
+            )
+
+        if ext_station and ext_station.id != hub_st.id:
+            LineStation.objects.create(
+                line=line,
+                station=ext_station,
+                sequence=1,
+                branch=branch_code,
+                segment_infrastructure=ext_station.infrastructure_type,
+                segment_status=ext_station.operational_status,
+                depth_meters=ext_station.depth_meters,
+                waypoints=[],
+            )
+
+        if hub_st.id not in brt_terminals:
+            brt_terminals.append(hub_st.id)
+
+        brt_branches[branch_code] = {
+            "code": branch_code,
+            "label": raw_label,
+            "direction": direction or raw_label,
+            "hub_station_id": hub_st.id,
+            "hub_station_name": hub_st.name,
+            "terminal_station_id": ext_station.id if ext_station else hub_st.id,
+        }
+        geom["brt_branches"] = brt_branches
+        geom["brt_branch_terminals"] = brt_terminals
+        line.custom_geometry = geom
+        line.declared_stations_count = LineStation.objects.filter(line=line).count()
+        line.operational_stations_count = LineStation.objects.filter(line=line, segment_status="operational").count()
+        line.is_custom_modified = True
+        line.save(update_fields=["custom_geometry", "declared_stations_count", "operational_stations_count", "is_custom_modified"])
+
+    export_user_network_layer()
+    return JsonResponse({
+        "ok": True,
+        "line_code": line.code,
+        "branch_code": branch_code,
+        "branch": brt_branches[branch_code],
+        "extension_station_id": ext_station.id if ext_station else None,
+        "custom_geometry": line.custom_geometry,
+    })

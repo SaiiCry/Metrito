@@ -180,7 +180,18 @@
 
             this.stationsById.clear();
             for (const st of this.stations) {
+                if (!st.line_statuses || typeof st.line_statuses !== "object") {
+                    st.line_statuses = {};
+                }
                 this.stationsById.set(st.id, st);
+            }
+            for (const ln of this.lines) {
+                for (const sp of (ln.stops || [])) {
+                    const st = this.stationsById.get(sp.station_id);
+                    if (st && st.line_statuses[ln.code] === undefined && sp.segment_status) {
+                        st.line_statuses[ln.code] = sp.segment_status;
+                    }
+                }
             }
 
             this.sortedStations = [...this.stations].sort((a, b) => a.name.localeCompare(b.name, "es"));
@@ -193,11 +204,15 @@
                 : [];
             const combinedCorrs = [...rawCorrs];
             for (const sc of storedCorrs) {
-                if (!combinedCorrs.some(c => c.id === sc.id)) {
+                const idx = combinedCorrs.findIndex(c => c.id === sc.id);
+                if (idx >= 0) {
+                    combinedCorrs[idx] = { ...combinedCorrs[idx], ...sc };
+                } else {
                     combinedCorrs.push(sc);
                 }
             }
             for (const c of combinedCorrs) {
+                if (!c.status) c.status = "operational";
                 this.transferCorridors.push(c);
                 this.transferCorridorsById.set(c.id, c);
             }
@@ -662,9 +677,26 @@
                     const stId = Number(stIdStr);
                     const st = NetworkStore.stationsById.get(stId);
                     if (st) {
+                        const mergedLineStatuses = patch.line_statuses
+                            ? { ...(st.line_statuses || {}), ...patch.line_statuses }
+                            : (st.line_statuses || {});
                         Object.assign(st, patch);
+                        st.line_statuses = mergedLineStatuses;
                         if (patch.name) {
                             st.name = patch.name;
+                        }
+                        if (patch.line_statuses && typeof patch.line_statuses === "object") {
+                            for (const [lCode, lStatus] of Object.entries(patch.line_statuses)) {
+                                const ln = NetworkStore.linesByCode.get(lCode);
+                                if (ln && Array.isArray(ln.stops)) {
+                                    for (const sp of ln.stops) {
+                                        if (Number(sp.station_id) === stId) {
+                                            sp.segment_status = lStatus;
+                                        }
+                                    }
+                                    ln.operational_stations_count = ln.stops.filter(s => s.segment_status === "operational").length;
+                                }
+                            }
                         }
                         applied = true;
                     }
@@ -779,6 +811,10 @@
             return this.post("/api/corridors/create/", payload);
         },
 
+        async updateTransferCorridor(payload) {
+            return this.post("/api/corridors/update/", payload);
+        },
+
         async deleteTransferCorridor(corridorId) {
             return this.post("/api/corridors/delete/", { corridor_id: corridorId });
         },
@@ -873,11 +909,17 @@
                         st1.is_custom_modified = true;
                         st2.is_custom_modified = true;
 
-                        // Si las estaciones tienen distancia física suficiente, generar pasillo de correspondencia
+                        // Si las estaciones tienen distancia física suficiente, generar pasillo de correspondencia auto-alineado
                         const distPx = Math.hypot(st1.x - st2.x, st1.y - st2.y);
                         let autoCorridor = null;
                         if (distPx >= 10.0) {
-                            const distM = Math.max(30, Math.round(distPx * 18.5));
+                            const snappedWps = (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computeAutoAlignedCorridorWaypoints === "function")
+                                ? SchematicMapEngine.computeAutoAlignedCorridorWaypoints([st1.x, st1.y], [st2.x, st2.y], "octilinear")
+                                : [];
+                            const polyPx = (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computePolylineLength === "function")
+                                ? SchematicMapEngine.computePolylineLength([[st1.x, st1.y], ...snappedWps, [st2.x, st2.y]])
+                                : distPx;
+                            const distM = Math.max(30, Math.round(polyPx * 18.5));
                             const corrId = `corridor-${Math.min(st1Id, st2Id)}-${Math.max(st1Id, st2Id)}`;
                             autoCorridor = {
                                 id: corrId,
@@ -890,7 +932,8 @@
                                 distance_m: distM,
                                 distance_meters: distM,
                                 walking_minutes: Math.max(1, Math.round(distM / 75)),
-                                waypoints: []
+                                status: "operational",
+                                waypoints: snappedWps
                             };
                             if (!edits.transferCorridors) edits.transferCorridors = [];
                             edits.transferCorridors = edits.transferCorridors.filter(c => c.id !== corrId);
@@ -1080,6 +1123,67 @@
                     if (payload.custom_color !== undefined) {
                         st.custom_color = payload.custom_color;
                     }
+                    if (!st.line_statuses || typeof st.line_statuses !== "object") {
+                        st.line_statuses = {};
+                    }
+                    const perLineUpdates = {};
+                    if (payload.line_statuses && typeof payload.line_statuses === "object") {
+                        for (const [lCode, lStatus] of Object.entries(payload.line_statuses)) {
+                            if (lCode && lStatus) perLineUpdates[String(lCode).trim()] = String(lStatus).trim();
+                        }
+                    }
+                    if (payload.target_line_code && (payload.correspondence_status || payload.segment_status)) {
+                        perLineUpdates[String(payload.target_line_code).trim()] = String(payload.correspondence_status || payload.segment_status).trim();
+                    }
+
+                    const hasPerLineUpdates = Object.keys(perLineUpdates).length > 0;
+                    if (payload.operational_status && !hasPerLineUpdates && !payload.station_only) {
+                        for (const ln of NetworkStore.lines) {
+                            if (Array.isArray(ln.stops)) {
+                                let changed = false;
+                                for (const sp of ln.stops) {
+                                    if (sp.station_id === stId || sp.station_code === st.code) {
+                                        sp.segment_status = payload.operational_status;
+                                        st.line_statuses[ln.code] = payload.operational_status;
+                                        changed = true;
+                                    }
+                                }
+                                if (changed) {
+                                    ln.operational_stations_count = ln.stops.filter(s => s.segment_status === "operational").length;
+                                    if (updateStorage) {
+                                        this.mergeLineEdit(edits, ln.code, {
+                                            stops: ln.stops,
+                                            operational_stations_count: ln.operational_stations_count
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (hasPerLineUpdates) {
+                        for (const [lCode, stVal] of Object.entries(perLineUpdates)) {
+                            st.line_statuses[lCode] = stVal;
+                            const ln = NetworkStore.linesByCode.get(lCode);
+                            if (ln && Array.isArray(ln.stops)) {
+                                let changed = false;
+                                for (const sp of ln.stops) {
+                                    if (sp.station_id === stId || sp.station_code === st.code) {
+                                        sp.segment_status = stVal;
+                                        changed = true;
+                                    }
+                                }
+                                if (changed) {
+                                    ln.operational_stations_count = ln.stops.filter(s => s.segment_status === "operational").length;
+                                    if (updateStorage) {
+                                        this.mergeLineEdit(edits, ln.code, {
+                                            stops: ln.stops,
+                                            operational_stations_count: ln.operational_stations_count
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (payload.primary_line === "") {
                         NetworkStore.lines.forEach(ln => {
                             if (Array.isArray(ln.stops)) {
@@ -1117,13 +1221,19 @@
                     }
                     if (updateStorage) {
                         if (!edits.stations[stId]) edits.stations[stId] = {};
-                        Object.assign(edits.stations[stId], payload, { is_custom_modified: true });
+                        Object.assign(edits.stations[stId], payload, {
+                            line_statuses: { ...(st.line_statuses || {}) },
+                            is_custom_modified: true
+                        });
                         if (payload.name) {
                             edits.stations[stId].name = payload.name;
                         }
                         const createdSt = (edits.createdStations || []).find(s => s.id === stId || s.code === st.code);
                         if (createdSt) {
-                            Object.assign(createdSt, payload, { is_custom_modified: true });
+                            Object.assign(createdSt, payload, {
+                                line_statuses: { ...(st.line_statuses || {}) },
+                                is_custom_modified: true
+                            });
                         }
                         this.saveStoredEdits(edits);
                     }
@@ -1782,13 +1892,23 @@
                 const lineCode = match ? decodeURIComponent(match[1]) : payload?.code;
                 const ln = NetworkStore.linesByCode.get(lineCode);
                 if (ln) {
-                    Object.assign(ln, payload);
+                    const patch = { ...payload };
+                    if (patch.color) {
+                        const normColor = normalizeHexColor(patch.color);
+                        if (normColor) {
+                            patch.color = normColor;
+                            if (!patch.text_color) {
+                                patch.text_color = getBadgeTextColor(normColor, "#FFFFFF");
+                            }
+                        }
+                    }
+                    Object.assign(ln, patch);
                     ln.is_custom_modified = true;
                     if (updateStorage) {
-                        this.mergeLineEdit(edits, lineCode, payload);
+                        this.mergeLineEdit(edits, lineCode, patch);
                         this.saveStoredEdits(edits);
                     }
-                    return { ok: true, server: false, line_code: lineCode };
+                    return { ok: true, server: false, line_code: lineCode, line: ln };
                 }
             }
 
@@ -1844,6 +1964,81 @@
                     return { ok: false, error: "Identificador de pasillo no especificado" };
                 }
 
+                if (endpoint.includes("/update") || payload?.action === "update") {
+                    const snapMode = String(payload?.snap_mode || "octilinear").trim().toLowerCase();
+                    const snapFn = (p1, p2) => (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computeAutoAlignedCorridorWaypoints === "function")
+                        ? SchematicMapEngine.computeAutoAlignedCorridorWaypoints(p1, p2, snapMode)
+                        : [];
+                    const lenFn = (pts) => (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computePolylineLength === "function")
+                        ? SchematicMapEngine.computePolylineLength(pts)
+                        : Math.hypot(pts[pts.length - 1][0] - pts[0][0], pts[pts.length - 1][1] - pts[0][1]);
+
+                    if (payload?.align_all) {
+                        let updatedCount = 0;
+                        if (!edits.transferCorridors) edits.transferCorridors = [];
+                        for (const c of (NetworkStore.transferCorridors || [])) {
+                            const s1Id = Number(c.station1_id || c.from_station_id || c.fromStationId);
+                            const s2Id = Number(c.station2_id || c.to_station_id || c.toStationId);
+                            const st1 = NetworkStore.stationsById.get(s1Id);
+                            const st2 = NetworkStore.stationsById.get(s2Id);
+                            if (!st1 || !st2) continue;
+                            const wps = snapFn([st1.x, st1.y], [st2.x, st2.y]);
+                            const distPx = lenFn([[st1.x, st1.y], ...wps, [st2.x, st2.y]]);
+                            const distM = Math.max(30, Math.round(distPx * 18.5));
+                            c.waypoints = wps;
+                            c.distance_m = distM;
+                            c.distance_meters = distM;
+                            c.walking_minutes = Math.max(1, Math.round(distM / 75));
+                            if (!c.status) c.status = "operational";
+                            edits.transferCorridors = edits.transferCorridors.filter(ec => ec.id !== c.id);
+                            edits.transferCorridors.push(c);
+                            updatedCount++;
+                        }
+                        if (updateStorage) this.saveStoredEdits(edits);
+                        return { ok: true, server: false, updated_count: updatedCount, transfer_corridors: NetworkStore.transferCorridors };
+                    }
+
+                    const corrId = payload?.corridor_id || payload?.id;
+                    const st1Id = Number(payload?.station_id || payload?.station_id_1 || payload?.station1_id || payload?.from_station_id || payload?.fromStationId);
+                    const st2Id = Number(payload?.station_id_2 || payload?.station2_id || payload?.to_station_id || payload?.toStationId);
+                    const targetId = corrId || (st1Id && st2Id ? `corridor-${Math.min(st1Id, st2Id)}-${Math.max(st1Id, st2Id)}` : null);
+                    const corr = targetId ? NetworkStore.transferCorridorsById.get(targetId) : null;
+                    if (!corr) return { ok: false, error: "Pasillo de correspondencia no encontrado." };
+
+                    if (payload.status !== undefined) {
+                        corr.status = String(payload.status).trim() || "operational";
+                    } else if (!corr.status) {
+                        corr.status = "operational";
+                    }
+
+                    const cS1 = NetworkStore.stationsById.get(Number(corr.station1_id || corr.from_station_id || corr.fromStationId));
+                    const cS2 = NetworkStore.stationsById.get(Number(corr.station2_id || corr.to_station_id || corr.toStationId));
+                    let wpChanged = false;
+                    if (payload.snap && cS1 && cS2) {
+                        corr.waypoints = snapFn([cS1.x, cS1.y], [cS2.x, cS2.y]);
+                        wpChanged = true;
+                    } else if (Array.isArray(payload.waypoints)) {
+                        corr.waypoints = payload.waypoints;
+                        wpChanged = true;
+                    }
+                    if (wpChanged && cS1 && cS2) {
+                        const distPx = lenFn([[cS1.x, cS1.y], ...(corr.waypoints || []), [cS2.x, cS2.y]]);
+                        const distM = Math.max(30, Math.round(distPx * 18.5));
+                        corr.distance_m = distM;
+                        corr.distance_meters = distM;
+                        corr.walking_minutes = Math.max(1, Math.round(distM / 75));
+                    }
+
+                    NetworkStore.addTransferCorridor(corr);
+                    if (updateStorage) {
+                        if (!edits.transferCorridors) edits.transferCorridors = [];
+                        edits.transferCorridors = edits.transferCorridors.filter(c => c.id !== corr.id);
+                        edits.transferCorridors.push(corr);
+                        this.saveStoredEdits(edits);
+                    }
+                    return { ok: true, server: false, corridor: corr };
+                }
+
                 // Crear pasillo
                 const st1Id = Number(payload.station_id || payload.station_id_1 || payload.station1_id || payload.from_station_id || payload.fromStationId);
                 const st2Id = Number(payload.station_id_2 || payload.station2_id || payload.to_station_id || payload.toStationId);
@@ -1860,7 +2055,14 @@
                 st1.is_custom_modified = true;
                 st2.is_custom_modified = true;
 
-                const distPx = Math.hypot(st1.x - st2.x, st1.y - st2.y);
+                const snapMode = String(payload.snap_mode || "octilinear").trim().toLowerCase();
+                let wps = Array.isArray(payload.waypoints) ? payload.waypoints : [];
+                if (wps.length === 0 && payload.snap !== false && typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computeAutoAlignedCorridorWaypoints === "function") {
+                    wps = SchematicMapEngine.computeAutoAlignedCorridorWaypoints([st1.x, st1.y], [st2.x, st2.y], snapMode);
+                }
+                const distPx = (typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.computePolylineLength === "function")
+                    ? SchematicMapEngine.computePolylineLength([[st1.x, st1.y], ...wps, [st2.x, st2.y]])
+                    : Math.hypot(st1.x - st2.x, st1.y - st2.y);
                 const distM = Number(payload.distance_meters || payload.distance_m) || Math.max(30, Math.round(distPx * 18.5));
                 const corrId = payload.id || `corridor-${Math.min(st1Id, st2Id)}-${Math.max(st1Id, st2Id)}`;
                 const corrObj = {
@@ -1874,7 +2076,8 @@
                     distance_m: distM,
                     distance_meters: distM,
                     walking_minutes: Number(payload.walking_minutes) || Math.max(1, Math.round(distM / 75)),
-                    waypoints: Array.isArray(payload.waypoints) ? payload.waypoints : []
+                    status: payload.status || "operational",
+                    waypoints: wps
                 };
 
                 if (!edits.transferCorridors) edits.transferCorridors = [];
@@ -2269,6 +2472,8 @@
             const dot = document.getElementById("activeLineBadgeDot");
             const ln = NetworkStore.linesByCode.get(String(code));
             if (dot && ln) dot.style.background = ln.color || "#0055A4";
+            const toolbarColorPicker = document.getElementById("edActiveLineColorPicker");
+            if (toolbarColorPicker && ln && ln.color) toolbarColorPicker.value = ln.color;
             this.initActiveBranchPicker(ln);
             if (NetworkStore.editMode) {
                 SchematicMapEngine.renderEditHandles();
@@ -2861,9 +3066,14 @@
             try {
                 const st1 = NetworkStore.stationsById.get(st1Id);
                 const st2 = NetworkStore.stationsById.get(st2Id);
-                const dPx = (st1 && st2) ? Math.hypot(st2.x - st1.x, st2.y - st1.y) : 50;
-                const dMeters = Math.max(50, Math.round(dPx * 3.5));
-                const walkMin = Math.max(1, Math.round(dMeters / 60));
+                const snappedWps = (st1 && st2 && typeof SchematicMapEngine.computeAutoAlignedCorridorWaypoints === "function")
+                    ? SchematicMapEngine.computeAutoAlignedCorridorWaypoints([st1.x, st1.y], [st2.x, st2.y], "octilinear")
+                    : [];
+                const dPx = (st1 && st2 && typeof SchematicMapEngine.computePolylineLength === "function")
+                    ? SchematicMapEngine.computePolylineLength([[st1.x, st1.y], ...snappedWps, [st2.x, st2.y]])
+                    : ((st1 && st2) ? Math.hypot(st2.x - st1.x, st2.y - st1.y) : 50);
+                const dMeters = Math.max(30, Math.round(dPx * 18.5));
+                const walkMin = Math.max(1, Math.round(dMeters / 75));
 
                 const res = await ApiClient.createTransferCorridor({
                     station_id: st1Id,
@@ -2872,7 +3082,10 @@
                     to_station_id: st2Id,
                     distance_meters: dMeters,
                     distance_m: dMeters,
-                    walking_minutes: walkMin
+                    walking_minutes: walkMin,
+                    waypoints: snappedWps,
+                    snap: true,
+                    snap_mode: "octilinear"
                 });
 
                 if (!res.ok && !res.data && !res.corridor) {
@@ -2881,7 +3094,7 @@
                 }
 
                 await refreshNetworkDataAndRender(true);
-                showToast(`✓ Pasillo de correspondencia creado entre ${st1Name || 'Estación 1'} y ${st2Name || 'Estación 2'} (${dMeters}m)`);
+                showToast(`✓ Pasillo de correspondencia auto-alineado entre ${st1Name || 'Estación 1'} y ${st2Name || 'Estación 2'} (${dMeters}m)`);
             } catch (err) {
                 console.error("Error al crear pasillo de correspondencia:", err);
                 showToast("Error al crear pasillo de correspondencia");
@@ -2974,7 +3187,7 @@
         },
 
         handleContextMenu(e) {
-            if (e.target.closest(".svg-waypoint-handle")) {
+            if (e.target.closest(".svg-waypoint-handle") || e.target.closest(".svg-corridor-waypoint-handle")) {
                 return;
             }
 
@@ -2989,6 +3202,17 @@
             if (st) {
                 this.renderStationMenu(e.clientX, e.clientY, st);
                 return;
+            }
+
+            // 1B. Detectar si el clic derecho fue sobre un pasillo de correspondencia
+            const corrNode = e.target.closest(".svg-transfer-corridor");
+            if (corrNode) {
+                const corrId = corrNode.dataset.corridorId;
+                const corridor = NetworkStore.transferCorridorsById.get(corrId);
+                if (corridor) {
+                    this.renderCorridorMenu(e.clientX, e.clientY, corridor);
+                    return;
+                }
             }
 
             // 2. Detectar si el clic derecho fue sobre un tramo de línea
@@ -3009,6 +3233,26 @@
 
         renderStationMenu(clientX, clientY, st) {
             const lines = Array.isArray(st.lines) ? st.lines : [];
+            const isStationConst = st.operational_status === "construction";
+            let corrConstHtml = "";
+            if (lines.length > 1) {
+                corrConstHtml = `
+                    <div class="ctx-divider"></div>
+                    <div style="padding:4px 12px 2px; font-size:10px; font-weight:700; color:#64748b; text-transform:uppercase;">Correspondencia en Obra:</div>
+                ` + lines.map(c => {
+                    const ln = NetworkStore.linesByCode.get(c);
+                    const bg = ln ? ln.color : "#475569";
+                    const lStatus = SchematicMapEngine.getStationLineStatus(st, c);
+                    const isLConst = lStatus === "construction";
+                    return `
+                        <button type="button" class="ctx-item js-ctx-toggle-corr-const" data-station-id="${st.id}" data-line-code="${escapeHtml(c)}">
+                            <span class="ctx-line-badge" style="background:${bg};">${escapeHtml(c)}</span>
+                            <span>${isLConst ? "✓ Activar Corresp. Línea " : "🚧 Corresp. Línea "}${escapeHtml(c)}${isLConst ? "" : " en Obra"}</span>
+                        </button>
+                    `;
+                }).join("");
+            }
+
             let linesHtml = "";
             if (lines.length > 0) {
                 linesHtml = `
@@ -3048,6 +3292,10 @@
                 <button type="button" class="ctx-item js-ctx-auto-align-station" data-station-id="${st.id}">
                     <span>⚡</span> <span>Auto-alinear Recto (0° / 45° / 90°)</span>
                 </button>
+                <button type="button" class="ctx-item js-ctx-toggle-station-const" data-station-id="${st.id}">
+                    <span>${isStationConst ? "✓" : "🚧"}</span> <span>${isStationConst ? "Marcar Estación Operativa" : "Poner Estación en Construcción"}</span>
+                </button>
+                ${corrConstHtml}
                 ${linesHtml}
                 <div class="ctx-divider"></div>
                 <button type="button" class="ctx-item danger js-ctx-delete-station" data-station-id="${st.id}">
@@ -3090,6 +3338,18 @@
                 await ControlCenterUI.autoAlignStation(st.id);
             });
 
+            this.el.querySelector(".js-ctx-toggle-station-const")?.addEventListener("click", async () => {
+                this.hide();
+                await ControlCenterUI.toggleStationConstruction(st.id);
+            });
+
+            this.el.querySelectorAll(".js-ctx-toggle-corr-const").forEach(btn => {
+                btn.addEventListener("click", async () => {
+                    this.hide();
+                    await ControlCenterUI.toggleStationLineConstruction(st.id, btn.dataset.lineCode);
+                });
+            });
+
             this.el.querySelectorAll(".js-ctx-remove-line").forEach(btn => {
                 btn.addEventListener("click", async () => {
                     this.hide();
@@ -3101,6 +3361,55 @@
             this.el.querySelector(".js-ctx-delete-station")?.addEventListener("click", async () => {
                 this.hide();
                 await ControlCenterUI.deleteStation(st.id, st.name);
+            });
+        },
+
+        renderCorridorMenu(clientX, clientY, corridor) {
+            const s1Id = Number(corridor.station1_id || corridor.from_station_id || corridor.fromStationId);
+            const s2Id = Number(corridor.station2_id || corridor.to_station_id || corridor.toStationId);
+            const st1 = NetworkStore.stationsById.get(s1Id);
+            const st2 = NetworkStore.stationsById.get(s2Id);
+            const s1Name = st1 ? st1.name : (corridor.station1_name || "Estación 1");
+            const s2Name = st2 ? st2.name : (corridor.station2_name || "Estación 2");
+            const isConst = corridor.status === "construction";
+
+            const html = `
+                <div class="context-menu-header">Pasillo: ${escapeHtml(s1Name)} ⇄ ${escapeHtml(s2Name)}</div>
+                <button type="button" class="ctx-item js-ctx-align-corridor-oct">
+                    <span>⚡</span> <span>Auto-alinear Pasillo (0° / 45° / 90°)</span>
+                </button>
+                <button type="button" class="ctx-item js-ctx-align-corridor-ortho">
+                    <span>⎯</span> <span>Enderezar Ortogonal (90° / 180°)</span>
+                </button>
+                <button type="button" class="ctx-item js-ctx-toggle-corridor-const">
+                    <span>${isConst ? "✓" : "🚧"}</span> <span>${isConst ? "Marcar Pasillo Operativo" : "Poner Pasillo en Construcción"}</span>
+                </button>
+                <div class="ctx-divider"></div>
+                <button type="button" class="ctx-item danger js-ctx-delete-corridor">
+                    <span>🗑</span> <span>Eliminar Pasillo</span>
+                </button>
+            `;
+
+            this.show(clientX, clientY, html);
+            this.el.querySelector(".js-ctx-align-corridor-oct")?.addEventListener("click", async () => {
+                this.hide();
+                await ControlCenterUI.autoAlignCorridor(corridor.id, "octilinear");
+            });
+            this.el.querySelector(".js-ctx-align-corridor-ortho")?.addEventListener("click", async () => {
+                this.hide();
+                await ControlCenterUI.autoAlignCorridor(corridor.id, "orthogonal");
+            });
+            this.el.querySelector(".js-ctx-toggle-corridor-const")?.addEventListener("click", async () => {
+                this.hide();
+                await ControlCenterUI.toggleCorridorConstruction(corridor.id);
+            });
+            this.el.querySelector(".js-ctx-delete-corridor")?.addEventListener("click", async () => {
+                this.hide();
+                await ApiClient.deleteTransferCorridor(corridor.id);
+                NetworkStore.removeTransferCorridor(corridor.id);
+                SchematicMapEngine.renderCorridors();
+                SchematicMapEngine.renderEditHandles();
+                showToast("Pasillo de correspondencia eliminado");
             });
         },
 
@@ -3122,6 +3431,9 @@
                 <button type="button" class="ctx-item js-ctx-new-segment-here" data-s1="${s1Id}">
                     <span>⚡</span> <span>Conectar Tramo desde ${escapeHtml(s1Name)}</span>
                 </button>
+                <button type="button" class="ctx-item js-ctx-change-line-color" data-line-code="${escapeHtml(lineCode)}">
+                    <span>🎨</span> <span>Cambiar Color de Línea ${escapeHtml(lineCode)}</span>
+                </button>
                 <button type="button" class="ctx-item js-ctx-straighten-line" data-line-code="${escapeHtml(lineCode)}">
                     <span>⎯</span> <span>Enderezar Trazos Línea (90° / 180°)</span>
                 </button>
@@ -3134,6 +3446,13 @@
             this.el.querySelector(".js-ctx-create-station-track")?.addEventListener("click", () => {
                 this.hide();
                 VisualEditorTools.openNewStationModal(posX, posY, lineCode, { s1Id, s2Id });
+            });
+            this.el.querySelector(".js-ctx-change-line-color")?.addEventListener("click", () => {
+                this.hide();
+                ControlCenterUI.switchRightTab("editor");
+                document.querySelector('.ed-subtab[data-edtab="line"]')?.click();
+                ControlCenterUI.loadLineIntoEditor(lineCode);
+                document.getElementById("editLineColorPicker")?.click();
             });
             this.el.querySelector(".js-ctx-straighten-line")?.addEventListener("click", async () => {
                 this.hide();
@@ -3287,6 +3606,24 @@
 
     function renderInlineTagShieldSvg(tagDef, px = 16) {
         return `<svg width="${px}" height="${px}" viewBox="0 0 16 16" aria-hidden="true" style="display:block;flex-shrink:0;"><rect x="0" y="0" width="16" height="16" rx="3.6" fill="${tagDef.bg}"/>${tagDef.svgPath}</svg>`;
+    }
+
+    const LINE_COLOR_PRESETS = [
+        "#0052FF", "#E11D48", "#16A34A", "#F59E0B",
+        "#7C3AED", "#EC4899", "#06B6D4", "#EA580C",
+        "#65A30D", "#4F46E5", "#92400E", "#475569"
+    ];
+
+    function normalizeHexColor(raw) {
+        if (raw == null) return null;
+        let s = String(raw).trim();
+        if (!s) return null;
+        if (!s.startsWith("#")) s = `#${s}`;
+        if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+            s = "#" + s.slice(1).split("").map(c => c + c).join("");
+        }
+        if (!/^#[0-9a-fA-F]{6}$/.test(s)) return null;
+        return s.toUpperCase();
     }
 
     function getBadgeTextColor(hexColor, fallback = "#FFFFFF") {
@@ -3707,6 +4044,9 @@
                 if (!this.dragTarget) return;
                 if (this.dragTarget.type === "polygon") {
                     this.renderCityOutlines();
+                    this.renderEditHandles();
+                } else if (this.dragTarget.type === "corridor_waypoint") {
+                    this.renderCorridors();
                     this.renderEditHandles();
                 } else {
                     this.renderTracksAndStations();
@@ -4379,6 +4719,91 @@
             labelsLayer.innerHTML = this.computeSmartLabelsHtml(labelItems, obstacles, visibleTrackSegs, neighborsCache);
         },
 
+        getStationLineStatus(st, lineCode) {
+            if (!st) return "operational";
+            if (st.line_statuses && st.line_statuses[lineCode]) {
+                return st.line_statuses[lineCode];
+            }
+            const ln = NetworkStore.linesByCode.get(lineCode);
+            if (ln && Array.isArray(ln.stops)) {
+                const match = ln.stops.find(s => Number(s.station_id) === Number(st.id));
+                if (match && match.segment_status) return match.segment_status;
+            }
+            return st.operational_status || "operational";
+        },
+
+        getStationConstructionSummary(st) {
+            const served = Array.isArray(st?.lines) ? st.lines : [];
+            const constLines = [];
+            const opLines = [];
+            for (const c of served) {
+                if (this.getStationLineStatus(st, c) === "construction") {
+                    constLines.push(c);
+                } else {
+                    opLines.push(c);
+                }
+            }
+            const isWholeStationConst = st?.operational_status === "construction" || (served.length > 0 && constLines.length === served.length);
+            const hasPartialConst = !isWholeStationConst && constLines.length > 0;
+            const hasAnyConst = isWholeStationConst || hasPartialConst;
+            return { isWholeStationConst, constLines, opLines, hasPartialConst, hasAnyConst };
+        },
+
+        computeAutoAlignedCorridorWaypoints(p1, p2, mode = "octilinear") {
+            const x1 = Number(p1[0]);
+            const y1 = Number(p1[1]);
+            const x2 = Number(p2[0]);
+            const y2 = Number(p2[1]);
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const adx = Math.abs(dx);
+            const ady = Math.abs(dy);
+            const normMode = String(mode || "octilinear").trim().toLowerCase();
+            if (ady < 1.0 || adx < 1.0) return [];
+            if (normMode !== "orthogonal" && Math.abs(adx - ady) < 1.0) return [];
+            const sx = dx >= 0 ? 1 : -1;
+            const sy = dy >= 0 ? 1 : -1;
+            if (normMode === "orthogonal") {
+                return adx >= ady
+                    ? [[Math.round(x2 * 10) / 10, Math.round(y1 * 10) / 10]]
+                    : [[Math.round(x1 * 10) / 10, Math.round(y2 * 10) / 10]];
+            }
+            if (adx >= ady) {
+                return [[Math.round((x2 - sx * ady) * 10) / 10, Math.round(y1 * 10) / 10]];
+            }
+            return [[Math.round(x1 * 10) / 10, Math.round((y2 - sy * adx) * 10) / 10]];
+        },
+
+        computePolylineLength(pts) {
+            if (!Array.isArray(pts) || pts.length < 2) return 0;
+            let total = 0;
+            for (let i = 0; i < pts.length - 1; i++) {
+                total += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+            }
+            return total;
+        },
+
+        computePolylineMidpoint(pts) {
+            if (!Array.isArray(pts) || pts.length === 0) return [0, 0];
+            if (pts.length === 1) return [pts[0][0], pts[0][1]];
+            const total = this.computePolylineLength(pts);
+            if (total < 0.001) return [pts[0][0], pts[0][1]];
+            const half = total / 2;
+            let acc = 0;
+            for (let i = 0; i < pts.length - 1; i++) {
+                const segLen = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+                if (acc + segLen >= half) {
+                    const t = segLen > 0.001 ? (half - acc) / segLen : 0;
+                    return [
+                        pts[i][0] + t * (pts[i + 1][0] - pts[i][0]),
+                        pts[i][1] + t * (pts[i + 1][1] - pts[i][1])
+                    ];
+                }
+                acc += segLen;
+            }
+            return [pts[pts.length - 1][0], pts[pts.length - 1][1]];
+        },
+
         renderTracksAndStations() {
             const tracksLayer = document.getElementById("svgLayerTracks");
             const trackHitsLayer = document.getElementById("svgLayerTrackHits");
@@ -4461,7 +4886,7 @@
                         const isBrt = line.network_type === "bus_articulado";
                         const isFeeder = line.line_subtype === "alimentadora" && line.code !== "A";
                         const isClosed = s1.segment_status === "closed_permanent" || s2.segment_status === "closed_permanent";
-                        const isConst = s1.segment_status === "construction";
+                        const isConst = s1.segment_status === "construction" || s2.segment_status === "construction";
                         const baseWidth = (
                             line.code === "A" ? 20.0 : (isBrt ? 13.4 : (isFeeder ? 13.0 : 15.2))
                         ) * widthScale;
@@ -4610,7 +5035,10 @@
                 const stOpacity = isVis ? 1.0 : 0.12;
                 const isSelected = st.id === NetworkStore.selectedStationId;
                 const isClosed = st.operational_status === "closed_permanent";
-                const isConst = st.operational_status === "construction";
+                const constSummary = this.getStationConstructionSummary(st);
+                const isConst = constSummary.isWholeStationConst;
+                const hasPartialConst = constSummary.hasPartialConst;
+                const hasAnyConst = constSummary.hasAnyConst;
                 const isOrphan = !st.lines || st.lines.length === 0;
                 const onlyBrt = !isOrphan && st.lines.every(c => c.startsWith("S"));
                 const primaryLine = (!isOrphan && st.lines.length >= 1) ? NetworkStore.linesByCode.get(st.lines[0]) : null;
@@ -4621,14 +5049,18 @@
                 const isTransfer = st.is_transfer || lineCount > 1;
                 const transferOuterR = isSelected ? 15.2 : (lineCount >= 4 ? 13.5 : (lineCount === 3 ? 12.0 : 10.6));
                 const radius = isSelected ? 14.0 : (isTransfer ? transferOuterR : (st.is_premium_stop ? 8.2 : 5.8));
-                const fill = isClosed ? "#FDE8E8" : (isOrphan ? "var(--bg-surface)" : (st.is_premium_stop ? "#F59E0B" : "#FFFFFF"));
+                const fill = isClosed ? "#FDE8E8" : (isConst ? "#FEF3C7" : (isOrphan ? "var(--bg-surface)" : (st.is_premium_stop ? "#F59E0B" : "#FFFFFF")));
                 const stroke = isSelected
                     ? "#0055A4"
-                    : (isClosed ? "#9B2C2C" : (isConst ? "#0098D4" : stationCustomStroke));
+                    : (isClosed ? "#9B2C2C" : (isConst ? "#D97706" : stationCustomStroke));
                 const strokeW = isSelected ? 3.8 : (isTransfer ? 2.6 : 2.2);
                 const orphanClass = isOrphan ? " orphan" : "";
-                const dashAttr = isOrphan ? ' stroke-dasharray="4.5 3"' : '';
+                const constClass = hasAnyConst ? " in-construction" : "";
+                const dashAttr = (isOrphan || isConst) ? ' stroke-dasharray="4.5 3"' : '';
                 const orphanHint = isOrphan ? " · Estación huérfana (sin línea asignada)" : "";
+                const constHint = isConst
+                    ? " · En Construcción"
+                    : (hasPartialConst ? ` · Correspondencia en Construcción (${constSummary.constLines.join(", ")})` : "");
 
                 if (isVis) {
                     labelObstacles.push({
@@ -4645,49 +5077,72 @@
                     // Nodo de Correspondencia perfeccionado: doble anillo + indicadores de colores de líneas servidas
                     const outerR = transferOuterR;
                     const innerR = isSelected ? 8.4 : Math.max(5.2, outerR * 0.54);
-                    const outerStroke = isSelected ? "#0055A4" : (st.custom_color || "#0F172A");
-                    const innerStroke = isSelected ? "#0055A4" : (st.custom_color || (primaryLine ? primaryLine.color : "#0F172A"));
+                    const outerStroke = isSelected ? "#0055A4" : (isConst ? "#D97706" : (st.custom_color || "#0F172A"));
+                    const innerStroke = isSelected ? "#0055A4" : (isConst ? "#D97706" : (st.custom_color || (primaryLine ? primaryLine.color : "#0F172A")));
+                    const outerDash = isConst ? ' stroke-dasharray="4.5 2.5"' : dashAttr;
+                    const constSet = new Set(constSummary.constLines);
+                    const partialHalo = hasPartialConst
+                        ? `<circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="${(outerR + 3.0).toFixed(1)}" fill="none" stroke="#D97706" stroke-width="2.1" stroke-dasharray="3.5 2.5" pointer-events="none" />`
+                        : "";
                     let petalDots = "";
                     if (lineCount >= 2 && lineCount <= 6) {
                         const ringR = outerR - 1.2;
                         for (let li = 0; li < lineCount; li++) {
-                            const lnObj = NetworkStore.linesByCode.get(servedLinesArr[li]);
-                            const dotCol = lnObj ? lnObj.color : "#64748b";
+                            const lCode = servedLinesArr[li];
+                            const lnObj = NetworkStore.linesByCode.get(lCode);
+                            const isLineInConst = isConst || constSet.has(lCode);
+                            const dotCol = isLineInConst ? "#FEF3C7" : (lnObj ? lnObj.color : "#64748b");
+                            const dotStroke = isLineInConst ? "#D97706" : "#FFFFFF";
+                            const dotDash = isLineInConst ? ' stroke-dasharray="2 1.2"' : '';
                             const ang = (-Math.PI / 2) + (li * 2 * Math.PI) / lineCount;
                             const dx = sp.x + Math.cos(ang) * ringR;
                             const dy = sp.y + Math.sin(ang) * ringR;
-                            petalDots += `<circle cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="2.1" fill="${dotCol}" stroke="#FFFFFF" stroke-width="0.9" pointer-events="none" />`;
+                            petalDots += `<circle cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="${isLineInConst ? "2.6" : "2.1"}" fill="${dotCol}" stroke="${dotStroke}" stroke-width="${isLineInConst ? "1.1" : "0.9"}"${dotDash} pointer-events="none" />`;
                         }
                     }
+                    const constBadgeSvg = hasAnyConst
+                        ? `<g transform="translate(${(sp.x + outerR - 1).toFixed(1)}, ${(sp.y - outerR + 1).toFixed(1)})" pointer-events="none">
+                               <circle cx="0" cy="0" r="5.2" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1.2" />
+                               <path d="M -2.2 1.8 L 0 -2.4 L 2.2 1.8 Z" fill="#182026" />
+                           </g>`
+                        : "";
                     stationsHtml += `
-                        <g class="svg-station-node transfer-node${orphanClass}" data-station-id="${st.id}" opacity="${stOpacity}">
+                        <g class="svg-station-node transfer-node${orphanClass}${constClass}" data-station-id="${st.id}" opacity="${stOpacity}">
+                            ${partialHalo}
                             <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="${outerR}"
-                                fill="#FFFFFF" stroke="${outerStroke}" stroke-width="${strokeW}"${dashAttr} />
+                                fill="${isConst ? "#FEF3C7" : "#FFFFFF"}" stroke="${outerStroke}" stroke-width="${strokeW}"${outerDash} />
                             <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="${innerR}"
-                                fill="${fill}" stroke="${innerStroke}" stroke-width="1.9" />
+                                fill="${fill}" stroke="${innerStroke}" stroke-width="1.9"${isConst ? ' stroke-dasharray="3.5 2"' : ''} />
                             ${petalDots}
-                            <title>${escapeHtml(st.name)} · Correspondencia (${servedLinesArr.join(" / ")})${orphanHint}</title>
+                            ${constBadgeSvg}
+                            <title>${escapeHtml(st.name)} · Correspondencia (${servedLinesArr.map(c => constSet.has(c) || isConst ? `${c} [En Construcción]` : c).join(" / ")})${orphanHint}${constHint}</title>
                         </g>
                     `;
                 } else if (onlyBrt) {
                     const half = radius * 0.95;
+                    const constBadgeSvg = isConst
+                        ? `<circle cx="${(sp.x + half).toFixed(1)}" cy="${(sp.y - half).toFixed(1)}" r="4.6" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1.1" pointer-events="none" />`
+                        : "";
                     stationsHtml += `
-                        <rect class="svg-station-node${orphanClass}" data-station-id="${st.id}"
-                            x="${(sp.x - half).toFixed(1)}" y="${(sp.y - half).toFixed(1)}"
-                            width="${(half * 2).toFixed(1)}" height="${(half * 2).toFixed(1)}" rx="2.5"
-                            fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}"${dashAttr}
-                            opacity="${stOpacity}">
-                            <title>${escapeHtml(st.name)}${orphanHint}</title>
-                        </rect>
+                        <g class="svg-station-node${orphanClass}${constClass}" data-station-id="${st.id}" opacity="${stOpacity}">
+                            <rect x="${(sp.x - half).toFixed(1)}" y="${(sp.y - half).toFixed(1)}"
+                                width="${(half * 2).toFixed(1)}" height="${(half * 2).toFixed(1)}" rx="2.5"
+                                fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}"${dashAttr} />
+                            ${constBadgeSvg}
+                            <title>${escapeHtml(st.name)}${orphanHint}${constHint}</title>
+                        </g>
                     `;
                 } else {
+                    const constBadgeSvg = isConst
+                        ? `<circle cx="${(sp.x + radius).toFixed(1)}" cy="${(sp.y - radius).toFixed(1)}" r="4.6" fill="#F59E0B" stroke="#FFFFFF" stroke-width="1.1" pointer-events="none" />`
+                        : "";
                     stationsHtml += `
-                        <circle class="svg-station-node${orphanClass}" data-station-id="${st.id}"
-                            cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="${radius}"
-                            fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}"${dashAttr}
-                            opacity="${stOpacity}">
-                            <title>${escapeHtml(st.name)}${orphanHint}</title>
-                        </circle>
+                        <g class="svg-station-node${orphanClass}${constClass}" data-station-id="${st.id}" opacity="${stOpacity}">
+                            <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="${radius}"
+                                fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}"${dashAttr} />
+                            ${constBadgeSvg}
+                            <title>${escapeHtml(st.name)}${orphanHint}${constHint}</title>
+                        </g>
                     `;
                 }
 
@@ -4875,13 +5330,13 @@
                 if (NetworkStore.showLabels && isVis) {
                     const hasTags = Array.isArray(st.icon_tags) && st.icon_tags.length > 0;
                     const hasTerm = termCodes.length > 0;
-                    const showLabel = isSelected || isTransfer || st.is_terminal || hasTerm || st.is_premium_stop || isClosed || hasTags || isOrphan || Boolean(NetworkStore.isolatedLineCode) || isCloseZoom;
+                    const showLabel = isSelected || isTransfer || st.is_terminal || hasTerm || st.is_premium_stop || isClosed || hasAnyConst || hasTags || isOrphan || Boolean(NetworkStore.isolatedLineCode) || isCloseZoom;
                     if (showLabel) {
                         let priority = 10;
                         if (isSelected) priority = 1000;
                         else if (hasTerm || st.is_terminal) priority = 500 + lineCount * 20;
                         else if (isTransfer) priority = 300 + lineCount * 25;
-                        else if (st.is_premium_stop || isClosed || hasTags || isOrphan) priority = 160;
+                        else if (st.is_premium_stop || isClosed || hasAnyConst || hasTags || isOrphan) priority = 160;
                         else if (NetworkStore.isolatedLineCode) priority = 90;
 
                         labelItems.push({
@@ -4951,24 +5406,40 @@
                 const pts = [[p1.x, p1.y], ...scaledWps, [p2.x, p2.y]];
                 const ptsStr = pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
 
-                const midX = (p1.x + p2.x) / 2;
-                const midY = (p1.y + p2.y) / 2;
-                const distMeters = corridor.distance_meters || corridor.distance_m || Math.round(Math.hypot(st2.x - st1.x, st2.y - st1.y) * 4);
-                const walkMin = corridor.walking_minutes || Math.max(1, Math.round(distMeters / 60));
+                const [midX, midY] = this.computePolylineMidpoint(pts);
+                const polyLenLogical = this.computePolylineLength([[st1.x, st1.y], ...wps, [st2.x, st2.y]]);
+                const distMeters = corridor.distance_meters || corridor.distance_m || Math.max(30, Math.round(polyLenLogical * 18.5));
+                const walkMin = corridor.walking_minutes || Math.max(1, Math.round(distMeters / 75));
+                const isConst = corridor.status === "construction" || corridor.operational_status === "construction";
+                const constBadgeCls = isConst ? " in-construction" : "";
+                const badgeIcon = isConst ? "🚧 Obra · " : "🚶 ";
+                const badgeText = isConst ? `${badgeIcon}${distMeters}m` : `${badgeIcon}${distMeters}m · ${walkMin}m`;
+                const titleSuffix = isConst ? " · En Construcción" : "";
 
                 html += `
-                    <g class="svg-transfer-corridor" data-corridor-id="${corridor.id}" opacity="${opacity}">
-                        <title>Pasillo de correspondencia: ${escapeHtml(st1.name)} ⇄ ${escapeHtml(st2.name)} (${distMeters}m · ~${walkMin} min)</title>
-                        <polyline class="corridor-casing" points="${ptsStr}" stroke="#475569" stroke-width="${casingW}" stroke-linecap="round" stroke-linejoin="round" fill="none" />
-                        <polyline class="corridor-fill" points="${ptsStr}" stroke="#1E293B" stroke-width="${fillW}" stroke-linecap="round" stroke-linejoin="round" fill="none" />
-                        <polyline class="corridor-walkway" points="${ptsStr}" stroke="#94A3B8" stroke-width="${walkwayW}" stroke-dasharray="${dashStr}" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+                    <g class="svg-transfer-corridor${constBadgeCls}" data-corridor-id="${corridor.id}" opacity="${opacity}">
+                        <title>Pasillo de correspondencia: ${escapeHtml(st1.name)} ⇄ ${escapeHtml(st2.name)} (${distMeters}m · ~${walkMin} min${titleSuffix})</title>
+                        <polyline class="corridor-casing" points="${ptsStr}" stroke="${isConst ? "#D97706" : "#475569"}" stroke-width="${casingW}" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+                        <polyline class="corridor-fill" points="${ptsStr}" stroke="${isConst ? "#FEF3C7" : "#1E293B"}" stroke-width="${fillW}" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+                        <polyline class="corridor-walkway" points="${ptsStr}" stroke="${isConst ? "#D97706" : "#94A3B8"}" stroke-width="${walkwayW}" stroke-dasharray="${dashStr}" stroke-linecap="round" stroke-linejoin="round" fill="none" />
                         <polyline class="corridor-hit-area" points="${ptsStr}" stroke="transparent" stroke-width="${hitW}" stroke-linecap="round" stroke-linejoin="round" fill="none" />
                         <g class="corridor-badge" transform="translate(${midX.toFixed(1)}, ${midY.toFixed(1)})">
-                            <rect x="-44" y="-11" width="88" height="22" rx="11" fill="#1A2232" fill-opacity="0.94" stroke="#475569" stroke-width="1.2" />
-                            <text x="0" y="0" dy="0.35em" text-anchor="middle" fill="#F1F5F9" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">🚶 ${distMeters}m · ${walkMin}m</text>
+                            <rect x="-46" y="-11" width="92" height="22" rx="11" fill="#1A2232" fill-opacity="0.94" stroke="#475569" stroke-width="1.2" />
+                            <text x="0" y="0" dy="0.35em" text-anchor="middle" fill="#F1F5F9" font-size="10.5" font-weight="600" font-family="system-ui, sans-serif">${badgeText}</text>
                         </g>
                         ${NetworkStore.editMode ? `
-                            <g class="corridor-delete-btn" data-action="delete-corridor" data-corridor-id="${corridor.id}" transform="translate(${(midX + 54).toFixed(1)}, ${midY.toFixed(1)})">
+                            <g class="corridor-action-btn corridor-snap-btn" data-action="snap-corridor" data-corridor-id="${corridor.id}" transform="translate(${(midX - 56).toFixed(1)}, ${midY.toFixed(1)})">
+                                <title>Auto-alinear pasillo a 0° / 45° / 90°</title>
+                                <circle cx="0" cy="0" r="8.5" fill="#0284C7" stroke="#FFFFFF" stroke-width="1.5" />
+                                <text x="0" y="0" dy="0.35em" text-anchor="middle" fill="#FFFFFF" font-size="9.5" font-weight="bold">⚡</text>
+                            </g>
+                            <g class="corridor-action-btn corridor-const-btn" data-action="const-corridor" data-corridor-id="${corridor.id}" transform="translate(${(midX + 56).toFixed(1)}, ${midY.toFixed(1)})">
+                                <title>${isConst ? "Marcar pasillo operativo" : "Poner pasillo en construcción"}</title>
+                                <circle cx="0" cy="0" r="8.5" fill="${isConst ? "#16A34A" : "#D97706"}" stroke="#FFFFFF" stroke-width="1.5" />
+                                <text x="0" y="0" dy="0.35em" text-anchor="middle" fill="#FFFFFF" font-size="9" font-weight="bold">${isConst ? "✓" : "🚧"}</text>
+                            </g>
+                            <g class="corridor-delete-btn" data-action="delete-corridor" data-corridor-id="${corridor.id}" transform="translate(${(midX + 76).toFixed(1)}, ${midY.toFixed(1)})">
+                                <title>Eliminar pasillo</title>
                                 <circle cx="0" cy="0" r="8.5" fill="#EF4444" stroke="#FFFFFF" stroke-width="1.5" />
                                 <text x="0" y="0" dy="0.35em" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="bold">×</text>
                             </g>
@@ -5327,6 +5798,20 @@
                     }
                 }
             }
+            for (const c of (NetworkStore.transferCorridors || [])) {
+                const s1Id = Number(c.station1_id || c.from_station_id || c.fromStationId);
+                const s2Id = Number(c.station2_id || c.to_station_id || c.toStationId);
+                let oppId = null;
+                if (s1Id === stId) oppId = s2Id;
+                else if (s2Id === stId) oppId = s1Id;
+                if (oppId && !seen.has(oppId)) {
+                    const oppSt = NetworkStore.stationsById.get(oppId);
+                    if (oppSt) {
+                        seen.add(oppId);
+                        neighbors.push({ station: oppSt, lineCode: "CORR", isCorridor: true });
+                    }
+                }
+            }
             return neighbors;
         },
 
@@ -5481,6 +5966,30 @@
             showToast(`Vértice eliminado del trazo de Línea ${lineCode}`);
         },
 
+        async deleteCorridorWaypoint(corridorId, wpIdx) {
+            const corrObj = NetworkStore.transferCorridorsById.get(corridorId);
+            if (!corrObj || !Array.isArray(corrObj.waypoints)) return;
+            corrObj.waypoints.splice(wpIdx, 1);
+            const s1Id = Number(corrObj.station1_id || corrObj.from_station_id || corrObj.fromStationId);
+            const s2Id = Number(corrObj.station2_id || corrObj.to_station_id || corrObj.toStationId);
+            const st1 = NetworkStore.stationsById.get(s1Id);
+            const st2 = NetworkStore.stationsById.get(s2Id);
+            if (st1 && st2) {
+                const distPx = this.computePolylineLength([[st1.x, st1.y], ...corrObj.waypoints, [st2.x, st2.y]]);
+                const distM = Math.max(30, Math.round(distPx * 18.5));
+                corrObj.distance_m = distM;
+                corrObj.distance_meters = distM;
+                corrObj.walking_minutes = Math.max(1, Math.round(distM / 75));
+            }
+            this.renderCorridors();
+            this.renderEditHandles();
+            await ApiClient.updateTransferCorridor({
+                corridor_id: corridorId,
+                waypoints: corrObj.waypoints
+            });
+            showToast("Vértice eliminado del pasillo de correspondencia");
+        },
+
         renderEditHandles() {
             const g = document.getElementById("svgLayerEditHandles");
             if (!g) return;
@@ -5530,12 +6039,70 @@
                     });
                 }
             }
+
+            // 3. Vértices de pasillos de correspondencia peatonal
+            for (const corr of (NetworkStore.transferCorridors || [])) {
+                const wps = Array.isArray(corr.waypoints) ? corr.waypoints : [];
+                wps.forEach((pt, wpIdx) => {
+                    const sp = this.logicalToSvgCoords(pt[0], pt[1]);
+                    const isConst = corr.status === "construction";
+                    html += `
+                        <circle class="svg-corridor-waypoint-handle"
+                            data-corridor-id="${escapeHtml(corr.id)}"
+                            data-wp-idx="${wpIdx}"
+                            cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="7.2"
+                            fill="${isConst ? "#F59E0B" : "#475569"}" stroke="#FFFFFF" stroke-width="2.2">
+                            <title>Vértice Pasillo ${escapeHtml(corr.id)} (Arrastra para moldear · Clic derecho o doble clic para eliminar)</title>
+                        </circle>
+                    `;
+                });
+            }
             g.innerHTML = html;
         },
 
         renderRubberBand(mouseSvgPt = null) {
             const g = document.getElementById("svgLayerRubberBand");
             if (!g) return;
+
+            if (VisualEditorTools.activeTool === "add_corridor" && VisualEditorTools.corridorSourceStationId && mouseSvgPt) {
+                const st1 = NetworkStore.stationsById.get(VisualEditorTools.corridorSourceStationId);
+                if (!st1) {
+                    g.innerHTML = "";
+                    return;
+                }
+                const sp1 = this.logicalToSvgCoords(st1.x, st1.y);
+                let snapTarget = null;
+                let hoveredStId = null;
+                let closestDist = 28.0;
+
+                for (const st of NetworkStore.stations) {
+                    if (st.id === st1.id) continue;
+                    const sp = this.logicalToSvgCoords(st.x, st.y);
+                    const dist = Math.hypot(sp.x - mouseSvgPt.x, sp.y - mouseSvgPt.y);
+                    if (dist < closestDist) {
+                        closestDist = dist;
+                        snapTarget = [sp.x, sp.y];
+                        hoveredStId = st.id;
+                    }
+                }
+                document.querySelectorAll(".svg-station-node.connect-target-hover").forEach(el => el.classList.remove("connect-target-hover"));
+                if (hoveredStId) {
+                    const hoveredEl = document.querySelector(`.svg-station-node[data-station-id="${hoveredStId}"]`);
+                    if (hoveredEl) hoveredEl.classList.add("connect-target-hover");
+                }
+                if (!snapTarget) {
+                    snapTarget = this.snapPointOctilinear([sp1.x, sp1.y], [mouseSvgPt.x, mouseSvgPt.y]);
+                }
+                const midWps = this.computeAutoAlignedCorridorWaypoints([sp1.x, sp1.y], snapTarget, "octilinear");
+                const previewPts = [[sp1.x, sp1.y], ...midWps, snapTarget];
+                const previewStr = previewPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+                g.innerHTML = `
+                    <polyline points="${previewStr}" fill="none" stroke="#38BDF8" stroke-width="9" opacity="0.28" stroke-linecap="round" stroke-linejoin="round" />
+                    <polyline class="svg-rubber-band-line" points="${previewStr}" fill="none" stroke="#0284C7" stroke-width="4.5" stroke-dasharray="6,5" stroke-linecap="round" stroke-linejoin="round" />
+                    <circle class="svg-rubber-band-point" cx="${snapTarget[0]}" cy="${snapTarget[1]}" r="6.5" fill="#0284C7" stroke="#FFFFFF" stroke-width="2.5" />
+                `;
+                return;
+            }
 
             if (VisualEditorTools.activeTool !== "connect_segment" || !VisualEditorTools.segmentSourceStationId || !mouseSvgPt) {
                 g.innerHTML = "";
@@ -5602,15 +6169,25 @@
                 this.zoomBy(factor, e.clientX, e.clientY);
             }, { passive: false });
 
-            // Clic derecho o doble clic sobre un vértice del trazo para eliminarlo
-            this.viewport.addEventListener("contextmenu", (e) => {
-                if (VisualEditorTools.activeTool === "connect_segment") {
+            // Clic derecho o doble clic sobre un vértice del trazo o pasillo para eliminarlo
+            this.viewport.addEventListener("contextmenu", async (e) => {
+                if (VisualEditorTools.activeTool === "connect_segment" || VisualEditorTools.activeTool === "add_corridor") {
                     e.preventDefault();
                     VisualEditorTools.cancel();
                     showToast("Trazado finalizado");
                     return;
                 }
                 if (!NetworkStore.editMode) return;
+                const corrWpEl = e.target.closest(".svg-corridor-waypoint-handle");
+                if (corrWpEl) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    await this.deleteCorridorWaypoint(
+                        corrWpEl.dataset.corridorId,
+                        Number(corrWpEl.dataset.wpIdx)
+                    );
+                    return;
+                }
                 const wpEl = e.target.closest(".svg-waypoint-handle");
                 if (wpEl) {
                     e.preventDefault();
@@ -5623,8 +6200,18 @@
                 }
             });
 
-            this.viewport.addEventListener("dblclick", (e) => {
+            this.viewport.addEventListener("dblclick", async (e) => {
                 if (!NetworkStore.editMode) return;
+                const corrWpEl = e.target.closest(".svg-corridor-waypoint-handle");
+                if (corrWpEl) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    await this.deleteCorridorWaypoint(
+                        corrWpEl.dataset.corridorId,
+                        Number(corrWpEl.dataset.wpIdx)
+                    );
+                    return;
+                }
                 const wpEl = e.target.closest(".svg-waypoint-handle");
                 if (wpEl) {
                     e.preventDefault();
@@ -5637,8 +6224,10 @@
                 }
             });
 
-            // Inicio de arrastre (Pan o Edición Cartográfica de trazo/estación/polígono)
+            // Inicio de arrastre (Pan o Edición Cartográfica de trazo/estación/polígono/pasillo)
             this.viewport.addEventListener("pointerdown", (e) => {
+                const corrWpEl = e.target.closest(".svg-corridor-waypoint-handle");
+                const corrHitEl = e.target.closest(".corridor-hit-area");
                 const wpEl = e.target.closest(".svg-waypoint-handle");
                 const stEl = e.target.closest(".svg-station-node");
                 const termBadgeEl = e.target.closest(".svg-terminal-badge");
@@ -5693,6 +6282,33 @@
                     e.stopPropagation();
                     const stId = Number(stEl.dataset.stationId);
                     VisualEditorTools.handleStationClickForCorridor(stId);
+                    return;
+                }
+
+                if (NetworkStore.editMode && corrWpEl) {
+                    e.stopPropagation();
+                    const corrId = corrWpEl.dataset.corridorId;
+                    const wpIdx = Number(corrWpEl.dataset.wpIdx);
+                    if (e.button === 2 || e.altKey) {
+                        this.deleteCorridorWaypoint(corrId, wpIdx);
+                        return;
+                    }
+                    const corrObj = NetworkStore.transferCorridorsById.get(corrId);
+                    if (corrObj) {
+                        const s1Id = Number(corrObj.station1_id || corrObj.from_station_id || corrObj.fromStationId);
+                        const s2Id = Number(corrObj.station2_id || corrObj.to_station_id || corrObj.toStationId);
+                        this.dragTarget = {
+                            type: "corridor_waypoint",
+                            corridorId: corrId,
+                            corrObj,
+                            wpIdx,
+                            s1Id,
+                            s2Id,
+                            oldWaypoints: JSON.parse(JSON.stringify(corrObj.waypoints || [])),
+                            moved: false
+                        };
+                        this.viewport.setPointerCapture(e.pointerId);
+                    }
                     return;
                 }
 
@@ -5828,6 +6444,65 @@
                     return;
                 }
 
+                // Clic y arrastre sobre un pasillo de correspondencia para moldear vértice con snap
+                if (NetworkStore.editMode && !VisualEditorTools.activeTool && corrHitEl && e.button === 0) {
+                    const corrWrap = corrHitEl.closest(".svg-transfer-corridor");
+                    const corrId = corrWrap?.dataset.corridorId;
+                    const corrObj = corrId ? NetworkStore.transferCorridorsById.get(corrId) : null;
+                    if (corrObj) {
+                        e.stopPropagation();
+                        const s1Id = Number(corrObj.station1_id || corrObj.from_station_id || corrObj.fromStationId);
+                        const s2Id = Number(corrObj.station2_id || corrObj.to_station_id || corrObj.toStationId);
+                        const st1 = NetworkStore.stationsById.get(s1Id);
+                        const st2 = NetworkStore.stationsById.get(s2Id);
+                        if (st1 && st2) {
+                            const svgPt = this.clientToSvgCoords(e.clientX, e.clientY);
+                            const logicalPt = this.svgToLogicalCoords(svgPt.x, svgPt.y);
+                            if (!Array.isArray(corrObj.waypoints)) corrObj.waypoints = [];
+                            const oldWaypoints = JSON.parse(JSON.stringify(corrObj.waypoints));
+                            if (corrObj.waypoints.length >= 1) {
+                                let closestWpIdx = 0;
+                                let closestDist = Infinity;
+                                corrObj.waypoints.forEach((wp, wIdx) => {
+                                    const d = Math.hypot(wp[0] - logicalPt.x, wp[1] - logicalPt.y);
+                                    if (d < closestDist) {
+                                        closestDist = d;
+                                        closestWpIdx = wIdx;
+                                    }
+                                });
+                                this.dragTarget = {
+                                    type: "corridor_waypoint",
+                                    corridorId: corrId,
+                                    corrObj,
+                                    wpIdx: closestWpIdx,
+                                    s1Id,
+                                    s2Id,
+                                    oldWaypoints,
+                                    moved: true
+                                };
+                                this.viewport.setPointerCapture(e.pointerId);
+                                return;
+                            }
+                            const snappedPt = this.snapWaypoint([st1.x, st1.y], [st2.x, st2.y], [logicalPt.x, logicalPt.y]);
+                            corrObj.waypoints = [snappedPt];
+                            this.renderCorridors();
+                            this.renderEditHandles();
+                            this.dragTarget = {
+                                type: "corridor_waypoint",
+                                corridorId: corrId,
+                                corrObj,
+                                wpIdx: 0,
+                                s1Id,
+                                s2Id,
+                                oldWaypoints,
+                                moved: true
+                            };
+                            this.viewport.setPointerCapture(e.pointerId);
+                        }
+                    }
+                    return;
+                }
+
                 if (termBadgeEl) {
                     const stId = Number(termBadgeEl.dataset.stationId);
                     ControlCenterUI.selectStation(stId);
@@ -5873,7 +6548,10 @@
                     statusEl.textContent = `Lienzo: X ${Math.round(svgPt.x)} · Y ${Math.round(svgPt.y)} (54 u/km) | Geo: ${lat}° N, ${lng}° O`;
                 }
 
-                if (VisualEditorTools.activeTool === "connect_segment" && VisualEditorTools.segmentSourceStationId !== null) {
+                if (
+                    (VisualEditorTools.activeTool === "connect_segment" && VisualEditorTools.segmentSourceStationId !== null) ||
+                    (VisualEditorTools.activeTool === "add_corridor" && VisualEditorTools.corridorSourceStationId !== null)
+                ) {
                     this.renderRubberBand(svgPt);
                 }
 
@@ -5914,6 +6592,17 @@
 
                             const nextPt = this.snapWaypoint(prevAnchor, nextAnchor, [logicalPt.x, logicalPt.y]);
                             stopObj.waypoints[wpIdx] = nextPt;
+                            this.dragTarget.moved = true;
+                            this.scheduleDragRender();
+                        }
+                    } else if (this.dragTarget.type === "corridor_waypoint") {
+                        const { corrObj, wpIdx, s1Id, s2Id } = this.dragTarget;
+                        if (corrObj && Array.isArray(corrObj.waypoints) && corrObj.waypoints[wpIdx]) {
+                            const st1 = NetworkStore.stationsById.get(s1Id);
+                            const st2 = NetworkStore.stationsById.get(s2Id);
+                            const prevAnchor = wpIdx > 0 ? corrObj.waypoints[wpIdx - 1] : (st1 ? [st1.x, st1.y] : null);
+                            const nextAnchor = wpIdx < corrObj.waypoints.length - 1 ? corrObj.waypoints[wpIdx + 1] : (st2 ? [st2.x, st2.y] : null);
+                            corrObj.waypoints[wpIdx] = this.snapWaypoint(prevAnchor, nextAnchor, [logicalPt.x, logicalPt.y]);
                             this.dragTarget.moved = true;
                             this.scheduleDragRender();
                         }
@@ -5985,6 +6674,26 @@
                         }
                         await this.persistSegmentWaypoints(target.stopObj, target.lineCode);
                         showToast(`Trazo de Línea ${target.lineCode} moldeado y guardado`);
+                    } else if (target.type === "corridor_waypoint") {
+                        const { corrObj, corridorId, s1Id, s2Id, moved } = target;
+                        const st1 = NetworkStore.stationsById.get(s1Id);
+                        const st2 = NetworkStore.stationsById.get(s2Id);
+                        if (corrObj && st1 && st2) {
+                            const distPx = this.computePolylineLength([[st1.x, st1.y], ...(corrObj.waypoints || []), [st2.x, st2.y]]);
+                            const distM = Math.max(30, Math.round(distPx * 18.5));
+                            corrObj.distance_m = distM;
+                            corrObj.distance_meters = distM;
+                            corrObj.walking_minutes = Math.max(1, Math.round(distM / 75));
+                        }
+                        this.renderCorridors();
+                        this.renderEditHandles();
+                        if (moved && corrObj) {
+                            await ApiClient.updateTransferCorridor({
+                                corridor_id: corridorId,
+                                waypoints: corrObj.waypoints || []
+                            });
+                            showToast(`Pasillo de correspondencia moldeado y auto-alineado`);
+                        }
                     } else if (target.type === "polygon") {
                         const zone = NetworkStore.cityOutlines.find(z => z.id === target.id);
                         if (zone) {
@@ -6107,23 +6816,26 @@
                     }
                     const gScale = NetworkStore.trackWidthScale || 1.0;
                     const gBase = line.code === "A" ? 9.5 : (line.line_subtype === "alimentadora" ? 6.2 : 7.4);
+                    const hasConstSeg = stops.some(s => s.segment_status === "construction");
                     L.polyline(pts, {
                         color: line.color,
                         weight: gBase * gScale,
-                        opacity: 0.94,
-                        dashArray: line.network_type === "bus_articulado" ? "7, 6" : null
+                        opacity: hasConstSeg ? 0.78 : 0.94,
+                        dashArray: (line.network_type === "bus_articulado" || hasConstSeg) ? "8, 6" : null
                     }).addTo(this.layerGroup);
                 }
             }
 
             for (const st of NetworkStore.stations) {
+                const constSummary = SchematicMapEngine.getStationConstructionSummary(st);
+                const isConstGeo = constSummary.hasAnyConst;
                 const marker = L.circleMarker([st.lat, st.lng], {
                     radius: st.is_transfer ? 6.2 : 4.2,
-                    fillColor: st.is_premium_stop ? "#facc15" : "#ffffff",
-                    color: "#0f172a",
+                    fillColor: isConstGeo ? "#FEF3C7" : (st.is_premium_stop ? "#facc15" : "#ffffff"),
+                    color: isConstGeo ? "#D97706" : "#0f172a",
                     weight: 2.2,
                     fillOpacity: 1
-                }).bindTooltip(`${st.name} (${st.lines.join("/")})`);
+                }).bindTooltip(`${st.name} (${st.lines.join("/")})${constSummary.isWholeStationConst ? " · En Construcción" : (constSummary.hasPartialConst ? ` · En Construcción (${constSummary.constLines.join(", ")})` : "")}`);
                 marker.on("click", () => ControlCenterUI.selectStation(st.id));
                 marker.addTo(this.layerGroup);
 
@@ -6797,17 +7509,21 @@
             };
 
             for (const ln of NetworkStore.lines) {
-                if (ln.operational_status === "suspended") continue;
+                if (ln.operational_status === "suspended" || ln.status === "suspended") continue;
                 const stops = ln.stops || [];
                 for (let i = 0; i < stops.length - 1; i++) {
                     const a = stops[i];
                     const b = stops[i + 1];
-                    if (a.segment_status === "closed_permanent" || b.segment_status === "closed_permanent") continue;
+                    if (
+                        a.segment_status === "closed_permanent" || b.segment_status === "closed_permanent" ||
+                        a.segment_status === "construction" || b.segment_status === "construction"
+                    ) continue;
                     addEdge(a.station_id, b.station_id, ln.code, false);
                     addEdge(b.station_id, a.station_id, ln.code, false);
                 }
             }
             for (const c of (NetworkStore.transferCorridors || [])) {
+                if (c.status === "construction" || c.operational_status === "construction") continue;
                 addEdge(c.from_station_id, c.to_station_id, "CORR", true);
                 addEdge(c.to_station_id, c.from_station_id, "CORR", true);
             }
@@ -7203,6 +7919,10 @@
                             <div class="line-card-top">
                                 <span class="line-card-title">${escapeHtml(ln.name)}</span>
                                 <div class="line-card-actions" style="display:flex; align-items:center; gap:6px;">
+                                    <input type="color" class="line-color-quick-picker"
+                                           data-line-code="${escapeHtml(ln.code)}"
+                                           value="${escapeHtml(normalizeHexColor(ln.color) || "#0052FF")}"
+                                           title="Cambiar color de ${escapeHtml(ln.name)}">
                                     <button type="button" class="line-vis-btn ${isHidden ? 'hidden-state' : ''}"
                                             data-action="toggle-line-vis" data-line-code="${escapeHtml(ln.code)}"
                                             title="${isHidden ? 'Mostrar línea en el plano' : 'Ocultar línea del plano'}">
@@ -7414,11 +8134,15 @@
             contentEl.classList.remove("hidden");
 
             const servedCodes = Array.isArray(st.lines) ? st.lines : [];
+            const constSummary = SchematicMapEngine.getStationConstructionSummary(st);
+            const isStationConst = st.operational_status === "construction";
             const badgesHtml = servedCodes.map(code => {
                 const ln = NetworkStore.linesByCode.get(code);
                 const bg = ln ? ln.color : "#475569";
                 const fg = ln ? ln.text_color : "#ffffff";
-                return `<button type="button" class="line-badge-sm js-isolate-line" data-line-code="${escapeHtml(code)}" style="background:${bg}; color:${fg}; cursor:pointer;">${escapeHtml(code)}</button>`;
+                const lStat = SchematicMapEngine.getStationLineStatus(st, code);
+                const isLConst = lStat === "construction";
+                return `<button type="button" class="line-badge-sm js-isolate-line" data-line-code="${escapeHtml(code)}" style="background:${bg}; color:${fg}; cursor:pointer;${isLConst ? " outline:2px dashed #D97706; outline-offset:1px;" : ""}" title="${isLConst ? "Correspondencia en Construcción" : "Aislar Línea " + escapeHtml(code)}">${escapeHtml(code)}${isLConst ? " 🚧" : ""}</button>`;
             }).join("");
 
             const linesListHtml = servedCodes.length > 0
@@ -7426,15 +8150,23 @@
                     const ln = NetworkStore.linesByCode.get(code);
                     const bg = ln ? ln.color : "#475569";
                     const fg = ln ? ln.text_color : "#ffffff";
+                    const lineStatus = SchematicMapEngine.getStationLineStatus(st, code);
+                    const isLineConst = lineStatus === "construction";
                     return `
-                        <div style="display:flex; align-items:center; justify-content:space-between; padding:4px 8px; background:var(--bg-subtle); border:1px solid var(--border-hairline); border-radius:4px; margin-bottom:4px;">
-                            <div style="display:flex; align-items:center; gap:6px;">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:5px 8px; background:var(--bg-subtle); border:1px solid ${isLineConst ? "rgba(245, 158, 11, 0.5)" : "var(--border-hairline)"}; border-radius:4px; margin-bottom:4px;">
+                            <div style="display:flex; align-items:center; gap:6px; min-width:0; flex:1;">
                                 <span class="line-badge-sm" style="background:${bg}; color:${fg};">${escapeHtml(code)}</span>
-                                <span style="font-size:11px; font-weight:600;">${escapeHtml(ln ? ln.name : `Línea ${code}`)}</span>
+                                <span style="font-size:11px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(ln ? ln.name : `Línea ${code}`)}</span>
+                                ${isLineConst ? `<span class="construction-pill">🚧 En Obra</span>` : ""}
                             </div>
-                            <button type="button" class="btn-secondary btn-xs js-disconnect-line-btn" data-station-id="${st.id}" data-line-code="${escapeHtml(code)}" style="color:#ef4444; padding:2px 7px; font-size:11px;" title="Quitar correspondencia de esta línea">
-                                ✕ Quitar
-                            </button>
+                            <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
+                                <button type="button" class="btn-secondary btn-xs js-toggle-corr-line-construction" data-station-id="${st.id}" data-line-code="${escapeHtml(code)}" style="color:${isLineConst ? "#16A34A" : "#D97706"}; padding:2px 7px; font-size:11px; font-weight:600;" title="${isLineConst ? "Marcar esta correspondencia como operativa" : "Poner esta correspondencia en construcción"}">
+                                    ${isLineConst ? "✓ Activar" : "🚧 Obra"}
+                                </button>
+                                <button type="button" class="btn-secondary btn-xs js-disconnect-line-btn" data-station-id="${st.id}" data-line-code="${escapeHtml(code)}" style="color:#ef4444; padding:2px 7px; font-size:11px;" title="Quitar correspondencia de esta línea">
+                                    ✕ Quitar
+                                </button>
+                            </div>
                         </div>
                     `;
                 }).join("")
@@ -7528,6 +8260,9 @@
                             <button type="button" class="btn-secondary btn-xs js-auto-align-station-btn" data-station-id="${st.id}" style="color:var(--accent-blue); font-weight:600;" title="Alinear estación a 0°, 45° o 90° con sus tramos conectados">
                                 ⚡ Auto-alinear Recto
                             </button>
+                            <button type="button" class="btn-secondary btn-xs js-toggle-station-construction" data-station-id="${st.id}" style="color:${isStationConst ? "#16A34A" : "#D97706"}; font-weight:600;" title="${isStationConst ? "Reactivar estación en operación" : "Poner estación en construcción"}">
+                                ${isStationConst ? "✓ Marcar Operativa" : "🚧 En Construcción"}
+                            </button>
                             ${servedCodes.length >= 10 ? `
                                 <span style="font-size:10px; font-weight:700; color:#b91c1c; background:#fee2e2; padding:3px 6px; border-radius:4px;">
                                     Máx. 10 correspondencias
@@ -7560,18 +8295,30 @@
                             <div style="margin-top:10px;">
                                 <span class="section-eyebrow">PASILLOS DE CORRESPONDENCIA PEATONAL (${corridors.length})</span>
                                 ${corridors.map(c => {
-                                    const otherId = (c.from_station_id === st.id) ? c.to_station_id : c.from_station_id;
+                                    const s1Id = Number(c.station1_id || c.from_station_id || c.fromStationId);
+                                    const s2Id = Number(c.station2_id || c.to_station_id || c.toStationId);
+                                    const otherId = (s1Id === st.id) ? s2Id : s1Id;
                                     const otherSt = NetworkStore.stationsById.get(otherId);
                                     const otherName = otherSt ? otherSt.name : `Estación #${otherId}`;
+                                    const isCorrConst = c.status === "construction" || c.operational_status === "construction";
                                     return `
-                                        <div class="corridor-item" style="display:flex; align-items:center; justify-content:space-between; padding:5px 8px; background:var(--bg-subtle); border:1px solid var(--border-hairline); border-radius:4px; margin-bottom:4px;">
-                                            <div style="display:flex; align-items:center; gap:6px;">
-                                                <span style="font-size:12px;">🚶</span>
+                                        <div class="corridor-item" style="display:flex; align-items:center; justify-content:space-between; gap:6px; padding:5px 8px; background:var(--bg-subtle); border:1px solid ${isCorrConst ? "rgba(245, 158, 11, 0.5)" : "var(--border-hairline)"}; border-radius:4px; margin-bottom:4px;">
+                                            <div style="display:flex; align-items:center; gap:6px; min-width:0; flex:1; flex-wrap:wrap;">
+                                                <span style="font-size:12px;">${isCorrConst ? "🚧" : "🚶"}</span>
                                                 <span style="font-size:11px; font-weight:600;">⇄ ${escapeHtml(otherName)} (${c.distance_meters || 120}m · ~${c.walking_minutes || 2}min)</span>
+                                                ${isCorrConst ? `<span class="construction-pill">En Obra</span>` : ""}
                                             </div>
-                                            <button type="button" class="btn-secondary btn-xs js-delete-corridor-btn" data-corridor-id="${c.id}" style="color:#ef4444; padding:2px 7px; font-size:11px;" title="Eliminar pasillo">
-                                                ✕ Quitar
-                                            </button>
+                                            <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
+                                                <button type="button" class="btn-secondary btn-xs js-snap-corridor-btn" data-corridor-id="${escapeHtml(c.id)}" style="color:var(--accent-blue); padding:2px 6px; font-size:11px;" title="Auto-alinear pasillo a 0° / 45° / 90°">
+                                                    ⚡
+                                                </button>
+                                                <button type="button" class="btn-secondary btn-xs js-toggle-corridor-construction-btn" data-corridor-id="${escapeHtml(c.id)}" style="color:${isCorrConst ? "#16A34A" : "#D97706"}; padding:2px 6px; font-size:11px;" title="${isCorrConst ? "Marcar pasillo operativo" : "Poner pasillo en construcción"}">
+                                                    ${isCorrConst ? "✓" : "🚧"}
+                                                </button>
+                                                <button type="button" class="btn-secondary btn-xs js-delete-corridor-btn" data-corridor-id="${escapeHtml(c.id)}" style="color:#ef4444; padding:2px 7px; font-size:11px;" title="Eliminar pasillo">
+                                                    ✕ Quitar
+                                                </button>
+                                            </div>
                                         </div>
                                     `;
                                 }).join("")}
@@ -7915,8 +8662,12 @@
                 modalCorrLineSel.value = String(ln.code);
             }
             document.getElementById("editLineName").value = ln.name;
-            document.getElementById("editLineColor").value = ln.color;
-            document.getElementById("editLineColorPicker").value = ln.color;
+            const normCol = normalizeHexColor(ln.color) || "#0052FF";
+            document.getElementById("editLineColor").value = normCol;
+            document.getElementById("editLineColorPicker").value = normCol;
+            const edToolbarColor = document.getElementById("edActiveLineColorPicker");
+            if (edToolbarColor) edToolbarColor.value = normCol;
+            this.renderLineColorSwatches(normCol);
             document.getElementById("editLineRoute").value = ln.route_title;
             document.getElementById("editLineNetworkType").value = ln.network_type;
             document.getElementById("editLineStatus").value = ln.status;
@@ -8190,6 +8941,235 @@
             if (tagsBox) {
                 tagsBox.innerHTML = this.renderTagSelectorButtons(st.icon_tags, "js-editor-toggle-tag");
             }
+            this.renderStationLineStatusesEditor(st);
+        },
+
+        renderLineColorSwatches(activeColor = "") {
+            const container = document.getElementById("editLineColorSwatches");
+            if (!container) return;
+            const normActive = normalizeHexColor(activeColor);
+            container.innerHTML = LINE_COLOR_PRESETS.map(hex => {
+                const isActive = normActive === hex;
+                return `<button type="button" class="line-color-swatch-btn ${isActive ? "active" : ""}" data-color="${hex}" style="background:${hex};" title="Aplicar color ${hex}"></button>`;
+            }).join("");
+        },
+
+        renderStationLineStatusesEditor(st) {
+            const wrap = document.getElementById("editStationLineStatusesWrap");
+            const group = document.getElementById("editStationLineStatusesGroup");
+            if (!wrap || !group) return;
+            const lines = Array.isArray(st?.lines) ? st.lines : [];
+            if (lines.length === 0) {
+                wrap.classList.add("hidden");
+                group.innerHTML = "";
+                return;
+            }
+            wrap.classList.remove("hidden");
+            group.innerHTML = lines.map(code => {
+                const ln = NetworkStore.linesByCode.get(code);
+                const bg = ln ? ln.color : "#475569";
+                const fg = ln ? ln.text_color : "#FFFFFF";
+                const curStatus = SchematicMapEngine.getStationLineStatus(st, code);
+                return `
+                    <div class="line-status-editor-row">
+                        <div style="display:flex; align-items:center; gap:6px; min-width:0;">
+                            <span class="line-badge-sm" style="background:${bg}; color:${fg};">${escapeHtml(code)}</span>
+                            <span style="font-size:11.5px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(ln ? ln.name : `Línea ${code}`)}</span>
+                        </div>
+                        <select class="form-control js-edit-line-status-select" data-line-code="${escapeHtml(code)}">
+                            <option value="operational" ${curStatus === "operational" ? "selected" : ""}>En Operación</option>
+                            <option value="construction" ${curStatus === "construction" ? "selected" : ""}>En Construcción</option>
+                            <option value="closed_permanent" ${curStatus === "closed_permanent" ? "selected" : ""}>Cerrada Permanentemente</option>
+                            <option value="expansion_planned" ${curStatus === "expansion_planned" ? "selected" : ""}>Ampliación Pendiente</option>
+                        </select>
+                    </div>
+                `;
+            }).join("");
+        },
+
+        async updateLineColor(lineCode, rawHex, options = {}) {
+            const { persist = true, silentToast = false } = options;
+            const hex = normalizeHexColor(rawHex);
+            if (!lineCode || !hex) return false;
+            const ln = NetworkStore.linesByCode.get(String(lineCode));
+            if (!ln) return false;
+            const textColor = getBadgeTextColor(hex, "#FFFFFF");
+
+            ln.color = hex;
+            ln.text_color = textColor;
+            ln.is_custom_modified = true;
+
+            for (const tr of TrainSimulationEngine.trains) {
+                if (tr.lineCode === ln.code) {
+                    tr.color = hex;
+                    tr.textColor = textColor;
+                }
+            }
+            SchematicMapEngine.buildTrainNodes();
+
+            const curEditLine = document.getElementById("editLineSelect")?.value;
+            if (curEditLine === ln.code) {
+                const edColor = document.getElementById("editLineColor");
+                const edPicker = document.getElementById("editLineColorPicker");
+                if (edColor && edColor.value.toUpperCase() !== hex) edColor.value = hex;
+                if (edPicker && edPicker.value.toUpperCase() !== hex) edPicker.value = hex;
+                this.renderLineColorSwatches(hex);
+            }
+            if (VisualEditorTools.getActiveLineCode() === ln.code) {
+                const dot = document.getElementById("activeLineBadgeDot");
+                if (dot) dot.style.background = hex;
+                const toolbarPicker = document.getElementById("edActiveLineColorPicker");
+                if (toolbarPicker && toolbarPicker.value.toUpperCase() !== hex) toolbarPicker.value = hex;
+            }
+
+            this.renderLinesDirectory();
+            this.renderMetricsTab();
+            this.renderLineRouteEditor();
+            SchematicMapEngine.renderTracksAndStations();
+            SchematicMapEngine.renderEditHandles();
+            if (NetworkStore.viewMode === "geo") GeoMapEngine.renderGeoNetwork();
+            if (NetworkStore.selectedStationId) {
+                const selSt = NetworkStore.stationsById.get(NetworkStore.selectedStationId);
+                if (selSt && Array.isArray(selSt.lines) && selSt.lines.includes(ln.code)) {
+                    this.selectStation(selSt.id);
+                }
+            }
+
+            if (!persist) return true;
+
+            this.setAutoSaveIndicator("editLineAutoSaveStatus", "saving", "Guardando...");
+            const res = await ApiClient.post(`/api/lines/${encodeURIComponent(ln.code)}/update/`, {
+                color: hex,
+                text_color: textColor
+            });
+            if (!res.ok) {
+                this.setAutoSaveIndicator("editLineAutoSaveStatus", "error", "Error");
+                showToast(res.error || `No se pudo guardar el color de Línea ${ln.code}`);
+                return false;
+            }
+            this.setAutoSaveIndicator("editLineAutoSaveStatus", "saved", "✓ Guardado");
+            if (!silentToast) {
+                const msgMode = res.server ? "" : " (guardado localmente)";
+                showToast(`🎨 Color de ${ln.name} actualizado a ${hex}${msgMode}`);
+            }
+            return true;
+        },
+
+        async toggleStationConstruction(stationId) {
+            const stId = Number(stationId);
+            const st = NetworkStore.stationsById.get(stId);
+            if (!st) return;
+            const nextStatus = st.operational_status === "construction" ? "operational" : "construction";
+            const res = await ApiClient.post(`/api/stations/${stId}/update/`, {
+                operational_status: nextStatus
+            });
+            if (!res.ok) {
+                showToast(res.error || "No se pudo cambiar el estado de la estación");
+                return;
+            }
+            await refreshNetworkDataAndRender(true);
+            this.selectStation(stId);
+            this.loadStationIntoEditor(stId);
+            const msgMode = res.server ? "" : " (guardado localmente)";
+            showToast(`${nextStatus === "construction" ? "🚧 Estación puesta en construcción" : "✓ Estación reactivada en operación"}: ${st.name}${msgMode}`);
+        },
+
+        async toggleStationLineConstruction(stationId, lineCode) {
+            const stId = Number(stationId);
+            const st = NetworkStore.stationsById.get(stId);
+            if (!st || !lineCode) return;
+            const curStatus = SchematicMapEngine.getStationLineStatus(st, lineCode);
+            const nextStatus = curStatus === "construction" ? "operational" : "construction";
+            const nextLineStatuses = { ...(st.line_statuses || {}), [lineCode]: nextStatus };
+
+            const res = await ApiClient.post(`/api/stations/${stId}/update/`, {
+                target_line_code: lineCode,
+                correspondence_status: nextStatus,
+                line_statuses: nextLineStatuses
+            });
+            if (!res.ok) {
+                showToast(res.error || `No se pudo actualizar la correspondencia en Línea ${lineCode}`);
+                return;
+            }
+            await refreshNetworkDataAndRender(true);
+            this.selectStation(stId);
+            this.loadStationIntoEditor(stId);
+            this.populateCorrespondenceSubtab();
+            const msgMode = res.server ? "" : " (guardado localmente)";
+            showToast(`${nextStatus === "construction" ? "🚧 Correspondencia en construcción" : "✓ Correspondencia operativa"}: ${st.name} (Línea ${lineCode})${msgMode}`);
+        },
+
+        async toggleCorridorConstruction(corridorId) {
+            const corr = NetworkStore.transferCorridorsById.get(corridorId);
+            if (!corr) return;
+            const nextStatus = corr.status === "construction" ? "operational" : "construction";
+            const res = await ApiClient.updateTransferCorridor({
+                corridor_id: corridorId,
+                status: nextStatus
+            });
+            if (!res.ok) {
+                showToast(res.error || "No se pudo cambiar el estado del pasillo");
+                return;
+            }
+            corr.status = nextStatus;
+            SchematicMapEngine.renderCorridors();
+            SchematicMapEngine.renderEditHandles();
+            if (NetworkStore.selectedStationId) {
+                this.selectStation(NetworkStore.selectedStationId);
+            }
+            const msgMode = res.server ? "" : " (guardado localmente)";
+            showToast(`${nextStatus === "construction" ? "🚧 Pasillo puesto en construcción" : "✓ Pasillo marcado como operativo"}${msgMode}`);
+        },
+
+        async autoAlignCorridor(corridorId, mode = "octilinear") {
+            const corr = NetworkStore.transferCorridorsById.get(corridorId);
+            if (!corr) return;
+            const res = await ApiClient.updateTransferCorridor({
+                corridor_id: corridorId,
+                snap: true,
+                snap_mode: mode
+            });
+            if (!res.ok) {
+                showToast(res.error || "No se pudo auto-alinear el pasillo");
+                return;
+            }
+            const updated = res.data?.corridor || res.corridor;
+            if (updated) {
+                NetworkStore.addTransferCorridor(updated);
+            }
+            SchematicMapEngine.renderCorridors();
+            SchematicMapEngine.renderEditHandles();
+            if (NetworkStore.selectedStationId) {
+                this.selectStation(NetworkStore.selectedStationId);
+            }
+            const modeLbl = mode === "orthogonal" ? "90° / 180°" : "0° / 45° / 90°";
+            showToast(`⚡ Pasillo auto-alineado (${modeLbl})`);
+        },
+
+        async autoAlignAllCorridors(mode = "octilinear") {
+            if (!NetworkStore.transferCorridors || NetworkStore.transferCorridors.length === 0) {
+                showToast("No hay pasillos de correspondencia para alinear");
+                return;
+            }
+            const res = await ApiClient.updateTransferCorridor({
+                align_all: true,
+                snap_mode: mode
+            });
+            if (!res.ok) {
+                showToast(res.error || "No se pudieron alinear los pasillos");
+                return;
+            }
+            const list = res.data?.transfer_corridors || res.transfer_corridors;
+            if (Array.isArray(list)) {
+                for (const c of list) NetworkStore.addTransferCorridor(c);
+            }
+            SchematicMapEngine.renderCorridors();
+            SchematicMapEngine.renderEditHandles();
+            if (NetworkStore.selectedStationId) {
+                this.selectStation(NetworkStore.selectedStationId);
+            }
+            const count = res.data?.updated_count ?? res.updated_count ?? NetworkStore.transferCorridors.length;
+            showToast(`⚡ ${count} pasillo(s) auto-alineado(s) a 0° / 45° / 90°`);
         },
 
         loadCityIntoEditor(outlineId) {
@@ -8593,8 +9573,13 @@
                 });
             });
 
-            // Clic en tarjeta de línea en el directorio izquierdo
-            document.getElementById("linesDirectoryList")?.addEventListener("click", (e) => {
+            // Clic y selector de color en tarjeta de línea en el directorio izquierdo
+            const linesDirList = document.getElementById("linesDirectoryList");
+            linesDirList?.addEventListener("click", (e) => {
+                if (e.target.closest(".line-color-quick-picker")) {
+                    e.stopPropagation();
+                    return;
+                }
                 const visBtn = e.target.closest(".line-vis-btn");
                 if (visBtn) {
                     e.stopPropagation();
@@ -8622,6 +9607,20 @@
                 this.renderLinesDirectory();
                 SchematicMapEngine.renderTracksAndStations();
                 if (NetworkStore.viewMode === "geo") GeoMapEngine.renderGeoNetwork();
+            });
+
+            linesDirList?.addEventListener("input", (e) => {
+                const picker = e.target.closest(".line-color-quick-picker");
+                if (!picker) return;
+                e.stopPropagation();
+                this.updateLineColor(picker.dataset.lineCode, picker.value, { persist: false });
+            });
+
+            linesDirList?.addEventListener("change", async (e) => {
+                const picker = e.target.closest(".line-color-quick-picker");
+                if (!picker) return;
+                e.stopPropagation();
+                await this.updateLineColor(picker.dataset.lineCode, picker.value, { persist: true });
             });
 
             const clearIsolation = () => {
@@ -8741,11 +9740,41 @@
                         await ApiClient.deleteTransferCorridor(corrId);
                         NetworkStore.removeTransferCorridor(corrId);
                         SchematicMapEngine.renderCorridors();
+                        SchematicMapEngine.renderEditHandles();
                         if (NetworkStore.selectedStationId) {
                             this.selectStation(NetworkStore.selectedStationId);
                         }
                         showToast("Pasillo de correspondencia eliminado");
                     }
+                    return;
+                }
+
+                const toggleStConstBtn = e.target.closest(".js-toggle-station-construction");
+                if (toggleStConstBtn) {
+                    const stId = Number(toggleStConstBtn.dataset.stationId);
+                    if (stId) await this.toggleStationConstruction(stId);
+                    return;
+                }
+
+                const toggleCorrLineConstBtn = e.target.closest(".js-toggle-corr-line-construction");
+                if (toggleCorrLineConstBtn) {
+                    const stId = Number(toggleCorrLineConstBtn.dataset.stationId);
+                    const lCode = toggleCorrLineConstBtn.dataset.lineCode;
+                    if (stId && lCode) await this.toggleStationLineConstruction(stId, lCode);
+                    return;
+                }
+
+                const snapCorrBtn = e.target.closest(".js-snap-corridor-btn");
+                if (snapCorrBtn) {
+                    const corrId = snapCorrBtn.dataset.corridorId;
+                    if (corrId) await this.autoAlignCorridor(corrId, "octilinear");
+                    return;
+                }
+
+                const toggleCorrConstBtn = e.target.closest(".js-toggle-corridor-construction-btn");
+                if (toggleCorrConstBtn) {
+                    const corrId = toggleCorrConstBtn.dataset.corridorId;
+                    if (corrId) await this.toggleCorridorConstruction(corrId);
                     return;
                 }
 
@@ -9214,7 +10243,46 @@
                 SchematicMapEngine.renderTracksAndStations();
             });
             document.getElementById("editLineColorPicker")?.addEventListener("input", (e) => {
-                document.getElementById("editLineColor").value = e.target.value;
+                const code = document.getElementById("editLineSelect")?.value;
+                document.getElementById("editLineColor").value = e.target.value.toUpperCase();
+                if (code) this.updateLineColor(code, e.target.value, { persist: false });
+            });
+            document.getElementById("editLineColorPicker")?.addEventListener("change", async (e) => {
+                const code = document.getElementById("editLineSelect")?.value;
+                if (code) await this.updateLineColor(code, e.target.value, { persist: true });
+            });
+            document.getElementById("editLineColor")?.addEventListener("input", (e) => {
+                const hex = normalizeHexColor(e.target.value);
+                const code = document.getElementById("editLineSelect")?.value;
+                if (hex && code) {
+                    document.getElementById("editLineColorPicker").value = hex;
+                    this.updateLineColor(code, hex, { persist: false });
+                }
+            });
+            document.getElementById("editLineColor")?.addEventListener("change", async (e) => {
+                const hex = normalizeHexColor(e.target.value);
+                const code = document.getElementById("editLineSelect")?.value;
+                if (hex && code) {
+                    await this.updateLineColor(code, hex, { persist: true });
+                } else if (!hex) {
+                    showToast("Color hexadecimal inválido. Usa formato #RRGGBB.");
+                }
+            });
+            document.getElementById("editLineColorSwatches")?.addEventListener("click", async (e) => {
+                const btn = e.target.closest(".line-color-swatch-btn");
+                if (!btn) return;
+                const code = document.getElementById("editLineSelect")?.value;
+                if (code && btn.dataset.color) {
+                    await this.updateLineColor(code, btn.dataset.color, { persist: true });
+                }
+            });
+            document.getElementById("edActiveLineColorPicker")?.addEventListener("input", (e) => {
+                const code = VisualEditorTools.getActiveLineCode();
+                if (code) this.updateLineColor(code, e.target.value, { persist: false });
+            });
+            document.getElementById("edActiveLineColorPicker")?.addEventListener("change", async (e) => {
+                const code = VisualEditorTools.getActiveLineCode();
+                if (code) await this.updateLineColor(code, e.target.value, { persist: true });
             });
 
             document.getElementById("editCitySelect")?.addEventListener("change", (e) => {
@@ -9581,6 +10649,13 @@
                     currentLines = [];
                 }
 
+                const lineStatusesPayload = {};
+                document.querySelectorAll("#editStationLineStatusesGroup .js-edit-line-status-select").forEach(sel => {
+                    if (sel.dataset.lineCode && sel.value) {
+                        lineStatusesPayload[sel.dataset.lineCode] = sel.value;
+                    }
+                });
+
                 const payload = {
                     name: document.getElementById("editStationName").value,
                     infrastructure_type: document.getElementById("editStationInfra").value,
@@ -9599,16 +10674,26 @@
                     custom_color: customColorVal,
                     is_transfer: currentLines.length > 1
                 };
+                if (Object.keys(lineStatusesPayload).length > 0) {
+                    payload.line_statuses = lineStatusesPayload;
+                }
                 const res = await ApiClient.post(`/api/stations/${stId}/update/`, payload);
                 if (!res.ok) {
                     showToast(res.error || "Error al actualizar la estación");
                     return;
                 }
-                await refreshNetworkDataAndRender(false);
+                await refreshNetworkDataAndRender(true);
                 this.selectStation(Number(stId));
                 this.loadStationIntoEditor(Number(stId));
                 const msgMode = res.server ? "" : " (guardado localmente)";
-                showToast(`✓ Estación, terminales y tags actualizados en la cartografía${msgMode}`);
+                showToast(`✓ Estación, correspondencias y estado actualizados${msgMode}`);
+            });
+
+            document.getElementById("editStationStatus")?.addEventListener("change", (e) => {
+                const selects = Array.from(document.querySelectorAll("#editStationLineStatusesGroup .js-edit-line-status-select"));
+                if (selects.length === 1) {
+                    selects[0].value = e.target.value;
+                }
             });
 
             // Botón Auto-alinear Recto en Formulario de Estación
@@ -9669,8 +10754,24 @@
                 VisualEditorTools.cancel();
             });
 
-            // Clic en capa de pasillos de correspondencia para eliminar o inspeccionar
+            // Clic en capa de pasillos de correspondencia para alinear, poner en obra, eliminar o inspeccionar
             document.getElementById("svgLayerCorridors")?.addEventListener("click", async (e) => {
+                const snapBtn = e.target.closest(".corridor-snap-btn");
+                if (snapBtn) {
+                    e.stopPropagation();
+                    const corrId = snapBtn.dataset.corridorId;
+                    if (corrId) await this.autoAlignCorridor(corrId, "octilinear");
+                    return;
+                }
+
+                const constBtn = e.target.closest(".corridor-const-btn");
+                if (constBtn) {
+                    e.stopPropagation();
+                    const corrId = constBtn.dataset.corridorId;
+                    if (corrId) await this.toggleCorridorConstruction(corrId);
+                    return;
+                }
+
                 const delBtn = e.target.closest(".corridor-delete-btn");
                 if (delBtn) {
                     e.stopPropagation();
@@ -9679,6 +10780,7 @@
                         await ApiClient.deleteTransferCorridor(corrId);
                         NetworkStore.removeTransferCorridor(corrId);
                         SchematicMapEngine.renderCorridors();
+                        SchematicMapEngine.renderEditHandles();
                         showToast("Pasillo de correspondencia eliminado");
                     }
                     return;
@@ -9692,7 +10794,8 @@
                     if (corr) {
                         const s1Id = Number(corr.station1_id || corr.from_station_id);
                         if (s1Id) ControlCenterUI.selectStation(s1Id);
-                        showToast(`🚶 Pasillo de correspondencia: ${corr.station1_name || 'Estación'} ⇄ ${corr.station2_name || 'Estación'} (${corr.distance_meters || 120}m · ~${corr.walking_minutes || 2} min)`);
+                        const isConst = corr.status === "construction";
+                        showToast(`${isConst ? "🚧 Pasillo en construcción" : "🚶 Pasillo de correspondencia"}: ${corr.station1_name || 'Estación'} ⇄ ${corr.station2_name || 'Estación'} (${corr.distance_meters || 120}m · ~${corr.walking_minutes || 2} min)`);
                     }
                 }
             });
@@ -9702,6 +10805,11 @@
                 const lineCode = VisualEditorTools.getActiveLineCode();
                 await this.straightenLineTracks(lineCode);
                 showToast(`✓ Trazos de Línea ${lineCode} enderezados y alineados a 45°/90°`);
+            });
+
+            // Botón Auto-alinear Pasillos de Correspondencia (Snap 0°/45°/90°)
+            document.getElementById("btnAutoAlignCorridors")?.addEventListener("click", async () => {
+                await this.autoAlignAllCorridors("octilinear");
             });
 
             // Deshacer y Rehacer
@@ -10230,9 +11338,10 @@
                                 const ln = NetworkStore.linesByCode.get(c);
                                 const bg = ln ? ln.color : "#475569";
                                 const fg = getBadgeTextColor(bg, "#FFFFFF");
+                                const isConst = SchematicMapEngine.getStationLineStatus(s, c) === "construction";
                                 return `
-                                    <span class="corr-line-badge" style="background:${bg}; color:${fg}; display:inline-flex; align-items:center; gap:4px; padding:2px 6px; border-radius:4px; margin-right:4px;">
-                                        ${escapeHtml(c)}
+                                    <span class="corr-line-badge" style="background:${bg}; color:${fg}; display:inline-flex; align-items:center; gap:4px; padding:2px 6px; border-radius:4px; margin-right:4px;${isConst ? " outline:2px dashed #D97706;" : ""}" title="${isConst ? "En Construcción" : "Operativa"}">
+                                        ${escapeHtml(c)}${isConst ? " 🚧" : ""}
                                         <button type="button" class="js-remove-corr-btn" data-station-id="${s.id}" data-line-code="${escapeHtml(c)}" title="Desconectar Línea ${escapeHtml(c)}" style="background:none; border:none; color:inherit; cursor:pointer; font-weight:bold; font-size:11px; padding:0; line-height:1; opacity:0.85;">×</button>
                                     </span>
                                 `;

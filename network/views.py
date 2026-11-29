@@ -9,6 +9,7 @@ from datetime import timedelta
 import json
 import math
 import random
+import re
 import time
 import urllib.request
 import uuid
@@ -27,6 +28,104 @@ ALLOWED_ICON_TAGS = {
     "zona_cultural",
     "escuela",
 }
+
+VALID_STATION_STATUSES = {
+    "operational",
+    "construction",
+    "closed_permanent",
+    "expansion_planned",
+}
+
+VALID_CORRIDOR_STATUSES = {
+    "operational",
+    "construction",
+}
+
+
+def _normalize_hex_color(raw_color):
+    """Valida y normaliza un color hexadecimal a formato #RRGGBB en mayúsculas, o None si es inválido."""
+    if raw_color is None:
+        return None
+    s = str(raw_color).strip()
+    if not s:
+        return None
+    if not s.startswith("#"):
+        s = f"#{s}"
+    if re.fullmatch(r"#[0-9a-fA-F]{3}", s):
+        s = "#" + "".join(ch * 2 for ch in s[1:])
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", s):
+        return None
+    return s.upper()
+
+
+def _contrast_text_color(hex_color):
+    """Calcula el color de texto (#0F172A o #FFFFFF) con mejor contraste sobre el fondo hexadecimal."""
+    norm = _normalize_hex_color(hex_color)
+    if not norm:
+        return "#FFFFFF"
+    r = int(norm[1:3], 16)
+    g = int(norm[3:5], 16)
+    b = int(norm[5:7], 16)
+    luminance = 0.299 * r + 0.587 * g + 0.114 * b
+    return "#0F172A" if luminance > 165 else "#FFFFFF"
+
+
+def compute_corridor_snapped_waypoints(p1, p2, mode="octilinear"):
+    """
+    Calcula los vértices intermedios para autoalinear un pasillo de correspondencia entre p1 y p2
+    en ángulos rectos/diagonales exactos (0°/45°/90° en 'octilinear', o 90°/180° en 'orthogonal').
+    """
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    dx = x2 - x1
+    dy = y2 - y1
+    adx = abs(dx)
+    ady = abs(dy)
+    norm_mode = str(mode or "octilinear").strip().lower()
+
+    if ady < 1.0 or adx < 1.0:
+        return []
+    if norm_mode != "orthogonal" and abs(adx - ady) < 1.0:
+        return []
+
+    sx = 1.0 if dx >= 0 else -1.0
+    sy = 1.0 if dy >= 0 else -1.0
+
+    if norm_mode == "orthogonal":
+        if adx >= ady:
+            return [[round(x2, 1), round(y1, 1)]]
+        return [[round(x1, 1), round(y2, 1)]]
+
+    if adx >= ady:
+        return [[round(x2 - sx * ady, 1), round(y1, 1)]]
+    return [[round(x1, 1), round(y2 - sy * adx, 1)]]
+
+
+def _polyline_length_px(pts):
+    """Suma las longitudes euclidianas consecutivas de una polilínea."""
+    if not pts or len(pts) < 2:
+        return 0.0
+    total = 0.0
+    for i in range(len(pts) - 1):
+        total += math.hypot(float(pts[i + 1][0]) - float(pts[i][0]), float(pts[i + 1][1]) - float(pts[i][1]))
+    return total
+
+
+def _sanitize_corridor_waypoints(raw_wps):
+    """Normaliza una lista de waypoints [[x, y], ...] redondeados a 1 decimal."""
+    clean = []
+    if not isinstance(raw_wps, list):
+        return clean
+    for pt in raw_wps:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            try:
+                x_val = round(float(pt[0]), 1)
+                y_val = round(float(pt[1]), 1)
+                if not math.isnan(x_val) and not math.isnan(y_val):
+                    clean.append([x_val, y_val])
+            except (ValueError, TypeError):
+                continue
+    return clean
 
 from .models import CityOutline, TransitLine, Station, LineStation, OperationalAlert, UserNetworkEditLayer
 from .ridership import calculate_line_ridership, get_network_ridership_summary
@@ -113,15 +212,19 @@ def api_network_data(request):
     ridership_summary = get_network_ridership_summary(lines_qs)
     stations_qs = Station.objects.all()
 
-    # Mapear qué líneas sirven a cada estación física
+    # Mapear qué líneas sirven a cada estación física y el estado de segmento por línea
     station_served_lines = {}
+    station_line_statuses = {}
     for ls in LineStation.objects.select_related("line").all():
         sid = ls.station_id
         if sid not in station_served_lines:
             station_served_lines[sid] = []
+        if sid not in station_line_statuses:
+            station_line_statuses[sid] = {}
         code = ls.line.code
         if code not in station_served_lines[sid]:
             station_served_lines[sid].append(code)
+        station_line_statuses[sid][code] = ls.segment_status
 
     stations_dict = {}
     for s in stations_qs:
@@ -153,6 +256,7 @@ def api_network_data(request):
             "icon_tags": [t for t in (s.icon_tags or []) if t in ALLOWED_ICON_TAGS],
             "terminal_lines": s.terminal_lines if isinstance(s.terminal_lines, list) else [],
             "lines": station_served_lines.get(s.id, []),
+            "line_statuses": station_line_statuses.get(s.id, {}),
             "custom_color": s.custom_color or "",
             "is_user_created": s.is_user_created,
             "is_custom_modified": s.is_custom_modified,
@@ -305,7 +409,10 @@ def api_network_data(request):
         for a in alerts_qs
     ]
 
-    transfer_corridors_list = get_cached_transfer_corridors()
+    transfer_corridors_list = [
+        {**c, "status": c.get("status") or "operational"}
+        for c in get_cached_transfer_corridors()
+    ]
 
     return JsonResponse(
         {
@@ -350,6 +457,14 @@ def api_update_line(request, line_code):
         if not clean_name:
             return JsonResponse({"error": "El nombre de la línea no puede quedar vacío."}, status=400)
         payload["name"] = clean_name
+
+    if "color" in payload and payload["color"] is not None:
+        norm_color = _normalize_hex_color(payload["color"])
+        if not norm_color:
+            return JsonResponse({"error": "Color hexadecimal inválido. Usa formato #RRGGBB."}, status=400)
+        payload["color"] = norm_color
+        if not payload.get("text_color"):
+            payload["text_color"] = _contrast_text_color(norm_color)
 
     editable_str = [
         "name", "route_title", "direction_axis", "network_type", "line_subtype",
@@ -413,6 +528,7 @@ def api_update_line(request, line_code):
             "name": line.name,
             "route_title": line.route_title,
             "color": line.color,
+            "text_color": line.text_color,
             "network_type": line.network_type,
             "status": line.status,
             "custom_geometry": line.custom_geometry,
@@ -457,8 +573,35 @@ def api_update_station(request, station_id):
 
     if "infrastructure_type" in payload and payload["infrastructure_type"]:
         station.infrastructure_type = str(payload["infrastructure_type"])
+    prev_operational_status = station.operational_status
     if "operational_status" in payload and payload["operational_status"]:
-        station.operational_status = str(payload["operational_status"])
+        op_st = str(payload["operational_status"]).strip()
+        if op_st not in VALID_STATION_STATUSES:
+            return JsonResponse({"error": f"Estado operativo inválido: {op_st}"}, status=400)
+        station.operational_status = op_st
+    status_actually_changed = (
+        "operational_status" in payload
+        and bool(payload["operational_status"])
+        and station.operational_status != prev_operational_status
+    )
+
+    per_line_updates = {}
+    if isinstance(payload.get("line_statuses"), dict):
+        for l_code, l_st in payload["line_statuses"].items():
+            clean_lc = str(l_code or "").strip()
+            clean_st = str(l_st or "").strip()
+            if not clean_lc:
+                continue
+            if clean_st not in VALID_STATION_STATUSES:
+                return JsonResponse({"error": f"Estado de correspondencia inválido para Línea {clean_lc}: {clean_st}"}, status=400)
+            per_line_updates[clean_lc] = clean_st
+    if payload.get("target_line_code") and (payload.get("correspondence_status") or payload.get("segment_status")):
+        clean_lc = str(payload.get("target_line_code") or "").strip()
+        clean_st = str(payload.get("correspondence_status") or payload.get("segment_status") or "").strip()
+        if clean_st not in VALID_STATION_STATUSES:
+            return JsonResponse({"error": f"Estado de correspondencia inválido: {clean_st}"}, status=400)
+        if clean_lc:
+            per_line_updates[clean_lc] = clean_st
     if "depth_meters" in payload and payload["depth_meters"] is not None:
         station.depth_meters = float(payload["depth_meters"])
     if "platform_type" in payload and payload["platform_type"]:
@@ -545,12 +688,44 @@ def api_update_station(request, station_id):
     sync_fields = {}
     if "infrastructure_type" in payload:
         sync_fields["segment_infrastructure"] = station.infrastructure_type
-    if "operational_status" in payload:
+    if "operational_status" in payload and not per_line_updates and not payload.get("station_only"):
         sync_fields["segment_status"] = station.operational_status
     if "depth_meters" in payload:
         sync_fields["depth_meters"] = station.depth_meters
     if sync_fields:
         LineStation.objects.filter(station=station).update(**sync_fields)
+
+    affected_line_ids = set()
+    if status_actually_changed and not per_line_updates and not payload.get("station_only"):
+        affected_line_ids.update(
+            LineStation.objects.filter(station=station).values_list("line_id", flat=True)
+        )
+
+    if per_line_updates:
+        for l_code, st_val in per_line_updates.items():
+            ln_obj = TransitLine.objects.filter(code__iexact=l_code).first()
+            if ln_obj:
+                updated_rows = LineStation.objects.filter(station=station, line=ln_obj).update(segment_status=st_val)
+                if updated_rows:
+                    affected_line_ids.add(ln_obj.id)
+
+    for ln_id in affected_line_ids:
+        ln_obj = TransitLine.objects.filter(id=ln_id).first()
+        if ln_obj:
+            ln_obj.operational_stations_count = LineStation.objects.filter(
+                line=ln_obj, segment_status="operational"
+            ).count()
+            ln_obj.is_custom_modified = True
+            ln_obj.save(update_fields=["operational_stations_count", "is_custom_modified"])
+
+    current_line_statuses = (
+        {
+            ls.line.code: ls.segment_status
+            for ls in LineStation.objects.filter(station=station).select_related("line")
+        }
+        if (per_line_updates or status_actually_changed)
+        else {}
+    )
 
     export_user_network_layer()
 
@@ -564,6 +739,8 @@ def api_update_station(request, station_id):
                 "y": station.y,
                 "lat": station.lat,
                 "lng": station.lng,
+                "operational_status": station.operational_status,
+                "line_statuses": current_line_statuses,
                 "icon_tags": station.icon_tags,
                 "terminal_lines": station.terminal_lines,
                 "is_terminal": station.is_terminal,
@@ -2359,7 +2536,9 @@ def api_create_correspondence(request):
         corridor_data = None
         dist_px = math.hypot(st1.x - st2.x, st1.y - st2.y)
         if dist_px >= 10.0:
-            dist_m = max(30.0, round(dist_px * 18.5, 1))
+            waypoints = compute_corridor_snapped_waypoints([st1.x, st1.y], [st2.x, st2.y], "octilinear")
+            poly_px = _polyline_length_px([[st1.x, st1.y], *waypoints, [st2.x, st2.y]])
+            dist_m = max(30.0, round(poly_px * 18.5, 1))
             walk_min = max(1, round(dist_m / 75.0))
             corr_id = f"corridor-{min(st1.id, st2.id)}-{max(st1.id, st2.id)}"
             corridor_data = {
@@ -2373,7 +2552,8 @@ def api_create_correspondence(request):
                 "distance_m": dist_m,
                 "distance_meters": dist_m,
                 "walking_minutes": walk_min,
-                "waypoints": [],
+                "status": "operational",
+                "waypoints": waypoints,
             }
             ex_corrs = [c for c in get_cached_transfer_corridors() if c.get("id") != corr_id]
             ex_corrs.append(corridor_data)
@@ -2456,7 +2636,12 @@ def api_create_transfer_corridor(request):
         or payload.get("to_station_id")
         or payload.get("toStationId")
     )
-    waypoints = payload.get("waypoints", [])
+    waypoints = _sanitize_corridor_waypoints(payload.get("waypoints", []))
+    snap_mode = str(payload.get("snap_mode") or "octilinear").strip().lower()
+
+    corridor_status = str(payload.get("status") or "operational").strip()
+    if corridor_status not in VALID_CORRIDOR_STATUSES:
+        return JsonResponse({"error": f"Estado de pasillo inválido: {corridor_status}"}, status=400)
 
     if not st1_id or not st2_id:
         return JsonResponse({"error": "Se requieren ambas estaciones (station_id y station_id_2)"}, status=400)
@@ -2483,7 +2668,9 @@ def api_create_transfer_corridor(request):
     corr_text = "/".join(all_lines)
     LineStation.objects.filter(station__in=[st1, st2]).update(correspondences_text=corr_text)
 
-    dist_px = math.hypot(st1.x - st2.x, st1.y - st2.y)
+    if not waypoints and payload.get("snap", True):
+        waypoints = compute_corridor_snapped_waypoints([st1.x, st1.y], [st2.x, st2.y], mode=snap_mode)
+    dist_px = _polyline_length_px([[st1.x, st1.y], *waypoints, [st2.x, st2.y]])
     dist_m = float(payload.get("distance_meters") or payload.get("distance_m") or max(30.0, round(dist_px * 18.5, 1)))
     walk_min = int(payload.get("walking_minutes") or max(1, round(dist_m / 75.0)))
     corr_id = payload.get("id") or f"corridor-{min(st1.id, st2.id)}-{max(st1.id, st2.id)}"
@@ -2499,6 +2686,7 @@ def api_create_transfer_corridor(request):
         "distance_m": dist_m,
         "distance_meters": dist_m,
         "walking_minutes": walk_min,
+        "status": corridor_status,
         "waypoints": waypoints,
     }
 
@@ -2512,6 +2700,110 @@ def api_create_transfer_corridor(request):
         "corridor": corridor_data,
         "combined_lines": all_lines,
     })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def api_update_transfer_corridor(request):
+    """
+    Actualiza un pasillo de correspondencia (waypoints, snap/autoalineado a 0°/45°/90°,
+    estado en construcción/operativo) o alinea todos los pasillos existentes (align_all=True).
+    """
+    try:
+        payload = json.loads(request.body.decode("utf-8"))
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    snap_mode = str(payload.get("snap_mode") or "octilinear").strip().lower()
+    ex_corrs = get_cached_transfer_corridors()
+
+    if payload.get("align_all"):
+        station_ids = set()
+        for c in ex_corrs:
+            s1 = c.get("station1_id") or c.get("from_station_id")
+            s2 = c.get("station2_id") or c.get("to_station_id")
+            if s1:
+                station_ids.add(int(s1))
+            if s2:
+                station_ids.add(int(s2))
+        stations_map = Station.objects.in_bulk(list(station_ids))
+        updated_count = 0
+        for c in ex_corrs:
+            s1_id = c.get("station1_id") or c.get("from_station_id")
+            s2_id = c.get("station2_id") or c.get("to_station_id")
+            st1 = stations_map.get(int(s1_id)) if s1_id else None
+            st2 = stations_map.get(int(s2_id)) if s2_id else None
+            if not st1 or not st2:
+                continue
+            wps = compute_corridor_snapped_waypoints([st1.x, st1.y], [st2.x, st2.y], mode=snap_mode)
+            c["waypoints"] = wps
+            dist_px = _polyline_length_px([[st1.x, st1.y], *wps, [st2.x, st2.y]])
+            dist_m = max(30.0, round(dist_px * 18.5, 1))
+            c["distance_m"] = dist_m
+            c["distance_meters"] = dist_m
+            c["walking_minutes"] = max(1, round(dist_m / 75.0))
+            if not c.get("status"):
+                c["status"] = "operational"
+            updated_count += 1
+        set_cached_transfer_corridors(ex_corrs)
+        export_user_network_layer()
+        return JsonResponse({
+            "ok": True,
+            "updated_count": updated_count,
+            "transfer_corridors": ex_corrs,
+        })
+
+    corr_id = payload.get("corridor_id") or payload.get("id")
+    st1_id = (
+        payload.get("station_id")
+        or payload.get("station_id_1")
+        or payload.get("station1_id")
+        or payload.get("from_station_id")
+    )
+    st2_id = (
+        payload.get("station_id_2")
+        or payload.get("station2_id")
+        or payload.get("to_station_id")
+    )
+    if not corr_id and st1_id and st2_id:
+        sid1, sid2 = int(st1_id), int(st2_id)
+        corr_id = f"corridor-{min(sid1, sid2)}-{max(sid1, sid2)}"
+
+    target = next((c for c in ex_corrs if c.get("id") == corr_id), None)
+    if not target:
+        return JsonResponse({"error": "Pasillo de correspondencia no encontrado."}, status=404)
+
+    if "status" in payload and payload["status"] is not None:
+        new_status = str(payload["status"]).strip()
+        if new_status not in VALID_CORRIDOR_STATUSES:
+            return JsonResponse({"error": f"Estado de pasillo inválido: {new_status}"}, status=400)
+        target["status"] = new_status
+    elif not target.get("status"):
+        target["status"] = "operational"
+
+    s1_id = target.get("station1_id") or target.get("from_station_id")
+    s2_id = target.get("station2_id") or target.get("to_station_id")
+    st1 = Station.objects.filter(id=int(s1_id)).first() if s1_id else None
+    st2 = Station.objects.filter(id=int(s2_id)).first() if s2_id else None
+
+    waypoints_changed = False
+    if payload.get("snap") and st1 and st2:
+        target["waypoints"] = compute_corridor_snapped_waypoints([st1.x, st1.y], [st2.x, st2.y], mode=snap_mode)
+        waypoints_changed = True
+    elif "waypoints" in payload and isinstance(payload["waypoints"], list):
+        target["waypoints"] = _sanitize_corridor_waypoints(payload["waypoints"])
+        waypoints_changed = True
+
+    if waypoints_changed and st1 and st2:
+        dist_px = _polyline_length_px([[st1.x, st1.y], *(target.get("waypoints") or []), [st2.x, st2.y]])
+        dist_m = max(30.0, round(dist_px * 18.5, 1))
+        target["distance_m"] = dist_m
+        target["distance_meters"] = dist_m
+        target["walking_minutes"] = max(1, round(dist_m / 75.0))
+
+    set_cached_transfer_corridors(ex_corrs)
+    export_user_network_layer()
+    return JsonResponse({"ok": True, "corridor": target})
 
 
 @csrf_exempt

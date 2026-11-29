@@ -23,6 +23,7 @@ urlpatterns = [
     path("api/correspondences/remove/", views.api_create_correspondence, name="api_remove_correspondence"),
     path("api/correspondences/", views.api_create_correspondence, name="api_create_correspondence_root"),
     path("api/corridors/create/", views.api_create_transfer_corridor, name="api_create_transfer_corridor"),
+    path("api/corridors/update/", views.api_update_transfer_corridor, name="api_update_transfer_corridor"),
     path("api/corridors/delete/", views.api_delete_transfer_corridor, name="api_delete_transfer_corridor"),
     path("api/corridors/", views.api_create_transfer_corridor, name="api_corridors_root"),
     path("api/editor/save/", views.api_save_user_edits, name="api_save_user_edits"),

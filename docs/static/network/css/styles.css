@@ -3454,4 +3454,213 @@ body.tool-active-add_corridor #schematicViewport {
     transition: width 350ms linear;
 }
 
+/* ==========================================================================
+   Selector de Color Libre en Líneas, Estado en Construcción y Pasillos Snap
+   ========================================================================== */
+.line-color-quick-picker {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 1.5px solid var(--border-strong);
+    border-radius: 50%;
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+    overflow: hidden;
+    transition: transform 0.12s ease, border-color 0.15s ease;
+}
+
+.line-color-quick-picker:hover {
+    transform: scale(1.12);
+    border-color: var(--accent-primary);
+}
+
+.line-color-quick-picker::-webkit-color-swatch-wrapper {
+    padding: 0;
+}
+
+.line-color-quick-picker::-webkit-color-swatch {
+    border: none;
+    border-radius: 50%;
+}
+
+.line-color-quick-picker::-moz-color-swatch {
+    border: none;
+    border-radius: 50%;
+}
+
+.ed-toolbar-color-picker {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 2px solid #ffffff;
+    border-radius: 50%;
+    box-shadow: 0 0 0 1px var(--border-strong);
+    cursor: pointer;
+    background: transparent;
+    overflow: hidden;
+    flex-shrink: 0;
+}
+
+.ed-toolbar-color-picker::-webkit-color-swatch-wrapper {
+    padding: 0;
+}
+
+.ed-toolbar-color-picker::-webkit-color-swatch {
+    border: none;
+    border-radius: 50%;
+}
+
+.ed-toolbar-color-picker::-moz-color-swatch {
+    border: none;
+    border-radius: 50%;
+}
+
+.line-color-swatches {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 6px;
+}
+
+.line-color-swatch-btn {
+    width: 20px;
+    height: 20px;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    cursor: pointer;
+    padding: 0;
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35), 0 1px 2px rgba(0, 0, 0, 0.2);
+    transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.line-color-swatch-btn:hover {
+    transform: scale(1.12);
+}
+
+.line-color-swatch-btn.active {
+    border-color: var(--text-primary);
+    transform: scale(1.14);
+}
+
+.construction-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
+    color: #b45309;
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    white-space: nowrap;
+}
+
+[data-theme="dark"] .construction-pill {
+    background: rgba(245, 158, 11, 0.22);
+    color: #fbbf24;
+    border-color: rgba(251, 191, 36, 0.45);
+}
+
+.line-statuses-editor-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.line-status-editor-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-hairline);
+}
+
+.line-status-editor-row select {
+    max-width: 170px;
+    font-size: 11px;
+    padding: 4px 6px;
+}
+
+/* Pasillos en Construcción */
+.svg-transfer-corridor.in-construction .corridor-casing {
+    stroke: #D97706;
+    stroke-dasharray: 9 6;
+}
+
+[data-theme="light"] .svg-transfer-corridor.in-construction .corridor-casing {
+    stroke: #B45309;
+}
+
+.svg-transfer-corridor.in-construction .corridor-fill {
+    stroke: #451A03;
+}
+
+[data-theme="light"] .svg-transfer-corridor.in-construction .corridor-fill {
+    stroke: #FEF3C7;
+}
+
+.svg-transfer-corridor.in-construction .corridor-walkway {
+    stroke: #FBBF24;
+    stroke-dasharray: 6 5;
+}
+
+[data-theme="light"] .svg-transfer-corridor.in-construction .corridor-walkway {
+    stroke: #D97706;
+}
+
+.svg-transfer-corridor.in-construction .corridor-badge {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.svg-transfer-corridor.in-construction .corridor-badge rect {
+    fill: #FEF3C7;
+    stroke: #D97706;
+}
+
+.svg-transfer-corridor.in-construction .corridor-badge text {
+    fill: #92400E;
+}
+
+/* Acciones inline en pasillos en modo edición */
+.corridor-action-btn {
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease;
+}
+
+.svg-transfer-corridor:hover .corridor-action-btn,
+.svg-transfer-corridor.selected .corridor-action-btn {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.corridor-action-btn:hover circle {
+    filter: brightness(1.1);
+}
+
+.svg-corridor-waypoint-handle {
+    cursor: grab;
+    transition: r 0.12s ease;
+}
+
+.svg-corridor-waypoint-handle:hover {
+    filter: brightness(1.15);
+}
+
+.svg-corridor-waypoint-handle:active {
+    cursor: grabbing;
+}
+
+
 

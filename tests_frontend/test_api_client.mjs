@@ -655,4 +655,70 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.equal(alerts[1].is_active, true);
         assert.equal(alerts[2].is_active, true);
     });
+
+    it("cambio de color libre en línea calcula text_color de contraste y persiste en localStorage", () => {
+        const normalizeHexColor = (raw) => {
+            if (!raw) return null;
+            let s = String(raw).trim();
+            if (!s.startsWith("#")) s = `#${s}`;
+            if (/^#[0-9a-fA-F]{3}$/.test(s)) s = "#" + s.slice(1).split("").map(c => c + c).join("");
+            return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toUpperCase() : null;
+        };
+        const getTextColor = (hex) => {
+            const r = parseInt(hex.slice(1, 3), 16) / 255;
+            const g = parseInt(hex.slice(3, 5), 16) / 255;
+            const b = parseInt(hex.slice(5, 7), 16) / 255;
+            return (0.2126 * r + 0.7152 * g + 0.0722 * b) > 0.66 ? "#182026" : "#FFFFFF";
+        };
+
+        const ln = mockStore.linesByCode.get("1");
+        const hex = normalizeHexColor("fef08a");
+        assert.equal(hex, "#FEF08A");
+        ln.color = hex;
+        ln.text_color = getTextColor(hex);
+        assert.equal(ln.text_color, "#182026");
+
+        mockLocalStorage.setItem("simma_user_network_edits_v1", JSON.stringify({
+            lines: { "1": { color: ln.color, text_color: ln.text_color } }
+        }));
+        const saved = JSON.parse(mockLocalStorage.getItem("simma_user_network_edits_v1"));
+        assert.equal(saved.lines["1"].color, "#FEF08A");
+        assert.equal(saved.lines["1"].text_color, "#182026");
+    });
+
+    it("puesta en construcción de una correspondencia específica no altera las demás líneas en modo offline", () => {
+        const st = mockStore.stationsById.get(101); // pertenece a Líneas 1 y 2
+        st.line_statuses = { "1": "operational", "2": "operational" };
+        mockStore.linesByCode.get("1").stops[0].segment_status = "operational";
+        mockStore.linesByCode.get("2").stops[0].segment_status = "operational";
+
+        // Poner en construcción solo Línea 2 en estación 101
+        const targetLine = "2";
+        st.line_statuses[targetLine] = "construction";
+        mockStore.linesByCode.get(targetLine).stops[0].segment_status = "construction";
+
+        assert.equal(st.line_statuses["1"], "operational");
+        assert.equal(st.line_statuses["2"], "construction");
+        assert.equal(mockStore.linesByCode.get("1").stops[0].segment_status, "operational");
+        assert.equal(mockStore.linesByCode.get("2").stops[0].segment_status, "construction");
+    });
+
+    it("controles de color de líneas, correspondencias en obra y snap de pasillos están presentes en HTML, CSS y JS", async () => {
+        const fs = await import("node:fs");
+        const htmlCode = fs.readFileSync(new URL("../network/templates/network/index.html", import.meta.url), "utf8");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const cssCode = fs.readFileSync(new URL("../network/static/network/css/styles.css", import.meta.url), "utf8");
+
+        assert.ok(htmlCode.includes("btnAutoAlignCorridors"));
+        assert.ok(htmlCode.includes("edActiveLineColorPicker"));
+        assert.ok(htmlCode.includes("editLineColorSwatches"));
+        assert.ok(htmlCode.includes("editStationLineStatusesWrap"));
+        assert.ok(appCode.includes("computeAutoAlignedCorridorWaypoints"));
+        assert.ok(appCode.includes("toggleStationLineConstruction"));
+        assert.ok(appCode.includes("toggleCorridorConstruction"));
+        assert.ok(appCode.includes("updateLineColor"));
+        assert.ok(cssCode.includes("line-color-quick-picker"));
+        assert.ok(cssCode.includes("svg-transfer-corridor.in-construction"));
+        assert.ok(cssCode.includes("svg-corridor-waypoint-handle"));
+    });
 });

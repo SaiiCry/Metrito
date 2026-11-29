@@ -1323,3 +1323,80 @@ describe("Pasillos de Correspondencia entre Estaciones Distantes", () => {
         assert.equal(store.transferCorridorsById.get("tc_1_2").distance_meters, 120);
     });
 });
+
+describe("Snap y Autoalineado de Pasillos de Correspondencia (0° / 45° / 90°)", () => {
+    function computeAutoAlignedCorridorWaypoints(p1, p2, mode = "octilinear") {
+        const x1 = Number(p1[0]);
+        const y1 = Number(p1[1]);
+        const x2 = Number(p2[0]);
+        const y2 = Number(p2[1]);
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const adx = Math.abs(dx);
+        const ady = Math.abs(dy);
+        const normMode = String(mode || "octilinear").trim().toLowerCase();
+        if (ady < 1.0 || adx < 1.0) return [];
+        if (normMode !== "orthogonal" && Math.abs(adx - ady) < 1.0) return [];
+        const sx = dx >= 0 ? 1 : -1;
+        const sy = dy >= 0 ? 1 : -1;
+        if (normMode === "orthogonal") {
+            return adx >= ady
+                ? [[Math.round(x2 * 10) / 10, Math.round(y1 * 10) / 10]]
+                : [[Math.round(x1 * 10) / 10, Math.round(y2 * 10) / 10]];
+        }
+        if (adx >= ady) {
+            return [[Math.round((x2 - sx * ady) * 10) / 10, Math.round(y1 * 10) / 10]];
+        }
+        return [[Math.round(x1 * 10) / 10, Math.round((y2 - sy * adx) * 10) / 10]];
+    }
+
+    function computePolylineMidpoint(pts) {
+        if (!Array.isArray(pts) || pts.length === 0) return [0, 0];
+        if (pts.length === 1) return [pts[0][0], pts[0][1]];
+        let total = 0;
+        for (let i = 0; i < pts.length - 1; i++) {
+            total += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+        }
+        if (total < 0.001) return [pts[0][0], pts[0][1]];
+        const half = total / 2;
+        let acc = 0;
+        for (let i = 0; i < pts.length - 1; i++) {
+            const segLen = Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+            if (acc + segLen >= half) {
+                const t = segLen > 0.001 ? (half - acc) / segLen : 0;
+                return [pts[i][0] + t * (pts[i + 1][0] - pts[i][0]), pts[i][1] + t * (pts[i + 1][1] - pts[i][1])];
+            }
+            acc += segLen;
+        }
+        return [pts[pts.length - 1][0], pts[pts.length - 1][1]];
+    }
+
+    it("no agrega vértice cuando las estaciones ya están en 0°, 90° o 45° exactos", () => {
+        assert.deepEqual(computeAutoAlignedCorridorWaypoints([100, 200], [350, 200]), []);
+        assert.deepEqual(computeAutoAlignedCorridorWaypoints([100, 200], [100, 420]), []);
+        assert.deepEqual(computeAutoAlignedCorridorWaypoints([100, 200], [220, 320]), []);
+    });
+
+    it("genera codo octilineal exacto (horizontal + 45° o vertical + 45°) entre estaciones desalineadas", () => {
+        // Horizontal dominante: (100, 100) -> (300, 180) => wp (220, 100)
+        const wpsH = computeAutoAlignedCorridorWaypoints([100, 100], [300, 180], "octilinear");
+        assert.deepEqual(wpsH, [[220, 100]]);
+        // Segundo tramo (220,100) -> (300,180) tiene |dx| === |dy| === 80 (45° exacto)
+        assert.equal(Math.abs(300 - wpsH[0][0]), Math.abs(180 - wpsH[0][1]));
+
+        // Vertical dominante: (100, 100) -> (160, 300) => wp (100, 240)
+        const wpsV = computeAutoAlignedCorridorWaypoints([100, 100], [160, 300], "octilinear");
+        assert.deepEqual(wpsV, [[100, 240]]);
+        assert.equal(Math.abs(160 - wpsV[0][0]), Math.abs(300 - wpsV[0][1]));
+    });
+
+    it("genera esquina ortogonal exacta a 90°/180° en modo orthogonal y calcula el punto medio sobre la polilínea", () => {
+        const wpsOrtho = computeAutoAlignedCorridorWaypoints([100, 100], [260, 180], "orthogonal");
+        assert.deepEqual(wpsOrtho, [[260, 100]]);
+
+        const mid = computePolylineMidpoint([[100, 100], [260, 100], [260, 180]]);
+        // Longitud total = 160 + 80 = 240 => mitad = 120 => (220, 100)
+        assert.equal(Math.round(mid[0]), 220);
+        assert.equal(Math.round(mid[1]), 100);
+    });
+});

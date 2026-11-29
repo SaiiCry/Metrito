@@ -270,6 +270,10 @@
                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 12h16M12 4v16"/><circle cx="12" cy="12" r="3"/></svg>
                         <span>⚡ Enderezar 45°/90°</span>
                     </button>
+                    <button type="button" class="ed-tool-btn" id="btnAutoAlignCorridors" title="Auto-alinear pasillos de correspondencia a 0° / 45° / 90° (Snap)">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 18h8l6-12h2"/><circle cx="4" cy="18" r="2.2"/><circle cx="20" cy="6" r="2.2"/></svg>
+                        <span>⚡ Alinear Pasillos</span>
+                    </button>
                 </div>
 
                 <div class="ed-toolbar-divider"></div>
@@ -280,6 +284,7 @@
                         LÍNEA ACTIVA:
                     </label>
                     <select id="edActiveLineSelect" class="ed-active-line-select" style="font-weight:600; padding:3px 8px; border-radius:4px; border:1px solid #cbd5e1; background:white; font-size:12px; cursor:pointer;" title="Línea activa con la que se trazan y unen estaciones en el plano"></select>
+                    <input type="color" id="edActiveLineColorPicker" class="ed-toolbar-color-picker" value="#0055A4" title="Cambiar color de la línea activa al instante">
                 </div>
 
                 <div class="ed-toolbar-group hidden" id="edBrtBranchGroup">
@@ -693,6 +698,7 @@
                                 <input type="color" id="editLineColorPicker" class="color-Swatch">
                                 <input type="text" id="editLineColor" class="form-control tabular" required>
                             </div>
+                            <div id="editLineColorSwatches" class="line-color-swatches" aria-label="Paleta rápida de colores de línea"></div>
                         </div>
                     </div>
                     <div class="form-group">
@@ -853,6 +859,11 @@
                                 <option value="expansion_planned">Ampliación Pendiente</option>
                             </select>
                         </div>
+                    </div>
+                    <div class="form-group hidden" id="editStationLineStatusesWrap">
+                        <label>Estado Operativo por Correspondencia / Línea</label>
+                        <p class="form-hint" style="margin:0 0 6px;">Permite poner en construcción solo una correspondencia específica sin afectar las demás líneas de esta estación.</p>
+                        <div id="editStationLineStatusesGroup" class="line-statuses-editor-list"></div>
                     </div>
                     <div class="form-row-3">
                         <div class="form-group">

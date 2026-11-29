@@ -840,6 +840,10 @@ def apply_user_network_layer(layer_data: Dict[str, Any] = None) -> Dict[str, Any
                 )
             if new_ls_list:
                 LineStation.objects.bulk_create(new_ls_list)
+                ln.operational_stations_count = LineStation.objects.filter(
+                    line=ln, segment_status="operational"
+                ).count()
+                ln.save(update_fields=["operational_stations_count"])
 
     return {
         "applied": True,

@@ -410,3 +410,81 @@ class TestStationUpdateEndpoint:
         assert expired_alert.severity == "resolved"
         assert weather_alert.is_active is True
 
+    def test_update_station_specific_correspondence_construction_without_affecting_other_lines(
+        self, api_client, minimal_network, tmp_path, monkeypatch
+    ):
+        """
+        En una estación de correspondencia (Beta: Línea 1 y Línea 2), poner en construcción
+        únicamente la correspondencia con Línea 2 debe actualizar solo ese LineStation,
+        mantener Línea 1 operativa, recalcular operational_stations_count y persistir en capa de usuario.
+        """
+        from network import seed
+
+        layer_path = tmp_path / "user_network_edits.json"
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", layer_path)
+
+        st_beta = minimal_network["st_beta"]
+        line_1 = minimal_network["line_1"]
+        line_2 = minimal_network["line_2"]
+
+        LineStation.objects.create(
+            line=line_2,
+            station=st_beta,
+            sequence=2,
+            branch="main",
+            segment_infrastructure="subterraneo",
+            segment_status="operational",
+        )
+        st_beta.is_transfer = True
+        st_beta.save(update_fields=["is_transfer"])
+
+        resp = api_client.post(
+            f"/api/stations/{st_beta.id}/update/",
+            data=json.dumps({
+                "target_line_code": line_2.code,
+                "correspondence_status": "construction",
+            }),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["station"]["line_statuses"][line_1.code] == "operational"
+        assert data["station"]["line_statuses"][line_2.code] == "construction"
+
+        ls_1 = LineStation.objects.get(line=line_1, station=st_beta)
+        ls_2 = LineStation.objects.get(line=line_2, station=st_beta)
+        assert ls_1.segment_status == "operational"
+        assert ls_2.segment_status == "construction"
+
+        line_1.refresh_from_db()
+        line_2.refresh_from_db()
+        assert line_1.operational_stations_count == 2
+        assert line_2.operational_stations_count == 2
+
+        # Verificar en GET /api/network/
+        net_resp = api_client.get("/api/network/")
+        assert net_resp.status_code == 200
+        beta_payload = next(s for s in net_resp.json()["stations"] if s["id"] == st_beta.id)
+        assert beta_payload["line_statuses"] == {line_1.code: "operational", line_2.code: "construction"}
+
+        # También soportar line_statuses dict para reactivar o cambiar múltiples correspondencias
+        resp2 = api_client.post(
+            f"/api/stations/{st_beta.id}/update/",
+            data=json.dumps({"line_statuses": {line_2.code: "operational", line_1.code: "construction"}}),
+            content_type="application/json",
+        )
+        assert resp2.status_code == 200
+        ls_1.refresh_from_db()
+        ls_2.refresh_from_db()
+        assert ls_1.segment_status == "construction"
+        assert ls_2.segment_status == "operational"
+
+        # Estado inválido debe devolver 400
+        resp_bad = api_client.post(
+            f"/api/stations/{st_beta.id}/update/",
+            data=json.dumps({"target_line_code": line_2.code, "correspondence_status": "estado_invalido"}),
+            content_type="application/json",
+        )
+        assert resp_bad.status_code == 400
+

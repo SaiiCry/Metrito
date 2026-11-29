@@ -715,3 +715,55 @@ class TestLineSegmentsAndWaypointsEndpoints:
         brt_line.refresh_from_db()
         assert branch_oriente not in (brt_line.custom_geometry or {}).get("brt_branches", {})
         assert branch_norte in (brt_line.custom_geometry or {}).get("brt_branches", {})
+
+    def test_update_line_color_normalizes_hex_calculates_contrast_and_rejects_invalid(
+        self, api_client, minimal_network, tmp_path, monkeypatch
+    ):
+        """
+        POST /api/lines/<code>/update/ debe aceptar cualquier color hex (#RGB o #RRGGBB),
+        normalizarlo a #RRGGBB, calcular text_color de contraste automático, persistir en capa de usuario
+        y rechazar formatos hexadecimales inválidos con 400.
+        """
+        from network import seed
+
+        layer_path = tmp_path / "user_network_edits.json"
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", layer_path)
+
+        line_1 = minimal_network["line_1"]
+
+        # 1. Color claro corto (#ff0 -> #FFFF00) => text_color oscuro (#0F172A)
+        resp = api_client.post(
+            f"/api/lines/{line_1.code}/update/",
+            data=json.dumps({"color": "ff0"}),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["line"]["color"] == "#FFFF00"
+        assert body["line"]["text_color"] == "#0F172A"
+
+        line_1.refresh_from_db()
+        assert line_1.color == "#FFFF00"
+        assert line_1.text_color == "#0F172A"
+
+        # 2. Color oscuro (#1e293b -> #1E293B) => text_color blanco (#FFFFFF)
+        resp2 = api_client.post(
+            f"/api/lines/{line_1.code}/update/",
+            data=json.dumps({"color": "#1e293b"}),
+            content_type="application/json",
+        )
+        assert resp2.status_code == 200
+        assert resp2.json()["line"]["color"] == "#1E293B"
+        assert resp2.json()["line"]["text_color"] == "#FFFFFF"
+
+        exported = json.loads(layer_path.read_text(encoding="utf-8"))
+        assert any(m["code"] == line_1.code and m["color"] == "#1E293B" for m in exported["modified_lines"])
+
+        # 3. Color inválido debe devolver 400
+        resp_bad = api_client.post(
+            f"/api/lines/{line_1.code}/update/",
+            data=json.dumps({"color": "azul_raro"}),
+            content_type="application/json",
+        )
+        assert resp_bad.status_code == 400

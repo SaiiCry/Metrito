@@ -473,4 +473,88 @@ class TestCorrespondencesEndpoint:
         # Debe insertarse entre s1_1 (idx 1) y s1_2 (idx 2), nunca al final después de s1_3
         assert ordered_ids == [s1_0.id, s1_1.id, st_c2_mid.id, s1_2.id, s1_3.id]
 
+    def test_corridor_auto_snap_construction_status_and_align_all(self, api_client, minimal_network):
+        """
+        Verifica:
+        1. POST /api/corridors/create/ aplica snap octilineal automático (0°/45°/90°) cuando las estaciones no están alineadas.
+        2. POST /api/corridors/update/ permite poner en construcción un pasillo, cambiar waypoints y re-alinear en modos octilinear/orthogonal.
+        3. align_all=True auto-alinea todos los pasillos existentes y rechaza estados inválidos/no existentes.
+        """
+        st_alfa = minimal_network["st_alfa"]
+        st_gamma = minimal_network["st_gamma"]
+        st_alfa.x, st_alfa.y = 2100.0, 1800.0
+        st_alfa.save(update_fields=["x", "y"])
+        st_gamma.x, st_gamma.y = 2250.0, 2000.0
+        st_gamma.save(update_fields=["x", "y"])
+
+        # 1. Crear con snap automático
+        resp = api_client.post(
+            "/api/corridors/create/",
+            data=json.dumps({"station_id": st_alfa.id, "station_id_2": st_gamma.id}),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        corr = resp.json()["corridor"]
+        corr_id = corr["id"]
+        assert corr["status"] == "operational"
+        assert len(corr["waypoints"]) == 1
+        wx, wy = corr["waypoints"][0]
+        # Primer tramo (alfa -> wp) o segundo (wp -> gamma) deben ser múltiplos exactos de 45°
+        dx1, dy1 = abs(wx - st_alfa.x), abs(wy - st_alfa.y)
+        dx2, dy2 = abs(st_gamma.x - wx), abs(st_gamma.y - wy)
+        assert dx1 < 0.2 or dy1 < 0.2 or abs(dx1 - dy1) < 0.2
+        assert dx2 < 0.2 or dy2 < 0.2 or abs(dx2 - dy2) < 0.2
+
+        # 2. Poner pasillo en construcción y re-alinear en modo orthogonal (90°/180°)
+        upd_resp = api_client.post(
+            "/api/corridors/update/",
+            data=json.dumps({
+                "corridor_id": corr_id,
+                "status": "construction",
+                "snap": True,
+                "snap_mode": "orthogonal",
+            }),
+            content_type="application/json",
+        )
+        assert upd_resp.status_code == 200
+        upd_corr = upd_resp.json()["corridor"]
+        assert upd_corr["status"] == "construction"
+        assert upd_corr["waypoints"] == [[2100.0, 2000.0]]
+
+        # Verificar que GET /api/network/ refleja el estado en construcción
+        net_data = api_client.get("/api/network/").json()
+        net_corr = next(c for c in net_data["transfer_corridors"] if c["id"] == corr_id)
+        assert net_corr["status"] == "construction"
+
+        # 3. align_all=True re-alinea todos los pasillos en modo octilinear
+        align_resp = api_client.post(
+            "/api/corridors/update/",
+            data=json.dumps({"align_all": True, "snap_mode": "octilinear"}),
+            content_type="application/json",
+        )
+        assert align_resp.status_code == 200
+        assert align_resp.json()["updated_count"] >= 1
+        aligned_corr = next(c for c in align_resp.json()["transfer_corridors"] if c["id"] == corr_id)
+        assert aligned_corr["waypoints"] == [[2100.0, 1850.0]]
+
+        # 4. Errores 404 y 400
+        assert api_client.post(
+            "/api/corridors/update/",
+            data=json.dumps({"corridor_id": "corridor-inexistente", "snap": True}),
+            content_type="application/json",
+        ).status_code == 404
+
+        assert api_client.post(
+            "/api/corridors/update/",
+            data=json.dumps({"corridor_id": corr_id, "status": "desconocido"}),
+            content_type="application/json",
+        ).status_code == 400
+
+        # Limpiar
+        api_client.post(
+            "/api/corridors/delete/",
+            data=json.dumps({"corridor_id": corr_id}),
+            content_type="application/json",
+        )
+
 

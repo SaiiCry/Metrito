@@ -784,4 +784,30 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.ok(appCode.includes("establishTransferCorridor"));
         assert.ok(appCode.includes("computeAutoAlignedCorridorWaypoints"));
     });
+
+    it("diseño circular estilo Moscú usa arcos SVG, interpolación tangencial y botón dedicado conservando orden de paradas", async () => {
+        const fs = await import("node:fs");
+        const htmlCode = fs.readFileSync(new URL("../network/templates/network/index.html", import.meta.url), "utf8");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const netData = JSON.parse(fs.readFileSync(new URL("../data/network.json", import.meta.url), "utf8"));
+
+        assert.ok(htmlCode.includes('id="btnCircularizeLine"'));
+        assert.ok(appCode.includes("detectCircularRingGeometry"));
+        assert.ok(appCode.includes("circularizeLine"));
+        assert.ok(appCode.includes("js-ctx-circularize-line"));
+        assert.ok(appCode.includes("A ${rStr} ${rStr}"));
+
+        // Validar que en data/network.json exportado la Línea A forma un círculo exacto de radio 1100 px
+        const lineA = netData.lines.find(l => l.code === "A");
+        assert.ok(lineA);
+        assert.equal(lineA.is_circular, true);
+        assert.equal(lineA.stops.length, 124);
+        const stMap = new Map(netData.stations.map(s => [s.id, s]));
+        for (let i = 0; i < lineA.stops.length; i++) {
+            assert.equal(lineA.stops[i].sequence, i);
+            const st = stMap.get(lineA.stops[i].station_id);
+            const r = Math.hypot(st.x - 2120.0, st.y - 1860.0);
+            assert.ok(Math.abs(r - 1100.0) <= 0.25, `Estación ${st.name} fuera de círculo: r=${r}`);
+        }
+    });
 });

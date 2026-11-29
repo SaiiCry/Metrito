@@ -6,6 +6,7 @@ urlpatterns = [
     path("api/network/", views.api_network_data, name="api_network_data"),
     path("api/lines/<str:line_code>/update/", views.api_update_line, name="api_update_line"),
     path("api/lines/<str:line_code>/route/", views.api_update_line_route, name="api_update_line_route"),
+    path("api/lines/<str:line_code>/circularize/", views.api_circularize_line, name="api_circularize_line"),
     path("api/lines/<str:line_code>/dispatch/", views.api_dispatch_reinforcement_trains, name="api_dispatch_reinforcement_trains"),
     path("api/demand/auto-dispatch/", views.api_auto_dispatch_demand, name="api_auto_dispatch_demand"),
     path("api/line-segments/<int:ls_id>/waypoints/", views.api_update_segment_waypoints, name="api_update_segment_waypoints"),

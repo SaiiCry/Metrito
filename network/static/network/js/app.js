@@ -809,6 +809,10 @@
             return this.post(`/api/stations/${stationId}/update/`, payload);
         },
 
+        async circularizeLine(lineCode, payload = {}) {
+            return this.post(`/api/lines/${encodeURIComponent(lineCode)}/circularize/`, payload);
+        },
+
         async createTransferCorridor(payload) {
             return this.post("/api/corridors/create/", payload);
         },
@@ -1886,6 +1890,185 @@
                     }
                     return { ok: true, server: false, line_code: lineCode, total_stops: ln.stops.length };
                 }
+            }
+
+            // J0) Proyectar línea circular estilo Metro de Moscú preservando orden de paradas
+            if (endpoint.includes("/lines/") && endpoint.includes("/circularize/")) {
+                const match = endpoint.match(/\/lines\/([^\/]+)\/circularize\//);
+                const lineCode = match ? decodeURIComponent(match[1]) : payload?.code;
+                const ln = NetworkStore.linesByCode.get(lineCode);
+                if (!ln) return { ok: false, error: `Línea ${lineCode} no encontrada` };
+
+                const mainStops = (ln.stops || [])
+                    .filter(s => (s.branch || "main") === "main")
+                    .sort((a, b) => Number(a.sequence) - Number(b.sequence));
+                if (mainStops.length < 4) {
+                    return { ok: false, error: `La Línea ${lineCode} requiere al menos 4 paradas para circularizarse.` };
+                }
+
+                const origCoords = mainStops.map(sp => {
+                    const st = NetworkStore.stationsById.get(sp.station_id) || sp;
+                    return [Number(st.x) || 0, Number(st.y) || 0];
+                });
+
+                const isLineA = String(lineCode).trim().toUpperCase() === "A";
+                const cx = Array.isArray(payload?.center) && payload.center.length >= 2
+                    ? Number(payload.center[0])
+                    : (isLineA ? 2120.0 : (origCoords.reduce((acc, p) => acc + p[0], 0) / origCoords.length));
+                const cy = Array.isArray(payload?.center) && payload.center.length >= 2
+                    ? Number(payload.center[1])
+                    : (isLineA ? 1860.0 : (origCoords.reduce((acc, p) => acc + p[1], 0) / origCoords.length));
+
+                const rawRadii = origCoords.map(([x, y]) => Math.hypot(x - cx, y - cy));
+                const radius = payload?.target_radius != null
+                    ? Number(payload.target_radius)
+                    : (isLineA ? 1100.0 : Math.max(120.0, Math.round((rawRadii.reduce((a, b) => a + b, 0) / rawRadii.length) * 10) / 10));
+                const innerPreserveR = Math.min(680.0, radius * 0.62);
+                const morphNeighbors = payload?.morph_neighbors !== false;
+
+                // Mantener ángulos originales si avanzan de forma estrictamente monótona; sino distribuir por arco
+                const n = origCoords.length;
+                const rawAngles = origCoords.map(([x, y]) => Math.atan2(y - cy, x - cx));
+                let area2 = 0;
+                for (let i = 0; i < n; i++) {
+                    const x1 = origCoords[i][0] - cx, y1 = origCoords[i][1] - cy;
+                    const x2 = origCoords[(i + 1) % n][0] - cx, y2 = origCoords[(i + 1) % n][1] - cy;
+                    area2 += (x1 * y2) - (x2 * y1);
+                }
+                const winding = area2 >= 0 ? 1 : -1;
+                const twoPi = Math.PI * 2;
+                const deltas = [];
+                for (let i = 0; i < n; i++) {
+                    const diff = ((((rawAngles[(i + 1) % n] - rawAngles[i]) * winding) % twoPi) + twoPi) % twoPi;
+                    deltas.push(diff);
+                }
+                const maxStep = Math.PI / 3;
+                const deltaSum = deltas.reduce((a, b) => a + b, 0);
+                const isMonotonic = deltas.every(d => d > 0 && d < maxStep) && Math.abs(deltaSum - twoPi) < 0.08;
+
+                let ringAngles = rawAngles;
+                if (!isMonotonic) {
+                    const segLens = [];
+                    let totalLen = 0;
+                    for (let i = 0; i < n; i++) {
+                        const seg = Math.max(1, Math.hypot(
+                            origCoords[(i + 1) % n][0] - origCoords[i][0],
+                            origCoords[(i + 1) % n][1] - origCoords[i][1]
+                        ));
+                        segLens.push(seg);
+                        totalLen += seg;
+                    }
+                    ringAngles = [rawAngles[0]];
+                    let acc = 0;
+                    for (let i = 0; i < n - 1; i++) {
+                        acc += segLens[i];
+                        ringAngles.push(rawAngles[0] + winding * twoPi * (acc / totalLen));
+                    }
+                }
+
+                const polyRel = origCoords.map(([x, y]) => [x - cx, y - cy]);
+                const rayPolyR = (dx, dy) => {
+                    for (let i = 0; i < n; i++) {
+                        const [x1, y1] = polyRel[i];
+                        const [x2, y2] = polyRel[(i + 1) % n];
+                        const ex = x2 - x1, ey = y2 - y1;
+                        const det = dx * (-ey) - dy * (-ex);
+                        if (Math.abs(det) < 1e-9) continue;
+                        const t = (x1 * (-ey) - y1 * (-ex)) / det;
+                        const u = (dx * y1 - dy * x1) / det;
+                        if (t > 0 && u >= -1e-6 && u <= 1 + 1e-6) return t;
+                    }
+                    return radius;
+                };
+                const morphPt = (px, py) => {
+                    const vx = px - cx, vy = py - cy;
+                    const r = Math.hypot(vx, vy);
+                    if (r < 1e-6) return [Math.round(px * 10) / 10, Math.round(py * 10) / 10];
+                    const dx = vx / r, dy = vy / r;
+                    const rPoly = rayPolyR(dx, dy);
+                    const delta = radius - rPoly;
+                    let newR = r;
+                    if (r >= rPoly) newR = r + delta;
+                    else if (r > innerPreserveR) {
+                        const t = (r - innerPreserveR) / Math.max(1, rPoly - innerPreserveR);
+                        const s = t * t * (3 - 2 * t);
+                        newR = r + s * delta;
+                    }
+                    return [Math.round((cx + newR * dx) * 10) / 10, Math.round((cy + newR * dy) * 10) / 10];
+                };
+
+                const ringPosById = new Map();
+                mainStops.forEach((sp, idx) => {
+                    const th = ringAngles[idx];
+                    ringPosById.set(sp.station_id, [
+                        Math.round((cx + radius * Math.cos(th)) * 10) / 10,
+                        Math.round((cy + radius * Math.sin(th)) * 10) / 10
+                    ]);
+                });
+
+                const kmPerDegLat = (Math.PI / 180.0) * 6371.0088;
+                const kmPerDegLon = kmPerDegLat * Math.cos(19.420000 * Math.PI / 180.0);
+                let movedCount = 0;
+
+                for (const st of NetworkStore.stations) {
+                    const oldX = Number(st.x), oldY = Number(st.y);
+                    let nextCoords = null;
+                    if (ringPosById.has(st.id)) nextCoords = ringPosById.get(st.id);
+                    else if (morphNeighbors) nextCoords = morphPt(oldX, oldY);
+                    if (!nextCoords) continue;
+                    const [nx, ny] = nextCoords;
+                    if (Math.abs(nx - oldX) >= 0.05 || Math.abs(ny - oldY) >= 0.05) {
+                        st.x = nx;
+                        st.y = ny;
+                        st.lat = Math.round((19.420000 + ((1860.0 - ny) / 54.0) / kmPerDegLat) * 1e6) / 1e6;
+                        st.lng = Math.round((-99.140000 + ((nx - 2120.0) / 54.0) / kmPerDegLon) * 1e6) / 1e6;
+                        st.is_custom_modified = true;
+                        movedCount++;
+                        if (updateStorage) {
+                            edits.stations[st.id] = Object.assign(edits.stations[st.id] || {}, {
+                                x: st.x, y: st.y, lat: st.lat, lng: st.lng, is_custom_modified: true
+                            });
+                        }
+                    }
+                }
+
+                for (const otherLn of NetworkStore.lines) {
+                    for (const sp of (otherLn.stops || [])) {
+                        const st = NetworkStore.stationsById.get(sp.station_id);
+                        if (st) {
+                            sp.x = st.x;
+                            sp.y = st.y;
+                            sp.lat = st.lat;
+                            sp.lng = st.lng;
+                        }
+                        if (otherLn.code === lineCode && (sp.branch || "main") === "main") {
+                            sp.waypoints = [];
+                        } else if (morphNeighbors && Array.isArray(sp.waypoints) && sp.waypoints.length > 0) {
+                            sp.waypoints = sp.waypoints.map(wp => morphPt(Number(wp[0]), Number(wp[1])));
+                        }
+                    }
+                }
+
+                ln.is_circular = true;
+                ln.is_custom_modified = true;
+                if (updateStorage) {
+                    this.mergeLineEdit(edits, lineCode, { is_circular: true });
+                    edits.lines[lineCode] = Object.assign(edits.lines[lineCode] || {}, {
+                        stops: ln.stops.map(s => ({ ...s }))
+                    });
+                    this.saveStoredEdits(edits);
+                }
+
+                return {
+                    ok: true,
+                    server: false,
+                    line_code: lineCode,
+                    stops_count: mainStops.length,
+                    center: [Math.round(cx * 10) / 10, Math.round(cy * 10) / 10],
+                    radius: Math.round(radius * 10) / 10,
+                    moved_stations_count: movedCount,
+                    order_preserved: true
+                };
             }
 
             // J) Actualizar propiedades de línea
@@ -3450,6 +3633,10 @@
                 <button type="button" class="ctx-item js-ctx-straighten-line" data-line-code="${escapeHtml(lineCode)}">
                     <span>⎯</span> <span>Enderezar Trazos Línea (90° / 180°)</span>
                 </button>
+                ${(NetworkStore.linesByCode.get(lineCode)?.is_circular || lineCode === "A") ? `
+                <button type="button" class="ctx-item js-ctx-circularize-line" data-line-code="${escapeHtml(lineCode)}">
+                    <span>⭕</span> <span>Forma Circular (Estilo Moscú)</span>
+                </button>` : ""}
                 <button type="button" class="ctx-item js-ctx-isolate-line" data-line-code="${escapeHtml(lineCode)}">
                     <span>🔍</span> <span>Aislar esta Línea</span>
                 </button>
@@ -3470,6 +3657,10 @@
             this.el.querySelector(".js-ctx-straighten-line")?.addEventListener("click", async () => {
                 this.hide();
                 await ControlCenterUI.straightenLineTracks(lineCode);
+            });
+            this.el.querySelector(".js-ctx-circularize-line")?.addEventListener("click", async () => {
+                this.hide();
+                await ControlCenterUI.circularizeLine(lineCode);
             });
             this.el.querySelector(".js-ctx-isolate-line")?.addEventListener("click", () => {
                 this.hide();
@@ -3911,37 +4102,57 @@
             const st1 = NetworkStore.stationsById.get(s1.station_id) || s1;
             const st2 = NetworkStore.stationsById.get(s2.station_id) || s2;
 
-            // Interpolar siguiendo los codos octilineales (0°/45°/90°) del tramo
-            let pts;
-            if (train.direction === 1) {
-                const wps = Array.isArray(s1.waypoints) ? s1.waypoints : [];
-                pts = [[st1.x, st1.y], ...wps, [st2.x, st2.y]];
-            } else {
-                const wps = Array.isArray(s2.waypoints) ? [...s2.waypoints].reverse() : [];
-                pts = [[st1.x, st1.y], ...wps, [st2.x, st2.y]];
-            }
-
-            let totalLen = 0;
-            const segLens = [];
-            for (let k = 0; k < pts.length - 1; k++) {
-                const d = Math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]);
-                segLens.push(d);
-                totalLen += d;
-            }
+            // Si el tren circula sobre un anillo circular perfecto sin waypoints, interpolar suavemente sobre el arco
+            const wpsFwd = Array.isArray(s1.waypoints) ? s1.waypoints : [];
+            const wpsRev = Array.isArray(s2.waypoints) ? s2.waypoints : [];
+            const hasWaypoints = train.direction === 1 ? wpsFwd.length > 0 : wpsRev.length > 0;
+            const ringGeom = (train.isCircular && !hasWaypoints && typeof SchematicMapEngine !== "undefined" && typeof SchematicMapEngine.detectCircularRingGeometry === "function")
+                ? SchematicMapEngine.detectCircularRingGeometry({ code: train.lineCode, is_circular: true }, stops)
+                : null;
 
             const t = Math.max(0, Math.min(1, train.segmentProgress));
-            let targetDist = totalLen * t;
             let px = st1.x, py = st1.y, ang = 0;
-            for (let k = 0; k < segLens.length; k++) {
-                const len = segLens[k];
-                if (targetDist <= len || k === segLens.length - 1) {
-                    const localT = len > 0.001 ? Math.min(1, targetDist / len) : 0;
-                    px = pts[k][0] + (pts[k + 1][0] - pts[k][0]) * localT;
-                    py = pts[k][1] + (pts[k + 1][1] - pts[k][1]) * localT;
-                    ang = Math.atan2(pts[k + 1][1] - pts[k][1], pts[k + 1][0] - pts[k][0]) * (180 / Math.PI);
-                    break;
+
+            if (ringGeom) {
+                const a1 = Math.atan2(st1.y - ringGeom.cy, st1.x - ringGeom.cx);
+                const a2 = Math.atan2(st2.y - ringGeom.cy, st2.x - ringGeom.cx);
+                let dAng = a2 - a1;
+                while (dAng > Math.PI) dAng -= Math.PI * 2;
+                while (dAng <= -Math.PI) dAng += Math.PI * 2;
+                const theta = a1 + dAng * t;
+                px = ringGeom.cx + ringGeom.R * Math.cos(theta);
+                py = ringGeom.cy + ringGeom.R * Math.sin(theta);
+                const tSign = dAng >= 0 ? 1 : -1;
+                ang = Math.atan2(tSign * Math.cos(theta), -tSign * Math.sin(theta)) * (180 / Math.PI);
+            } else {
+                // Interpolar siguiendo los codos octilineales (0°/45°/90°) del tramo
+                let pts;
+                if (train.direction === 1) {
+                    pts = [[st1.x, st1.y], ...wpsFwd, [st2.x, st2.y]];
+                } else {
+                    pts = [[st1.x, st1.y], ...[...wpsRev].reverse(), [st2.x, st2.y]];
                 }
-                targetDist -= len;
+
+                let totalLen = 0;
+                const segLens = [];
+                for (let k = 0; k < pts.length - 1; k++) {
+                    const d = Math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]);
+                    segLens.push(d);
+                    totalLen += d;
+                }
+
+                let targetDist = totalLen * t;
+                for (let k = 0; k < segLens.length; k++) {
+                    const len = segLens[k];
+                    if (targetDist <= len || k === segLens.length - 1) {
+                        const localT = len > 0.001 ? Math.min(1, targetDist / len) : 0;
+                        px = pts[k][0] + (pts[k + 1][0] - pts[k][0]) * localT;
+                        py = pts[k][1] + (pts[k + 1][1] - pts[k][1]) * localT;
+                        ang = Math.atan2(pts[k + 1][1] - pts[k][1], pts[k + 1][0] - pts[k][0]) * (180 / Math.PI);
+                        break;
+                    }
+                    targetDist -= len;
+                }
             }
 
             train.x = px;
@@ -4927,6 +5138,59 @@
             return [pts[pts.length - 1][0], pts[pts.length - 1][1]];
         },
 
+        detectCircularRingGeometry(line, stops) {
+            if (!line || !line.is_circular || !Array.isArray(stops) || stops.length < 6) {
+                return null;
+            }
+            const pts = [];
+            for (const sp of stops) {
+                const st = NetworkStore.stationsById.get(sp.station_id) || sp;
+                if (st == null || st.x == null || st.y == null) continue;
+                pts.push([Number(st.x), Number(st.y)]);
+            }
+            if (pts.length < 6) return null;
+
+            const useDefaultOrigin = String(line.code || "").trim().toUpperCase() === "A";
+            const cx = useDefaultOrigin ? 2120.0 : (pts.reduce((a, p) => a + p[0], 0) / pts.length);
+            const cy = useDefaultOrigin ? 1860.0 : (pts.reduce((a, p) => a + p[1], 0) / pts.length);
+
+            let sumR = 0;
+            const radii = pts.map(([x, y]) => {
+                const r = Math.hypot(x - cx, y - cy);
+                sumR += r;
+                return r;
+            });
+            const avgR = sumR / radii.length;
+            if (avgR < 40) return null;
+
+            const tolerance = Math.max(8.0, avgR * 0.04);
+            for (const r of radii) {
+                if (Math.abs(r - avgR) > tolerance) {
+                    return null;
+                }
+            }
+
+            let area2 = 0;
+            for (let i = 0; i < pts.length; i++) {
+                const x1 = pts[i][0] - cx, y1 = pts[i][1] - cy;
+                const x2 = pts[(i + 1) % pts.length][0] - cx, y2 = pts[(i + 1) % pts.length][1] - cy;
+                area2 += (x1 * y2) - (x2 * y1);
+            }
+            const sweep = area2 >= 0 ? 1 : 0;
+            const svgCenter = this.logicalToSvgCoords(cx, cy);
+            const svgR = avgR * (NetworkStore.distanceScale || 1.0);
+
+            return {
+                cx,
+                cy,
+                R: avgR,
+                svgCx: svgCenter.x,
+                svgCy: svgCenter.y,
+                svgR,
+                sweep
+            };
+        },
+
         renderTracksAndStations() {
             const tracksLayer = document.getElementById("svgLayerTracks");
             const trackHitsLayer = document.getElementById("svgLayerTrackHits");
@@ -4988,6 +5252,9 @@
                     const n = stops.length;
                     if (n < 2) continue;
                     const limit = (line.is_circular && branchName === "main") ? n : n - 1;
+                    const circularRingGeom = (line.is_circular && branchName === "main")
+                        ? this.detectCircularRingGeometry(line, stops)
+                        : null;
 
                     for (let i = 0; i < limit; i++) {
                         const s1 = stops[i];
@@ -5011,7 +5278,7 @@
                         const isClosed = s1.segment_status === "closed_permanent" || s2.segment_status === "closed_permanent";
                         const isConst = s1.segment_status === "construction" || s2.segment_status === "construction";
                         const baseWidth = (
-                            line.code === "A" ? 20.0 : (isBrt ? 13.4 : (isFeeder ? 13.0 : 15.2))
+                            line.code === "A" ? 21.0 : (isBrt ? 13.4 : (isFeeder ? 13.0 : 15.2))
                         ) * widthScale;
                         const p1 = this.logicalToSvgCoords(st1.x, st1.y);
                         const p2 = this.logicalToSvgCoords(st2.x, st2.y);
@@ -5021,6 +5288,7 @@
                             return [spWp.x, spWp.y];
                         });
                         let rawPts = [[p1.x, p1.y], ...scaledWps, [p2.x, p2.y]];
+                        let usedSharedOffset = false;
 
                         // Desplazamiento paralelo en tramos compartidos rectos
                         if (visible && matchesInfra && wps.length === 0) {
@@ -5031,6 +5299,7 @@
                                 const segTag = `${line.code}|${branchName}|${i}`;
                                 const idxInEdge = edgeList.indexOf(segTag);
                                 if (idxInEdge >= 0) {
+                                    usedSharedOffset = true;
                                     const dirSign = Number(s1.station_id) <= Number(s2.station_id) ? 1 : -1;
                                     const dx = p2.x - p1.x;
                                     const dy = p2.y - p1.y;
@@ -5043,7 +5312,40 @@
                             }
                         }
 
-                        if (visible && matchesInfra) {
+                        // Arco circular verdadero estilo Metro de Moscú (Koltsevaya) cuando todas las estaciones forman circunferencia
+                        let arcPathD = null;
+                        if (circularRingGeom && wps.length === 0 && !usedSharedOffset) {
+                            const chordLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+                            if (chordLen > 0.5 && chordLen <= circularRingGeom.svgR * 1.999) {
+                                const ang1 = Math.atan2(p1.y - circularRingGeom.svgCy, p1.x - circularRingGeom.svgCx);
+                                const ang2 = Math.atan2(p2.y - circularRingGeom.svgCy, p2.x - circularRingGeom.svgCx);
+                                const delta = circularRingGeom.sweep === 1
+                                    ? ((ang2 - ang1 + Math.PI * 2) % (Math.PI * 2))
+                                    : ((ang1 - ang2 + Math.PI * 2) % (Math.PI * 2));
+                                if (delta > 0.001 && delta < Math.PI * 1.95) {
+                                    const largeArc = delta > Math.PI ? 1 : 0;
+                                    const rStr = circularRingGeom.svgR.toFixed(1);
+                                    arcPathD = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} A ${rStr} ${rStr} 0 ${largeArc} ${circularRingGeom.sweep} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+                                    if (visible && matchesInfra) {
+                                        const midAng = ang1 + (circularRingGeom.sweep === 1 ? 1 : -1) * (delta * 0.5);
+                                        const midX = circularRingGeom.svgCx + circularRingGeom.svgR * Math.cos(midAng);
+                                        const midY = circularRingGeom.svgCy + circularRingGeom.svgR * Math.sin(midAng);
+                                        const segPts = [[p1.x, p1.y], [midX, midY], [p2.x, p2.y]];
+                                        for (let k = 0; k < 2; k++) {
+                                            const ax = segPts[k][0], ay = segPts[k][1];
+                                            const bx = segPts[k + 1][0], by = segPts[k + 1][1];
+                                            visibleTrackSegs.push({
+                                                x1: ax, y1: ay, x2: bx, y2: by,
+                                                minX: Math.min(ax, bx) - 10, maxX: Math.max(ax, bx) + 10,
+                                                minY: Math.min(ay, by) - 10, maxY: Math.max(ay, by) + 10
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!arcPathD && visible && matchesInfra) {
                             for (let k = 0; k < rawPts.length - 1; k++) {
                                 const ax = rawPts[k][0], ay = rawPts[k][1];
                                 const bx = rawPts[k + 1][0], by = rawPts[k + 1][1];
@@ -5056,84 +5358,64 @@
                         }
 
                         const polyPts = rawPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+                        const renderTrackGeom = (attrs) => arcPathD
+                            ? `<path d="${arcPathD}" ${attrs} />`
+                            : `<polyline points="${polyPts}" ${attrs} />`;
 
                         if (NetworkStore.editMode && visible && matchesInfra) {
-                            trackHitsHtml += `
-                                <polyline class="svg-track-hit"
-                                    data-line-code="${escapeHtml(line.code)}"
-                                    data-ls-id="${s1.id}"
-                                    data-s1-id="${s1.station_id}"
-                                    data-s2-id="${s2.station_id}"
-                                    points="${polyPts}" fill="none"
-                                    stroke="transparent" stroke-width="${(Math.max(26, baseWidth + 12)).toFixed(1)}"
-                                    stroke-linecap="round" stroke-linejoin="round" />
-                            `;
+                            trackHitsHtml += renderTrackGeom(
+                                `class="svg-track-hit" data-line-code="${escapeHtml(line.code)}" data-ls-id="${s1.id}" data-s1-id="${s1.station_id}" data-s2-id="${s2.station_id}" fill="none" stroke="transparent" stroke-width="${(Math.max(26, baseWidth + 12)).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"`
+                            );
                         }
 
                         // Halo separador en cruces de líneas para que las uniones e intersecciones se vean nítidas
                         if (visible && matchesInfra && !isClosed) {
-                            tracksCasingHtml += `
-                                <polyline points="${polyPts}" fill="none"
-                                    stroke="var(--bg-canvas)" stroke-width="${(baseWidth + 3.4).toFixed(1)}" stroke-opacity="0.88"
-                                    stroke-linecap="round" stroke-linejoin="round" />
-                            `;
+                            tracksCasingHtml += renderTrackGeom(
+                                `fill="none" stroke="var(--bg-canvas)" stroke-width="${(baseWidth + 3.4).toFixed(1)}" stroke-opacity="0.88" stroke-linecap="round" stroke-linejoin="round"`
+                            );
                         }
 
                         // Simbología de ingeniería constructiva y tipología de red
                         if (isClosed) {
-                            tracksHtml += `
-                                <polyline points="${polyPts}" fill="none"
-                                    stroke="#F5D0D0" stroke-width="${(baseWidth + 4.4).toFixed(1)}" stroke-opacity="${segOpacity * 0.9}"
-                                    stroke-linecap="round" stroke-linejoin="round" />
-                                <polyline points="${polyPts}" fill="none"
-                                    stroke="#9B2C2C" stroke-width="${(baseWidth * 0.66).toFixed(1)}" stroke-opacity="${segOpacity * 0.85}"
-                                    stroke-dasharray="11 8" stroke-linecap="round" stroke-linejoin="round" />
-                            `;
+                            tracksHtml += renderTrackGeom(
+                                `fill="none" stroke="#F5D0D0" stroke-width="${(baseWidth + 4.4).toFixed(1)}" stroke-opacity="${segOpacity * 0.9}" stroke-linecap="round" stroke-linejoin="round"`
+                            );
+                            tracksHtml += renderTrackGeom(
+                                `fill="none" stroke="#9B2C2C" stroke-width="${(baseWidth * 0.66).toFixed(1)}" stroke-opacity="${segOpacity * 0.85}" stroke-dasharray="11 8" stroke-linecap="round" stroke-linejoin="round"`
+                            );
                         } else if (isConst) {
-                            tracksHtml += `
-                                <polyline points="${polyPts}" fill="none"
-                                    stroke="${strokeColor}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity * 0.88}"
-                                    stroke-dasharray="16 10" stroke-linecap="round" stroke-linejoin="round" />
-                            `;
+                            tracksHtml += renderTrackGeom(
+                                `fill="none" stroke="${strokeColor}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity * 0.88}" stroke-dasharray="16 10" stroke-linecap="round" stroke-linejoin="round"`
+                            );
                         } else if (isBrt) {
-                            tracksHtml += `
-                                <polyline points="${polyPts}" fill="none"
-                                    stroke="${strokeColor}" stroke-width="${(baseWidth + 1.8).toFixed(1)}" stroke-opacity="${segOpacity}"
-                                    stroke-linecap="round" stroke-linejoin="round" />
-                                <polyline points="${polyPts}" fill="none"
-                                    stroke="#FFFFFF" stroke-width="${(3.8 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.95}"
-                                    stroke-dasharray="9 6" stroke-linecap="round" stroke-linejoin="round" />
-                            `;
+                            tracksHtml += renderTrackGeom(
+                                `fill="none" stroke="${strokeColor}" stroke-width="${(baseWidth + 1.8).toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="round" stroke-linejoin="round"`
+                            );
+                            tracksHtml += renderTrackGeom(
+                                `fill="none" stroke="#FFFFFF" stroke-width="${(3.8 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.95}" stroke-dasharray="9 6" stroke-linecap="round" stroke-linejoin="round"`
+                            );
                         } else {
                             if (s1.segment_infrastructure === "elevado") {
-                                tracksHtml += `
-                                    <polyline points="${polyPts}" fill="none"
-                                        stroke="#182026" stroke-width="${(baseWidth + 4.8).toFixed(1)}" stroke-opacity="${segOpacity * 0.36}"
-                                        stroke-linecap="butt" stroke-linejoin="round" />
-                                    <polyline points="${polyPts}" fill="none"
-                                        stroke="#FFFFFF" stroke-width="${(baseWidth + 2.2).toFixed(1)}" stroke-opacity="${segOpacity * 0.94}"
-                                        stroke-linecap="butt" stroke-linejoin="round" />
-                                `;
+                                tracksHtml += renderTrackGeom(
+                                    `fill="none" stroke="#182026" stroke-width="${(baseWidth + 4.8).toFixed(1)}" stroke-opacity="${segOpacity * 0.36}" stroke-linecap="butt" stroke-linejoin="round"`
+                                );
+                                tracksHtml += renderTrackGeom(
+                                    `fill="none" stroke="#FFFFFF" stroke-width="${(baseWidth + 2.2).toFixed(1)}" stroke-opacity="${segOpacity * 0.94}" stroke-linecap="butt" stroke-linejoin="round"`
+                                );
                             } else if (s1.segment_infrastructure === "tunel_profundo") {
-                                tracksHtml += `
-                                    <polyline points="${polyPts}" fill="none"
-                                        stroke="#182026" stroke-width="${(baseWidth + 4.0).toFixed(1)}" stroke-opacity="${segOpacity * 0.38}"
-                                        stroke-dasharray="7 5" stroke-linejoin="round" />
-                                `;
+                                tracksHtml += renderTrackGeom(
+                                    `fill="none" stroke="#182026" stroke-width="${(baseWidth + 4.0).toFixed(1)}" stroke-opacity="${segOpacity * 0.38}" stroke-dasharray="7 5" stroke-linejoin="round"`
+                                );
                             }
 
-                            tracksHtml += `
-                                <polyline points="${polyPts}" fill="none"
-                                    stroke="${strokeColor}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity}"
-                                    stroke-linecap="round" stroke-linejoin="round" />
-                            `;
+                            tracksHtml += renderTrackGeom(
+                                `fill="none" stroke="${strokeColor}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="round" stroke-linejoin="round"`
+                            );
 
                             if (s1.segment_infrastructure === "superficial") {
-                                tracksHtml += `
-                                    <polyline points="${polyPts}" fill="none"
-                                        stroke="#FFFFFF" stroke-width="${(3.0 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.80}"
-                                        stroke-dasharray="3.5 7.5" stroke-linejoin="round" />
-                                `;
+                                tracksHtml += renderTrackGeom(
+                                    `fill="none" stroke="#FFFFFF" stroke-width="${(3.0 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.80}" stroke-dasharray="3.5 7.5" stroke-linejoin="round"`
+                                );
                             }
                         }
                     }
@@ -9537,6 +9819,27 @@
             }
         },
 
+        async circularizeLine(lineCode) {
+            try {
+                const res = await ApiClient.circularizeLine(lineCode, { morph_neighbors: true });
+                if (!res.ok) {
+                    showToast(res.error || "No se pudo dar forma circular a la línea");
+                    return;
+                }
+                const payload = res.data || res;
+                await refreshNetworkDataAndRender(true);
+                this.loadLineIntoEditor(lineCode);
+                if (NetworkStore.viewMode === "geo" && typeof GeoMapEngine !== "undefined") {
+                    GeoMapEngine.renderGeoNetwork();
+                }
+                const msgMode = res.server ? "" : " (guardado localmente)";
+                showToast(`⭕ Línea ${lineCode} en círculo perfecto estilo Moscú (${payload.stops_count || ""} paradas · orden conservado)${msgMode}`);
+            } catch (err) {
+                console.error(err);
+                showToast("Error al circularizar la línea");
+            }
+        },
+
         async autoAlignStation(stationId) {
             const stId = Number(stationId);
             const st = NetworkStore.stationsById.get(stId);
@@ -10743,6 +11046,12 @@
                 } catch (err) {
                     showToast("Error al enderezar trazos");
                 }
+            });
+
+            document.getElementById("btnCircularizeLine")?.addEventListener("click", async () => {
+                const code = document.getElementById("editLineSelect")?.value;
+                if (!code) return;
+                await this.circularizeLine(code);
             });
 
             document.getElementById("btnAddStationToRoute")?.addEventListener("click", () => {

@@ -2,7 +2,7 @@
   "version": 1,
   "created_stations": [
     {
-      "code": "estacion-u-88f01b08",
+      "code": "estacion-u-eae9235b",
       "name": "Estación Ficticia Parque Oriente",
       "x": 3200.0,
       "y": 1500.0,
@@ -50,8 +50,8 @@
         "chainage_km": 1.782,
         "waypoints": [
           [
-            1163.2,
-            2019.5
+            1185.3,
+            2015.8
           ]
         ],
         "correspondences_text": ""
@@ -143,8 +143,8 @@
         "chainage_km": 14.868,
         "waypoints": [
           [
-            1641.6,
-            2497.9
+            1645.4,
+            2492.8
           ]
         ],
         "correspondences_text": ""
@@ -412,8 +412,8 @@
         "chainage_km": 51.226,
         "waypoints": [
           [
-            3395.7,
-            2019.5
+            3370.9,
+            2016.4
           ]
         ],
         "correspondences_text": ""
@@ -485,8 +485,8 @@
         "chainage_km": 3.768,
         "waypoints": [
           [
-            3076.8,
-            2178.9
+            3023.4,
+            2161.1
           ]
         ],
         "correspondences_text": ""
@@ -756,8 +756,8 @@
         "chainage_km": 7.587,
         "waypoints": [
           [
-            2917.3,
-            1222.1
+            2894.5,
+            1240.3
           ]
         ],
         "correspondences_text": ""
@@ -794,8 +794,8 @@
         "chainage_km": 12.627,
         "waypoints": [
           [
-            3076.8,
-            1381.6
+            3008.5,
+            1415.7
           ]
         ],
         "correspondences_text": ""
@@ -986,8 +986,8 @@
         "chainage_km": 38.515,
         "waypoints": [
           [
-            3395.7,
-            1381.6
+            3309.4,
+            1414.0
           ]
         ],
         "correspondences_text": ""
@@ -1290,8 +1290,8 @@
         "chainage_km": 32.488,
         "waypoints": [
           [
-            684.8,
-            2657.3
+            748.4,
+            2622.0
           ]
         ],
         "correspondences_text": ""
@@ -1561,8 +1561,8 @@
         "chainage_km": 20.468,
         "waypoints": [
           [
-            525.4,
-            2816.8
+            578.8,
+            2784.8
           ]
         ],
         "correspondences_text": ""
@@ -1810,8 +1810,8 @@
         "chainage_km": 28.322,
         "waypoints": [
           [
-            2598.4,
-            3295.2
+            2627.3,
+            3382.0
           ]
         ],
         "correspondences_text": ""
@@ -1927,8 +1927,8 @@
         "chainage_km": 5.452,
         "waypoints": [
           [
-            525.4,
-            1062.7
+            604.6,
+            1102.3
           ]
         ],
         "correspondences_text": ""
@@ -2053,8 +2053,8 @@
         "chainage_km": 23.499,
         "waypoints": [
           [
-            206.4,
-            2019.5
+            226.5,
+            2017.8
           ]
         ],
         "correspondences_text": ""
@@ -2146,8 +2146,8 @@
         "chainage_km": 46.619,
         "waypoints": [
           [
-            525.4,
-            3135.7
+            552.4,
+            3114.1
           ]
         ],
         "correspondences_text": ""
@@ -2329,8 +2329,8 @@
         "chainage_km": 7.505,
         "waypoints": [
           [
-            1163.2,
-            584.3
+            1186.6,
+            615.5
           ]
         ],
         "correspondences_text": ""
@@ -2422,8 +2422,8 @@
         "chainage_km": 19.513,
         "waypoints": [
           [
-            525.4,
-            584.3
+            552.3,
+            605.8
           ]
         ],
         "correspondences_text": ""
@@ -2583,8 +2583,8 @@
         "chainage_km": 8.773,
         "waypoints": [
           [
-            3714.6,
-            2338.4
+            3651.9,
+            2319.6
           ]
         ],
         "correspondences_text": ""
@@ -2643,8 +2643,8 @@
         "chainage_km": 15.943,
         "waypoints": [
           [
-            4033.6,
-            2657.3
+            3932.7,
+            2615.3
           ]
         ],
         "correspondences_text": ""
@@ -2859,8 +2859,8 @@
         "chainage_km": 19.209,
         "waypoints": [
           [
-            3714.6,
-            584.3
+            3687.6,
+            605.9
           ]
         ],
         "correspondences_text": ""
@@ -2976,8 +2976,8 @@
         "chainage_km": 5.193,
         "waypoints": [
           [
-            1641.6,
-            3773.6
+            1614.0,
+            3884.0
           ]
         ],
         "correspondences_text": ""
@@ -3146,8 +3146,8 @@
         "chainage_km": 31.158,
         "waypoints": [
           [
-            3076.8,
-            3773.6
+            3090.3,
+            3800.7
           ]
         ],
         "correspondences_text": ""
@@ -3571,8 +3571,8 @@
         "chainage_km": 34.841,
         "waypoints": [
           [
-            2598.4,
-            1062.7
+            2593.4,
+            1071.0
           ]
         ],
         "correspondences_text": ""
@@ -3842,8 +3842,8 @@
         "chainage_km": 23.015,
         "waypoints": [
           [
-            1322.7,
-            2497.9
+            1345.5,
+            2479.7
           ]
         ],
         "correspondences_text": ""
@@ -3970,8 +3970,8 @@
         "chainage_km": 5.136,
         "waypoints": [
           [
-            1801.1,
-            584.3
+            1773.5,
+            473.9
           ]
         ],
         "correspondences_text": ""

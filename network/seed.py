@@ -15,6 +15,7 @@ from django.db import transaction
 
 from .models import CityOutline, LineStation, OperationalAlert, Station, TransitLine, UserNetworkEditLayer
 from .ridership import calibrate_network_ridership
+from .circular_layout import circularize_line_a_in_db
 
 
 RUTA_CARTOGRAFIA_DIR = Path(settings.BASE_DIR) / "cartografia"
@@ -443,6 +444,9 @@ def seed_database(force_reset: bool = False) -> Dict[str, Any]:
                 acum_km += float(trs[seq_idx]["longitud_km"])
 
     LineStation.objects.bulk_create(lista_linestations_bulk)
+
+    # Proyectar Línea A (Circuito Periférico) como anillo circular estilo Metro de Moscú preservando orden de paradas
+    circularize_line_a_in_db(persist=True)
 
     # Calibrar afluencias y ocupaciones realistas para Ciudad de Ámbaro (35M hab.)
     calibrated_lines = list(TransitLine.objects.prefetch_related("line_stations__station").all())

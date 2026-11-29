@@ -3223,3 +3223,53 @@ def api_auto_dispatch_demand(request):
         "dispatches": dispatches,
         "alerts_created": alerts_created,
     })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def api_circularize_line(request, line_code):
+    """
+    Proyecta las estaciones principales de una línea sobre una circunferencia perfecta
+    (estilo Metro de Moscú / Línea Koltsevaya) sin alterar el orden ni secuencia de paradas.
+    """
+    from .circular_layout import circularize_circular_line
+
+    line = get_object_or_404(TransitLine, code=line_code)
+    try:
+        payload = json.loads(request.body.decode("utf-8") or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    target_radius = payload.get("target_radius")
+    if target_radius is not None:
+        try:
+            target_radius = float(target_radius)
+            if target_radius < 100.0 or target_radius > 5000.0:
+                return JsonResponse({"error": "target_radius debe estar entre 100 y 5000 px."}, status=400)
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "target_radius inválido."}, status=400)
+
+    morph_neighbors = bool(payload.get("morph_neighbors", True))
+    center_param = payload.get("center")
+    center_tuple = None
+    if isinstance(center_param, (list, tuple)) and len(center_param) >= 2:
+        try:
+            center_tuple = (float(center_param[0]), float(center_param[1]))
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "center inválido."}, status=400)
+
+    try:
+        res = circularize_circular_line(
+            line,
+            target_radius=target_radius,
+            center=center_tuple,
+            morph_neighbors=morph_neighbors,
+            persist=True,
+            mark_custom_modified=True,
+        )
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=400)
+
+    export_user_network_layer()
+    return JsonResponse({"ok": True, **res})
+

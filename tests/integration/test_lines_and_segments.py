@@ -849,3 +849,62 @@ class TestLineSegmentsAndWaypointsEndpoints:
         )
         assert resp_bad.status_code == 400
 
+    def test_circularize_line_endpoint_preserves_order_and_radius(self, api_client, minimal_network, monkeypatch, tmp_path):
+        """Verifica POST /api/lines/<code>/circularize/ sin cambiar secuencia de paradas y con validación <4."""
+        import math
+        from network import seed
+
+        layer_path = tmp_path / "user_network_edits.json"
+        monkeypatch.setattr(seed, "RUTA_USER_EDITS_JSON", layer_path)
+
+        line_1 = minimal_network["line_1"]
+        # minimal_network tiene solo 2 estaciones en line_1 -> debe devolver 400
+        resp_short = api_client.post(
+            f"/api/lines/{line_1.code}/circularize/",
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        assert resp_short.status_code == 400
+
+        # Agregar 4 estaciones adicionales en secuencia ordenada para formar un circuito de 6 paradas
+        extra_coords = [
+            (2500.0, 1860.0),
+            (2320.0, 2240.0),
+            (1920.0, 2240.0),
+            (1720.0, 1860.0),
+        ]
+        for idx, (ex, ey) in enumerate(extra_coords, start=2):
+            st = Station.objects.create(code=f"circ-extra-{idx}", name=f"Circ {idx}", x=ex, y=ey, lat=19.42, lng=-99.14)
+            LineStation.objects.create(line=line_1, station=st, sequence=idx, branch="main", waypoints=[[ex + 10, ey - 10]])
+
+        expected_order = list(
+            LineStation.objects.filter(line=line_1, branch="main")
+            .order_by("sequence")
+            .values_list("station_id", flat=True)
+        )
+
+        resp_ok = api_client.post(
+            f"/api/lines/{line_1.code}/circularize/",
+            data=json.dumps({"target_radius": 900.0, "center": [2120.0, 1860.0]}),
+            content_type="application/json",
+        )
+        assert resp_ok.status_code == 200
+        body = resp_ok.json()
+        assert body["ok"] is True
+        assert body["order_preserved"] is True
+        assert body["radius"] == 900.0
+        assert body["stops_count"] == 6
+
+        line_1.refresh_from_db()
+        assert line_1.is_circular is True
+        reloaded = list(
+            LineStation.objects.filter(line=line_1, branch="main")
+            .select_related("station")
+            .order_by("sequence")
+        )
+        assert [ls.station_id for ls in reloaded] == expected_order
+        for ls in reloaded:
+            assert ls.waypoints == []
+            assert abs(math.hypot(ls.station.x - 2120.0, ls.station.y - 1860.0) - 900.0) <= 0.2
+
+

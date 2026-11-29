@@ -280,3 +280,60 @@ class TestStationUpdateEndpoint:
         assert station.name == "Felipe Escamilla"
         assert "(" not in station.name
         assert ")" not in station.name
+
+    def test_create_extra_station_connects_to_closest_interior_segment_even_beyond_75px(self, api_client, line_factory, station_factory):
+        """
+        Regresión crítica: al agregar una estación extra a una línea existente cerca de un tramo
+        intermedio (incluso a > 75 px de distancia perpendicular), debe insertarse en el tramo
+        más cercano y NO conectarse con la estación terminal lejana.
+        """
+        ln = line_factory(code="EX1", name="Línea Extra 1")
+        s0 = station_factory(code="ex-0", name="Origen EX1", x=1000.0, y=1000.0, is_terminal=True, terminal_lines=["EX1"])
+        s1 = station_factory(code="ex-1", name="Centro EX1", x=1500.0, y=1000.0)
+        s2 = station_factory(code="ex-2", name="Paso EX1", x=2000.0, y=1000.0)
+        s3 = station_factory(code="ex-3", name="Terminal Lejana EX1", x=3000.0, y=1000.0, is_terminal=True, terminal_lines=["EX1"])
+        for idx, st in enumerate([s0, s1, s2, s3]):
+            LineStation.objects.create(line=ln, station=st, sequence=idx, branch="main")
+
+        # Ubicada a 140 px perpendicular del tramo Centro(1500,1000) -> Paso(2000,1000)
+        resp = api_client.post(
+            "/api/stations/create/",
+            data=json.dumps({
+                "name": "Estación Extra Cercana",
+                "x": 1720.0,
+                "y": 1140.0,
+                "lines": ["EX1"],
+            }),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        new_id = resp.json()["station"]["id"]
+
+        ordered_ids = list(
+            LineStation.objects.filter(line=ln, branch="main")
+            .order_by("sequence")
+            .values_list("station_id", flat=True)
+        )
+        assert ordered_ids == [s0.id, s1.id, new_id, s2.id, s3.id]
+
+    def test_weather_edomex_norte_endpoint_returns_valid_protocol(self, api_client, db):
+        """Verifica que /api/weather/edomex-norte/ entregue clima y protocolo de frenado/velocidad."""
+        resp = api_client.get("/api/weather/edomex-norte/")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert "Norte del Estado de México" in data["location"]
+        assert data["timezone"] == "America/Mexico_City"
+        assert "protocol" in data
+        assert "braking_multiplier" in data["protocol"]
+        assert "surface_speed_factor" in data["protocol"]
+        assert "elevated_speed_factor" in data["protocol"]
+
+    def test_simulate_alert_excludes_weather_category_and_uses_real_entities(self, api_client, minimal_network):
+        """Verifica que la simulación aleatoria genere incidentes operativos no climáticos."""
+        resp = api_client.post("/api/alerts/simulate/", data=json.dumps({}), content_type="application/json")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["alert"]["category"] != "weather"
+        assert data["alert"]["line_code"] in {"1", "2"}
+

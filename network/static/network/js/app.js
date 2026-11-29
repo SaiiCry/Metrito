@@ -48,8 +48,64 @@
         activeLineCode: "1",
         selectedStationId: null,
         selectedTrainId: null,
+        alertFilter: "all",
         simSpeedMultiplier: 1,
-        operationalTimeSec: 6 * 3600 + 30 * 60, // 06:30:00 AM
+        operationalTimeSec: 6 * 3600 + 30 * 60, // Sincronizado en vivo con America/Mexico_City
+
+        // =====================================================================
+        // MOTOR DE RELOJ REAL DE MÉXICO (America/Mexico_City)
+        // =====================================================================
+        getMexicoNowParts() {
+            const now = new Date();
+            try {
+                const fmt = new Intl.DateTimeFormat("es-MX", {
+                    timeZone: "America/Mexico_City",
+                    year: "numeric",
+                    month: "2-digit",
+                    day: "2-digit",
+                    weekday: "short",
+                    hour: "2-digit",
+                    minute: "2-digit",
+                    second: "2-digit",
+                    hourCycle: "h23"
+                });
+                const parts = {};
+                for (const p of fmt.formatToParts(now)) {
+                    parts[p.type] = p.value;
+                }
+                const hh = parseInt(parts.hour || "0", 10);
+                const mm = parseInt(parts.minute || "0", 10);
+                const ss = parseInt(parts.second || "0", 10);
+                const timeStr = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+                const monthNames = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+                const mIdx = Math.max(0, Math.min(11, parseInt(parts.month || "1", 10) - 1));
+                const dateShort = `${(parts.weekday || "").replace(".", "")} ${parts.day || ""} ${monthNames[mIdx]}`.trim();
+                return {
+                    hour: hh,
+                    minute: mm,
+                    second: ss,
+                    month: mIdx + 1,
+                    totalSec: hh * 3600 + mm * 60 + ss,
+                    timeStr,
+                    dateShort,
+                    isPeak: (hh >= 7 && hh <= 9) || (hh >= 17 && hh <= 20)
+                };
+            } catch (e) {
+                const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+                const mx = new Date(utcMs - 6 * 3600000);
+                const hh = mx.getHours(), mm = mx.getMinutes(), ss = mx.getSeconds();
+                return {
+                    hour: hh,
+                    minute: mm,
+                    second: ss,
+                    month: mx.getMonth() + 1,
+                    totalSec: hh * 3600 + mm * 60 + ss,
+                    timeStr: `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`,
+                    dateShort: "MX CST",
+                    isPeak: (hh >= 7 && hh <= 9) || (hh >= 17 && hh <= 20)
+                };
+            }
+        },
 
         async fetchAll(customFetch = globalThis.fetch) {
             let resp;
@@ -93,7 +149,11 @@
             this.cityOutlines = data.city_outlines || [];
             this.lines = data.lines || [];
             this.stations = data.stations || [];
-            this.alerts = data.alerts || [];
+            const realtimeOnly = (this.alerts || []).filter(
+                a => typeof a.id === "string" && (a.id.startsWith("rt-") || a.id.startsWith("weather-") || a.id.startsWith("local-"))
+            );
+            const serverAlerts = data.alerts || [];
+            this.alerts = [...realtimeOnly, ...serverAlerts];
             this.kpis = data.kpis || {};
 
             this.linesByCode.clear();
@@ -218,34 +278,180 @@
     // =========================================================================
     // 1B. CLIENTE DE API CON PERSISTENCIA DUAL (ONLINE / BACKEND + OFFLINE / GITHUB PAGES)
     // =========================================================================
-    // Helper: Encuentra el tramo adyacente más cercano a (x, y) en una línea para inserción limpia
-    function findBestSegmentForPoint(lineCode, x, y, maxDistance = 75) {
+    // Helper: Distancia mínima punto-segmento y punto-polilínea para inserción topológica por cercanía
+    function pointToSegmentDist(px, py, ax, ay, bx, by) {
+        const dx = bx - ax;
+        const dy = by - ay;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq <= 1e-6) return Math.hypot(px - ax, py - ay);
+        const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+        const projX = ax + t * dx;
+        const projY = ay + t * dy;
+        return Math.hypot(px - projX, py - projY);
+    }
+
+    function pointToPolylineDist(px, py, pts) {
+        if (!pts || pts.length === 0) return Infinity;
+        if (pts.length === 1) return Math.hypot(px - pts[0][0], py - pts[0][1]);
+        let best = Infinity;
+        for (let k = 0; k < pts.length - 1; k++) {
+            const d = pointToSegmentDist(px, py, pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1]);
+            if (d < best) best = d;
+        }
+        return best;
+    }
+
+    function findBestInsertionForLine(lineCode, x, y, preferredS1Id = null, preferredS2Id = null) {
         const ln = NetworkStore.linesByCode.get(lineCode);
-        if (!ln || !Array.isArray(ln.stops) || ln.stops.length < 2) return null;
-        let bestDist = Infinity;
-        let bestPair = null;
-        for (let i = 0; i < ln.stops.length - 1; i++) {
-            const s1 = ln.stops[i];
-            const s2 = ln.stops[i + 1];
-            const st1 = NetworkStore.stationsById.get(s1.station_id);
-            const st2 = NetworkStore.stationsById.get(s2.station_id);
-            if (!st1 || !st2) continue;
-            const dx = st2.x - st1.x;
-            const dy = st2.y - st1.y;
-            const lenSq = dx * dx + dy * dy;
-            if (lenSq === 0) continue;
-            let t = ((x - st1.x) * dx + (y - st1.y) * dy) / lenSq;
-            if (t < -0.05 || t > 1.05) continue;
-            t = Math.max(0, Math.min(1, t));
-            const projX = st1.x + t * dx;
-            const projY = st1.y + t * dy;
-            const dist = Math.hypot(x - projX, y - projY);
-            if (dist < bestDist) {
-                bestDist = dist;
-                bestPair = { s1Id: s1.station_id, s2Id: s2.station_id, insertIdx: i + 1, dist };
+        if (!ln || !Array.isArray(ln.stops) || ln.stops.length === 0) {
+            return { branch: "main", insertIdx: 0, splitStopIdx: -1, s1Id: null, s2Id: null, dist: 0 };
+        }
+        const px = Number(x);
+        const py = Number(y);
+
+        if (preferredS1Id && preferredS2Id) {
+            const i1 = ln.stops.findIndex(s => Number(s.station_id) === Number(preferredS1Id));
+            const i2 = ln.stops.findIndex(s => Number(s.station_id) === Number(preferredS2Id));
+            if (i1 >= 0 && i2 >= 0 && (ln.stops[i1].branch || "main") === (ln.stops[i2].branch || "main")) {
+                const minIdx = Math.min(i1, i2);
+                const maxIdx = Math.max(i1, i2);
+                const insertIdx = (maxIdx === minIdx + 1) ? maxIdx : minIdx + 1;
+                return {
+                    branch: ln.stops[minIdx].branch || "main",
+                    insertIdx,
+                    splitStopIdx: minIdx,
+                    s1Id: ln.stops[minIdx].station_id,
+                    s2Id: ln.stops[maxIdx].station_id,
+                    dist: 0
+                };
             }
         }
-        return (bestDist <= maxDistance) ? bestPair : null;
+
+        // Agrupar por rama preservando el índice global en ln.stops
+        const branches = new Map();
+        ln.stops.forEach((stop, globalIdx) => {
+            const b = stop.branch || "main";
+            if (!branches.has(b)) branches.set(b, []);
+            branches.get(b).push({ stop, globalIdx });
+        });
+
+        let bestOverall = null;
+        for (const [branchName, entries] of branches.entries()) {
+            const n = entries.length;
+            if (n === 1) {
+                const st0 = NetworkStore.stationsById.get(entries[0].stop.station_id) || entries[0].stop;
+                const d0 = Math.hypot(px - Number(st0.x), py - Number(st0.y));
+                const cand = {
+                    cost: d0,
+                    branch: branchName,
+                    insertIdx: entries[0].globalIdx + 1,
+                    splitStopIdx: -1,
+                    s1Id: entries[0].stop.station_id,
+                    s2Id: null,
+                    dist: d0
+                };
+                if (!bestOverall || cand.cost < bestOverall.cost) bestOverall = cand;
+                continue;
+            }
+
+            let nearestIdx = 0;
+            let minStDist = Infinity;
+            for (let i = 0; i < n; i++) {
+                const st = NetworkStore.stationsById.get(entries[i].stop.station_id) || entries[i].stop;
+                const d = Math.hypot(px - Number(st.x), py - Number(st.y));
+                if (d < minStDist) {
+                    minStDist = d;
+                    nearestIdx = i;
+                }
+            }
+
+            const isCirc = Boolean(ln.is_circular && branchName === "main");
+            const segLimit = isCirc ? n : (n - 1);
+            let bestSegCand = null;
+            let bestSegDist = Infinity;
+
+            for (let i = 0; i < segLimit; i++) {
+                const eA = entries[i];
+                const eB = entries[(i + 1) % n];
+                const stA = NetworkStore.stationsById.get(eA.stop.station_id) || eA.stop;
+                const stB = NetworkStore.stationsById.get(eB.stop.station_id) || eB.stop;
+                const ax = Number(stA.x), ay = Number(stA.y);
+                const bx = Number(stB.x), by = Number(stB.y);
+                const wps = Array.isArray(eA.stop.waypoints) ? eA.stop.waypoints : [];
+                const pts = [[ax, ay], ...wps.map(w => [Number(w[0]), Number(w[1])]), [bx, by]];
+                const segDist = pointToPolylineDist(px, py, pts);
+                const direct = Math.hypot(bx - ax, by - ay);
+                const detour = (Math.hypot(px - ax, py - ay) + Math.hypot(bx - px, by - py)) - direct;
+                const cost = (segDist * 1.4) + (detour * 0.6);
+
+                if (!bestSegCand || cost < bestSegCand.cost) {
+                    bestSegDist = segDist;
+                    bestSegCand = {
+                        cost,
+                        branch: branchName,
+                        insertIdx: eA.globalIdx + 1,
+                        splitStopIdx: eA.globalIdx,
+                        s1Id: eA.stop.station_id,
+                        s2Id: eB.stop.station_id,
+                        dist: segDist
+                    };
+                }
+            }
+
+            let chosen = bestSegCand;
+            if (!isCirc) {
+                if (nearestIdx === 0) {
+                    const s0 = NetworkStore.stationsById.get(entries[0].stop.station_id) || entries[0].stop;
+                    const s1 = NetworkStore.stationsById.get(entries[1].stop.station_id) || entries[1].stop;
+                    const vx = px - Number(s0.x), vy = py - Number(s0.y);
+                    const ix = Number(s1.x) - Number(s0.x), iy = Number(s1.y) - Number(s0.y);
+                    const d0 = Math.hypot(vx, vy);
+                    if ((vx * ix + vy * iy) < 0 && d0 <= (bestSegDist * 1.05 + 1e-6)) {
+                        const termCand = {
+                            cost: d0,
+                            branch: branchName,
+                            insertIdx: entries[0].globalIdx,
+                            splitStopIdx: -1,
+                            s1Id: entries[0].stop.station_id,
+                            s2Id: null,
+                            dist: d0
+                        };
+                        if (!chosen || termCand.cost <= chosen.cost) chosen = termCand;
+                    }
+                }
+                if (nearestIdx === n - 1) {
+                    const sn = NetworkStore.stationsById.get(entries[n - 1].stop.station_id) || entries[n - 1].stop;
+                    const sp = NetworkStore.stationsById.get(entries[n - 2].stop.station_id) || entries[n - 2].stop;
+                    const vx = px - Number(sn.x), vy = py - Number(sn.y);
+                    const ix = Number(sp.x) - Number(sn.x), iy = Number(sp.y) - Number(sn.y);
+                    const dn = Math.hypot(vx, vy);
+                    if ((vx * ix + vy * iy) < 0 && dn <= (bestSegDist * 1.05 + 1e-6)) {
+                        const termCand = {
+                            cost: dn,
+                            branch: branchName,
+                            insertIdx: entries[n - 1].globalIdx + 1,
+                            splitStopIdx: -1,
+                            s1Id: entries[n - 1].stop.station_id,
+                            s2Id: null,
+                            dist: dn
+                        };
+                        if (!chosen || termCand.cost <= chosen.cost) chosen = termCand;
+                    }
+                }
+            }
+
+            if (chosen && (!bestOverall || chosen.cost < bestOverall.cost)) {
+                bestOverall = chosen;
+            }
+        }
+
+        return bestOverall || { branch: "main", insertIdx: ln.stops.length, splitStopIdx: -1, s1Id: null, s2Id: null, dist: 0 };
+    }
+
+    function findBestSegmentForPoint(lineCode, x, y, maxDistance = 75) {
+        const res = findBestInsertionForLine(lineCode, x, y);
+        if (!res || res.s1Id == null || res.s2Id == null) return null;
+        return (res.dist <= maxDistance) ? res : null;
     }
 
     const ApiClient = {
@@ -736,14 +942,28 @@
                             if (!Array.isArray(ln.stops)) ln.stops = [];
                             const hasStop = ln.stops.some(s => s.station_id === st1.id || s.station_code === st1.code);
                             if (!hasStop) {
-                                ln.stops.push({
+                                const ins = findBestInsertionForLine(code, st1.x, st1.y);
+                                if (ins.splitStopIdx >= 0 && ln.stops[ins.splitStopIdx]) {
+                                    ln.stops[ins.splitStopIdx].waypoints = [];
+                                }
+                                const newStopObj = {
                                     id: Date.now() + Math.floor(Math.random() * 1000),
                                     station_id: st1.id,
                                     station_code: st1.code,
                                     station_name: st1.name,
-                                    sequence: ln.stops.length,
-                                    branch: "main",
+                                    sequence: 0,
+                                    branch: ins.branch || "main",
+                                    segment_infrastructure: st1.infrastructure_type || "subterraneo",
+                                    segment_status: st1.operational_status || "operational",
+                                    depth_meters: st1.depth_meters ?? -10.0,
                                     waypoints: []
+                                };
+                                ln.stops.splice(ins.insertIdx, 0, newStopObj);
+                                const branchCounters = {};
+                                ln.stops.forEach(s => {
+                                    const b = s.branch || "main";
+                                    s.sequence = branchCounters[b] || 0;
+                                    branchCounters[b] = s.sequence + 1;
                                 });
                                 ln.declared_stations_count = ln.stops.length;
                                 ln.is_custom_modified = true;
@@ -833,14 +1053,27 @@
                     } else if (payload.primary_line) {
                         const ln = NetworkStore.linesByCode.get(payload.primary_line);
                         if (ln && Array.isArray(ln.stops) && !ln.stops.some(s => s.station_id === stId)) {
-                            ln.stops.push({
+                            const ins = findBestInsertionForLine(payload.primary_line, st.x, st.y);
+                            if (ins.splitStopIdx >= 0 && ln.stops[ins.splitStopIdx]) {
+                                ln.stops[ins.splitStopIdx].waypoints = [];
+                            }
+                            ln.stops.splice(ins.insertIdx, 0, {
                                 id: Date.now() + 1,
                                 station_id: stId,
                                 station_code: st.code,
                                 station_name: st.name,
-                                sequence: ln.stops.length,
-                                branch: "main",
+                                sequence: 0,
+                                branch: ins.branch || "main",
+                                segment_infrastructure: st.infrastructure_type || "subterraneo",
+                                segment_status: st.operational_status || "operational",
+                                depth_meters: st.depth_meters ?? -10.0,
                                 waypoints: []
+                            });
+                            const branchCounters = {};
+                            ln.stops.forEach(s => {
+                                const b = s.branch || "main";
+                                s.sequence = branchCounters[b] || 0;
+                                branchCounters[b] = s.sequence + 1;
                             });
                             ln.declared_stations_count = ln.stops.length;
                         }
@@ -897,25 +1130,9 @@
                     const ln = NetworkStore.linesByCode.get(lineCode);
                     if (ln) {
                         if (!Array.isArray(ln.stops)) ln.stops = [];
-                        let s1Id = payload.s1_id ? Number(payload.s1_id) : null;
-                        let s2Id = payload.s2_id ? Number(payload.s2_id) : null;
-
-                        if (!s1Id && !s2Id && ln.stops.length >= 2) {
-                            const detected = findBestSegmentForPoint(lineCode, newSt.x, newSt.y);
-                            if (detected) {
-                                s1Id = detected.s1Id;
-                                s2Id = detected.s2Id;
-                            }
-                        }
-
-                        let insertIdx = -1;
-                        if (s1Id && s2Id) {
-                            const i1 = ln.stops.findIndex(s => Number(s.station_id) === s1Id);
-                            const i2 = ln.stops.findIndex(s => Number(s.station_id) === s2Id);
-                            if (i1 >= 0 && i2 >= 0) {
-                                insertIdx = Math.max(i1, i2) === i1 + 1 ? i2 : Math.min(i1, i2) + 1;
-                            }
-                        }
+                        const s1Id = payload.s1_id ? Number(payload.s1_id) : null;
+                        const s2Id = payload.s2_id ? Number(payload.s2_id) : null;
+                        const ins = findBestInsertionForLine(lineCode, newSt.x, newSt.y, s1Id, s2Id);
 
                         const newStopObj = {
                             id: Date.now() + 1,
@@ -923,27 +1140,26 @@
                             station_code: newSt.code,
                             station_name: newSt.name,
                             sequence: 0,
-                            branch: "main",
+                            branch: ins.branch || "main",
                             segment_infrastructure: newSt.infrastructure_type,
                             segment_status: newSt.operational_status,
                             depth_meters: newSt.depth_meters,
                             waypoints: []
                         };
 
-                        if (insertIdx >= 0) {
-                            if (insertIdx > 0 && ln.stops[insertIdx - 1]) {
-                                ln.stops[insertIdx - 1].waypoints = [];
-                            }
-                            ln.stops.splice(insertIdx, 0, newStopObj);
-                            newSt.is_terminal = false;
-                            newSt.terminal_lines = [];
-                        } else {
-                            ln.stops.push(newStopObj);
-                            newSt.is_terminal = false;
-                            newSt.terminal_lines = [];
+                        if (ins.splitStopIdx >= 0 && ln.stops[ins.splitStopIdx]) {
+                            ln.stops[ins.splitStopIdx].waypoints = [];
                         }
+                        ln.stops.splice(ins.insertIdx, 0, newStopObj);
+                        newSt.is_terminal = false;
+                        newSt.terminal_lines = [];
 
-                        ln.stops.forEach((s, idx) => { s.sequence = idx; });
+                        const branchCounters = {};
+                        ln.stops.forEach(s => {
+                            const b = s.branch || "main";
+                            s.sequence = branchCounters[b] || 0;
+                            branchCounters[b] = s.sequence + 1;
+                        });
                         ln.declared_stations_count = ln.stops.length;
                         ln.is_custom_modified = true;
                         if (updateStorage) {
@@ -1497,6 +1713,55 @@
                     is_transfer: true,
                     combined_lines: combinedLines
                 };
+            }
+
+            // O) Alertas en modo autónomo / local (para funcionar en GitHub Pages y modo sin servidor)
+            if (endpoint.includes("/alerts/create/")) {
+                const mx = NetworkStore.getMexicoNowParts();
+                const lineCode = payload?.line_code || null;
+                const ln = lineCode ? NetworkStore.linesByCode.get(lineCode) : null;
+                const newAlert = {
+                    id: `local-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+                    title: payload?.title || "Incidencia operativa PCCO",
+                    description: payload?.description || "Regulación de marcha activa.",
+                    severity: payload?.severity || "warning",
+                    category: payload?.category || "signaling",
+                    category_label: RealtimeAlertEngine.CATEGORY_LABELS[payload?.category || "signaling"] || "Operación PCCO",
+                    line_id: ln ? ln.id : null,
+                    line_code: ln ? ln.code : null,
+                    line_color: ln ? ln.color : "#64748b",
+                    station_id: payload?.station_id || null,
+                    station_name: payload?.station_name || null,
+                    speed_factor: Number(payload?.speed_factor ?? 0.75),
+                    delay_seconds: Number(payload?.delay_seconds ?? 45),
+                    is_active: true,
+                    created_at: mx.timeStr,
+                    createdAtMs: Date.now(),
+                    ttlSec: null,
+                    isRealtimeAuto: false
+                };
+                NetworkStore.alerts.unshift(newAlert);
+                RealtimeAlertEngine.recomputeLineSpeedFactors();
+                return { ok: true, server: false, alert_id: newAlert.id, alert: newAlert };
+            }
+
+            if (endpoint.includes("/alerts/simulate/")) {
+                const simAlert = RealtimeAlertEngine.generateRandomAlert(true);
+                return { ok: true, server: false, alert_id: simAlert.id, title: simAlert.title, alert: simAlert };
+            }
+
+            if (endpoint.includes("/alerts/") && endpoint.includes("/toggle/")) {
+                const match = endpoint.match(/\/alerts\/([^\/]+)\/toggle\//);
+                const alertId = match ? match[1] : null;
+                const target = NetworkStore.alerts.find(a => String(a.id) === String(alertId));
+                if (target) {
+                    target.is_active = !target.is_active;
+                    target.severity = target.is_active
+                        ? (target.originalSeverity || (target.severity === "resolved" ? "warning" : target.severity))
+                        : "resolved";
+                    RealtimeAlertEngine.recomputeLineSpeedFactors();
+                    return { ok: true, server: false, id: target.id, is_active: target.is_active };
+                }
             }
 
             return { ok: true, server: false };
@@ -2203,13 +2468,15 @@
                 lineCode = this.detectLineForConnection(st1, null);
                 this.setActiveLine(lineCode);
             }
+            const hasSource = this.segmentSourceStationId !== null;
             try {
                 const newName = `Estación ${NetworkStore.stations.length + 1}`;
                 const res = await ApiClient.post("/api/stations/create/", {
                     name: newName,
                     x: Math.round(x * 2) / 2,
                     y: Math.round(y * 2) / 2,
-                    initial_line: lineCode,
+                    initial_line: hasSource ? null : lineCode,
+                    lines: hasSource ? [] : [lineCode],
                     infrastructure_type: "subterraneo",
                     operational_status: "operational",
                     platforms_count: 2
@@ -2220,10 +2487,11 @@
                     return;
                 }
 
-                const newStId = res.created_id || (res.station ? res.station.id : null);
+                const resData = res.data || res;
+                const newStId = resData.created_id || (resData.station ? resData.station.id : (res.station ? res.station.id : null));
                 await refreshNetworkDataAndRender();
 
-                if (this.segmentSourceStationId !== null && newStId) {
+                if (hasSource && newStId) {
                     await this.connectStationsDirectly(this.segmentSourceStationId, newStId, lineCode);
                 } else if (newStId) {
                     this.segmentSourceStationId = newStId;
@@ -2961,8 +3229,6 @@
             const speedMult = NetworkStore.simSpeedMultiplier;
             if (speedMult > 0) {
                 const simDt = rawDt * speedMult;
-                NetworkStore.operationalTimeSec = (NetworkStore.operationalTimeSec + simDt) % 86400;
-                updateClockUI();
 
                 for (const train of this.trains) {
                     const line = NetworkStore.linesByCode.get(train.lineCode);
@@ -2971,21 +3237,81 @@
                     const baseSpeed = train.isPremium
                         ? (line.premium_speed_kmh || 100.0)
                         : (line.max_speed_kmh || 50.0);
-                    const alertFactor = line.effective_speed_factor || 1.0;
+                    const alertFactor = line.effective_speed_factor ?? 1.0;
+
+                    const currStop = train.routeStops[train.currentStopIndex];
+                    const nextIdx = this.getNextStopIndex(train);
+                    const nextStop = train.routeStops[nextIdx];
+                    const currentInfra = currStop?.segment_infrastructure || "subterraneo";
+                    const weatherFactor = (typeof WeatherEngine !== "undefined")
+                        ? WeatherEngine.getSpeedFactorForTrain(train, currentInfra)
+                        : 1.0;
+                    const brakingMult = (typeof WeatherEngine !== "undefined")
+                        ? WeatherEngine.getBrakingMultiplier(currentInfra)
+                        : 1.0;
+
+                    train.weatherFactor = weatherFactor;
+                    train.brakingMultiplier = brakingMult;
 
                     if (train.dwellRemainingSec > 0) {
                         train.dwellRemainingSec -= simDt;
                         train.currentSpeedKmh = 0;
+                        train.isBraking = true;
+                        train.brakingReason = "Detenido en andén";
                         if (train.dwellRemainingSec <= 0) {
                             train.dwellRemainingSec = 0;
-                            train.status = alertFactor < 0.85 ? "Marcha regulada PCCO" : (train.isPremium ? "Expreso en vía" : "En tránsito");
+                            train.isBraking = false;
+                            train.brakingReason = "";
+                            train.status = weatherFactor < 0.85
+                                ? `Marcha regulada por clima (${Math.round(weatherFactor * 100)}%)`
+                                : (alertFactor < 0.85 ? "Marcha regulada PCCO" : (train.isPremium ? "Expreso en vía" : "En tránsito"));
                         }
                         continue;
                     }
 
-                    // Velocidad de avance en el segmento (normalizada para que sea fluida y verosímil)
-                    const segmentRate = (baseSpeed / 1600.0) * alertFactor;
-                    train.currentSpeedKmh = Math.round(baseSpeed * alertFactor);
+                    // Curva cinemática realista: aceleración de salida y frenado progresivo anticipado (adaptado al clima)
+                    const brakingZone = Math.min(0.42, 0.16 * brakingMult);
+                    let kinematicsFactor = 1.0;
+                    let isBrakingNow = false;
+                    let brakingReason = "";
+
+                    if (train.segmentProgress < 0.14) {
+                        kinematicsFactor = 0.45 + 0.55 * (train.segmentProgress / 0.14);
+                    } else if (train.segmentProgress > (1.0 - brakingZone)) {
+                        const brakeRatio = (train.segmentProgress - (1.0 - brakingZone)) / brakingZone;
+                        kinematicsFactor = Math.max(0.28, 1.0 - 0.72 * brakeRatio);
+                        isBrakingNow = true;
+                        brakingReason = brakingMult > 1.05
+                            ? `Frenado anticipado (${Math.round(brakingMult * 100)}%) hacia ${nextStop?.station_name || "andén"}`
+                            : `Frenado de aproximación a ${nextStop?.station_name || "andén"}`;
+                    }
+
+                    if (weatherFactor < 0.85) {
+                        isBrakingNow = true;
+                        if (!brakingReason) {
+                            brakingReason = `Reducción preventiva por ${WeatherEngine.current?.condition_label || "clima"} (${Math.round(weatherFactor * 100)}%)`;
+                        }
+                    } else if (alertFactor < 0.85) {
+                        isBrakingNow = true;
+                        if (!brakingReason) {
+                            brakingReason = `Regulación PCCO (${Math.round(alertFactor * 100)}%)`;
+                        }
+                    }
+
+                    const combinedFactor = Math.max(0.08, alertFactor * weatherFactor);
+                    const segmentRate = (baseSpeed / 1600.0) * combinedFactor * kinematicsFactor;
+                    train.isBraking = isBrakingNow;
+                    train.brakingReason = brakingReason;
+                    train.currentSpeedKmh = Math.round(baseSpeed * combinedFactor * kinematicsFactor);
+                    if (isBrakingNow && train.segmentProgress > (1.0 - brakingZone)) {
+                        train.status = brakingReason;
+                    } else if (weatherFactor < 0.85) {
+                        train.status = `Precaución climática (${Math.round(weatherFactor * 100)}%)`;
+                    } else if (alertFactor < 0.85) {
+                        train.status = "Marcha regulada PCCO";
+                    } else {
+                        train.status = train.isPremium ? "Expreso en vía" : "En tránsito";
+                    }
                     train.segmentProgress += segmentRate * simDt;
 
                     if (train.segmentProgress >= 1.0) {
@@ -3009,13 +3335,16 @@
                         }
 
                         const arrivedStop = train.routeStops[train.currentStopIndex];
+                        const extraWeatherDwell = (weatherFactor <= 0.55 && (currentInfra === "superficial" || currentInfra === "elevado")) ? 2.2 : 0.0;
                         // Los trenes Expresos Premium de Línea A solo hacen parada en las 20 estaciones clave
                         if (train.isPremium && !arrivedStop.is_premium_stop) {
                             train.dwellRemainingSec = 0;
                             train.status = "Paso directo sin parada (Premium)";
                         } else {
-                            train.dwellRemainingSec = train.isPremium ? 4.5 : 3.2;
-                            train.status = "Ascenso/descenso en andén (PSD abiertas)";
+                            train.dwellRemainingSec = (train.isPremium ? 4.5 : 3.2) + extraWeatherDwell;
+                            train.status = extraWeatherDwell > 0
+                                ? "Retención segura en andén por clima severo"
+                                : "Ascenso/descenso en andén (PSD abiertas)";
                         }
                     }
 
@@ -3177,6 +3506,23 @@
             }
         },
 
+        zoomLabelRefreshTimer: null,
+        lastLabelZoomW: 4380,
+
+        scheduleZoomLabelRefresh() {
+            if (!NetworkStore.showLabels || !this.viewBox) return;
+            const ratio = Math.abs(this.viewBox.w - (this.lastLabelZoomW || 4380)) / Math.max(1, this.lastLabelZoomW || 4380);
+            if (ratio < 0.18) return;
+            if (this.zoomLabelRefreshTimer) clearTimeout(this.zoomLabelRefreshTimer);
+            this.zoomLabelRefreshTimer = setTimeout(() => {
+                this.zoomLabelRefreshTimer = null;
+                this.lastLabelZoomW = this.viewBox.w;
+                if (!this.dragTarget) {
+                    this.renderLabelsOnly();
+                }
+            }, 140);
+        },
+
         zoomBy(factor, clientX, clientY) {
             const rect = this.svg.getBoundingClientRect();
             const relX = clientX !== undefined ? (clientX - rect.left) / rect.width : 0.5;
@@ -3193,6 +3539,7 @@
             this.viewBox.w = newW;
             this.viewBox.h = newH;
             this.applyViewBox();
+            this.scheduleZoomLabelRefresh();
         },
 
         flyToBox(x, y, w, h) {
@@ -3207,7 +3554,11 @@
                 this.viewBox.w = start.w + (w - start.w) * ease;
                 this.viewBox.h = start.h + (h - start.h) * ease;
                 this.applyViewBox();
-                if (t < 1) requestAnimationFrame(animateStep);
+                if (t < 1) {
+                    requestAnimationFrame(animateStep);
+                } else {
+                    this.scheduleZoomLabelRefresh();
+                }
             };
             requestAnimationFrame(animateStep);
         },
@@ -3388,7 +3739,7 @@
                     const stId = stops[i].station_id;
                     let entry = cache.get(stId);
                     if (!entry) {
-                        entry = { avgDx: 0, avgDy: 0, count: 0 };
+                        entry = { avgDx: 0, avgDy: 0, count: 0, angles: [], seqIndex: i };
                         cache.set(stId, entry);
                     }
                     const st = NetworkStore.stationsById.get(stId);
@@ -3398,6 +3749,7 @@
                         if (pSt) {
                             entry.avgDx += Math.abs(st.x - pSt.x);
                             entry.avgDy += Math.abs(st.y - pSt.y);
+                            entry.angles.push(Math.atan2(pSt.y - st.y, pSt.x - st.x));
                             entry.count++;
                         }
                     }
@@ -3406,6 +3758,7 @@
                         if (nSt) {
                             entry.avgDx += Math.abs(nSt.x - st.x);
                             entry.avgDy += Math.abs(nSt.y - st.y);
+                            entry.angles.push(Math.atan2(nSt.y - st.y, nSt.x - st.x));
                             entry.count++;
                         }
                     }
@@ -3417,7 +3770,7 @@
         computeStationLabelPosition(st, radius, hasTopTerminalBadge = false, neighborsCache = null) {
             const sp = this.logicalToSvgCoords(st.x, st.y);
             if (hasTopTerminalBadge) {
-                return { x: sp.x, y: sp.y + radius + 15.0, anchor: "middle" };
+                return { x: sp.x, y: sp.y + radius + 15.0, anchor: "middle", angleDeg: 0 };
             }
 
             let avgDx = 0;
@@ -3456,20 +3809,305 @@
             }
 
             if (count === 0 || (avgDx === 0 && avgDy === 0)) {
-                return { x: sp.x, y: sp.y - (radius + 6.0), anchor: "middle" };
+                return { x: sp.x, y: sp.y - (radius + 7.0), anchor: "middle", angleDeg: 0 };
             }
 
             const ratio = avgDy > 0 ? (avgDx / avgDy) : 999;
             if (ratio > 1.8) {
-                // Trazado predominantemente horizontal -> Etiqueta ARRIBA
-                return { x: sp.x, y: sp.y - (radius + 6.0), anchor: "middle" };
+                return { x: sp.x, y: sp.y - (radius + 7.0), anchor: "middle", angleDeg: 0 };
             } else if (ratio < 0.55) {
-                // Trazado predominantemente vertical -> Etiqueta a la DERECHA
-                return { x: sp.x + radius + 8.0, y: sp.y + 4.0, anchor: "start" };
+                return { x: sp.x + radius + 9.0, y: sp.y + 4.0, anchor: "start", angleDeg: 0 };
             } else {
-                // Trazado diagonal -> Etiqueta en DIAGONAL arriba-derecha
-                return { x: sp.x + radius + 6.0, y: sp.y - (radius + 4.0), anchor: "start" };
+                return { x: sp.x + radius + 7.0, y: sp.y - (radius + 5.0), anchor: "start", angleDeg: 0 };
             }
+        },
+
+        splitLabelLines(name, maxLineLen = 17) {
+            const clean = String(name || "").trim();
+            if (clean.length <= maxLineLen) return [clean];
+            const words = clean.split(/\s+/);
+            if (words.length < 2) return [clean];
+            const mid = Math.ceil(clean.length / 2);
+            let bestSplit = 1;
+            let bestDiff = Infinity;
+            let running = 0;
+            for (let i = 0; i < words.length - 1; i++) {
+                running += words[i].length + (i > 0 ? 1 : 0);
+                const diff = Math.abs(running - mid);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestSplit = i + 1;
+                }
+            }
+            const l1 = words.slice(0, bestSplit).join(" ");
+            const l2 = words.slice(bestSplit).join(" ");
+            return l2 ? [l1, l2] : [l1];
+        },
+
+        boxesOverlap(a, b, pad = 3.0) {
+            return !(
+                (a.x2 + pad) < b.x1 ||
+                (a.x1 - pad) > b.x2 ||
+                (a.y2 + pad) < b.y1 ||
+                (a.y1 - pad) > b.y2
+            );
+        },
+
+        segmentIntersectsBox(x1, y1, x2, y2, box) {
+            const minX = Math.min(x1, x2);
+            const maxX = Math.max(x1, x2);
+            const minY = Math.min(y1, y2);
+            const maxY = Math.max(y1, y2);
+            if (maxX < box.x1 || minX > box.x2 || maxY < box.y1 || minY > box.y2) {
+                return false;
+            }
+            const mx = (box.x1 + box.x2) * 0.5;
+            const my = (box.y1 + box.y2) * 0.5;
+            const halfDiag = Math.hypot(box.x2 - box.x1, box.y2 - box.y1) * 0.42;
+            return pointToSegmentDist(mx, my, x1, y1, x2, y2) <= halfDiag;
+        },
+
+        buildLabelCandidatesForStation(st, sp, radius, hasTopTerminalBadge, neighborsCache) {
+            const entry = neighborsCache ? neighborsCache.get(st.id) : null;
+            const avgDx = entry ? entry.avgDx : 0;
+            const avgDy = entry ? entry.avgDy : 0;
+            const count = entry ? entry.count : 0;
+            const ratio = avgDy > 0 ? (avgDx / avgDy) : 999;
+            const parity = ((entry ? entry.seqIndex : 0) + Number(st.id || 0)) % 2;
+            const isTransfer = Boolean(st.is_transfer || (Array.isArray(st.lines) && st.lines.length > 1));
+
+            const r1 = radius + 9.0;
+            const r2 = radius + 19.0;
+            const r3 = radius + 30.0;
+
+            const dirs = {
+                N:  { dx: 0, dy: -1, anchor: "middle", vAlign: "bottom" },
+                S:  { dx: 0, dy: 1, anchor: "middle", vAlign: "top" },
+                E:  { dx: 1, dy: 0, anchor: "start", vAlign: "middle" },
+                W:  { dx: -1, dy: 0, anchor: "end", vAlign: "middle" },
+                NE: { dx: 0.78, dy: -0.78, anchor: "start", vAlign: "bottom" },
+                SE: { dx: 0.78, dy: 0.78, anchor: "start", vAlign: "top" },
+                NW: { dx: -0.78, dy: -0.78, anchor: "end", vAlign: "bottom" },
+                SW: { dx: -0.78, dy: 0.78, anchor: "end", vAlign: "top" },
+            };
+
+            let orderedKeys;
+            if (hasTopTerminalBadge) {
+                orderedKeys = ["S", "SE", "SW", "E", "W", "NE", "NW"];
+            } else if (isTransfer && entry && entry.angles.length >= 2) {
+                // Ordenar las 8 direcciones por mayor separación angular respecto a los tramos incidentes
+                const scored = Object.entries(dirs).map(([key, d]) => {
+                    const ang = Math.atan2(d.dy, d.dx);
+                    let minAngDiff = Math.PI;
+                    for (const incAng of entry.angles) {
+                        let diff = Math.abs(ang - incAng);
+                        if (diff > Math.PI) diff = 2 * Math.PI - diff;
+                        if (diff < minAngDiff) minAngDiff = diff;
+                    }
+                    return { key, score: minAngDiff };
+                });
+                scored.sort((a, b) => b.score - a.score);
+                orderedKeys = scored.map(s => s.key);
+            } else if (count > 0 && ratio > 1.8) {
+                // Horizontal: alternar N / S por paridad para no encimar estaciones consecutivas
+                orderedKeys = parity === 0
+                    ? ["N", "S", "NE", "NW", "SE", "SW", "E", "W"]
+                    : ["S", "N", "SE", "SW", "NE", "NW", "E", "W"];
+            } else if (count > 0 && ratio < 0.55) {
+                // Vertical: alternar E / W por paridad
+                orderedKeys = parity === 0
+                    ? ["E", "W", "NE", "SE", "NW", "SW", "N", "S"]
+                    : ["W", "E", "NW", "SW", "NE", "SE", "N", "S"];
+            } else {
+                orderedKeys = parity === 0
+                    ? ["NE", "SW", "NW", "SE", "N", "S", "E", "W"]
+                    : ["SW", "NE", "SE", "NW", "S", "N", "W", "E"];
+            }
+
+            const candidates = [];
+            const radii = [r1, r2, r3];
+            radii.forEach((rad, rIdx) => {
+                orderedKeys.forEach((k, kIdx) => {
+                    const d = dirs[k];
+                    candidates.push({
+                        x: sp.x + d.dx * rad,
+                        y: sp.y + d.dy * rad,
+                        anchor: d.anchor,
+                        vAlign: d.vAlign,
+                        distFromCenter: rad,
+                        prefPenalty: (rIdx * 24) + (kIdx * 3)
+                    });
+                });
+            });
+            return candidates;
+        },
+
+        computeSmartLabelsHtml(labelItems, obstacles, visibleTrackSegs, neighborsCache) {
+            if (!NetworkStore.showLabels || !labelItems || labelItems.length === 0) return "";
+
+            const zoomRatio = 4380 / Math.max(180, this.viewBox?.w || 4380);
+            const isCloseZoom = (this.viewBox?.w || 4380) < 2400;
+            const placedBoxes = [];
+            const gridCellSize = 90;
+            const placedGrid = new Map();
+
+            const registerPlaced = (box) => {
+                placedBoxes.push(box);
+                const gx1 = Math.floor(box.x1 / gridCellSize);
+                const gx2 = Math.floor(box.x2 / gridCellSize);
+                const gy1 = Math.floor(box.y1 / gridCellSize);
+                const gy2 = Math.floor(box.y2 / gridCellSize);
+                for (let gx = gx1; gx <= gx2; gx++) {
+                    for (let gy = gy1; gy <= gy2; gy++) {
+                        const key = `${gx},${gy}`;
+                        if (!placedGrid.has(key)) placedGrid.set(key, []);
+                        placedGrid.get(key).push(box);
+                    }
+                }
+            };
+
+            const getNearbyPlaced = (box) => {
+                const res = new Set();
+                const gx1 = Math.floor((box.x1 - 6) / gridCellSize);
+                const gx2 = Math.floor((box.x2 + 6) / gridCellSize);
+                const gy1 = Math.floor((box.y1 - 6) / gridCellSize);
+                const gy2 = Math.floor((box.y2 + 6) / gridCellSize);
+                for (let gx = gx1; gx <= gx2; gx++) {
+                    for (let gy = gy1; gy <= gy2; gy++) {
+                        const bucket = placedGrid.get(`${gx},${gy}`);
+                        if (bucket) {
+                            for (const b of bucket) res.add(b);
+                        }
+                    }
+                }
+                return res;
+            };
+
+            // Ordenar por prioridad: seleccionada > terminales / mega-hubs > correspondencias > premium > resto
+            const sorted = [...labelItems].sort((a, b) => b.priority - a.priority);
+            const skipTrackCheck = Boolean(this.dragTarget) || sorted.length > 350;
+            let labelsHtml = "";
+
+            for (const item of sorted) {
+                const { st, sp, radius, hasTopTerminalBadge, isTransfer, hasTerm, isSelected } = item;
+                const linesCount = Array.isArray(st.lines) ? st.lines.length : 0;
+                const fontSize = isSelected ? 12.6 : (hasTerm ? 11.8 : (isTransfer ? (linesCount >= 3 ? 11.4 : 10.8) : 9.6));
+                const textLines = this.splitLabelLines(st.name, (isTransfer || isCloseZoom) ? 18 : 22);
+                const maxLineChars = Math.max(...textLines.map(t => t.length));
+                const boxW = Math.max(32, maxLineChars * fontSize * 0.56 + (isTransfer || hasTerm ? 14 : 8));
+                const lineH = fontSize * 1.18;
+                const boxH = textLines.length * lineH + 4;
+
+                const candidates = this.buildLabelCandidatesForStation(st, sp, radius, hasTopTerminalBadge, neighborsCache);
+                let bestCand = null;
+                let bestCost = Infinity;
+
+                for (const cand of candidates) {
+                    let x1;
+                    if (cand.anchor === "middle") x1 = cand.x - boxW * 0.5;
+                    else if (cand.anchor === "start") x1 = cand.x - 3;
+                    else x1 = cand.x - boxW + 3;
+
+                    let baseTextY;
+                    if (cand.vAlign === "bottom") {
+                        baseTextY = cand.y - (textLines.length - 1) * lineH;
+                    } else if (cand.vAlign === "top") {
+                        baseTextY = cand.y + fontSize;
+                    } else {
+                        baseTextY = cand.y - ((textLines.length - 1) * lineH) * 0.5 + fontSize * 0.35;
+                    }
+                    const y1 = baseTextY - fontSize * 0.92;
+                    const candBox = { x1, y1, x2: x1 + boxW, y2: y1 + boxH, baseTextY };
+
+                    let cost = cand.prefPenalty;
+
+                    // Penalizar solape con etiquetas ya ubicadas
+                    const nearbyLabels = getNearbyPlaced(candBox);
+                    for (const pb of nearbyLabels) {
+                        if (this.boxesOverlap(candBox, pb, 3.5)) {
+                            cost += 1200;
+                            break;
+                        }
+                    }
+
+                    // Penalizar solape con nodos de estación, terminales y tags
+                    if (cost < bestCost) {
+                        for (const obs of obstacles) {
+                            if (obs.stationId === st.id && obs.kind === "node") continue;
+                            if (this.boxesOverlap(candBox, obs, 2.5)) {
+                                cost += 900;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Penalizar cruce sobre trazos de vías
+                    if (!skipTrackCheck && cost < bestCost && cost < 900) {
+                        for (let sIdx = 0; sIdx < visibleTrackSegs.length; sIdx++) {
+                            const seg = visibleTrackSegs[sIdx];
+                            if (seg.maxX < candBox.x1 || seg.minX > candBox.x2 || seg.maxY < candBox.y1 || seg.minY > candBox.y2) {
+                                continue;
+                            }
+                            if (this.segmentIntersectsBox(seg.x1, seg.y1, seg.x2, seg.y2, candBox)) {
+                                cost += 140;
+                                if (cost >= bestCost) break;
+                            }
+                        }
+                    }
+
+                    if (cost < bestCost) {
+                        bestCost = cost;
+                        bestCand = { ...cand, ...candBox };
+                        if (cost <= 6) break; // Hueco totalmente limpio en posición preferida
+                    }
+                }
+
+                if (!bestCand) continue;
+                // En zoom lejano, si no hay espacio libre y no es crítica (seleccionada o terminal), evitar amontonamiento
+                if (bestCost >= 900 && !isSelected && !hasTerm && zoomRatio < 1.35) {
+                    continue;
+                }
+
+                registerPlaced(bestCand);
+
+                const leaderLine = bestCand.distFromCenter > (radius + 17.5)
+                    ? `<line x1="${sp.x.toFixed(1)}" y1="${sp.y.toFixed(1)}" x2="${bestCand.x.toFixed(1)}" y2="${(bestCand.y1 + boxH * 0.5).toFixed(1)}" stroke="var(--text-muted)" stroke-opacity="0.42" stroke-width="1" stroke-dasharray="2.5 2.5" pointer-events="none" />`
+                    : "";
+
+                const pillBg = (isTransfer || hasTerm || isSelected)
+                    ? `<rect x="${(bestCand.x1 - 2).toFixed(1)}" y="${(bestCand.y1 - 1).toFixed(1)}" width="${(boxW + 4).toFixed(1)}" height="${(boxH + 1).toFixed(1)}" rx="4" fill="var(--bg-glass)" stroke="${isSelected ? 'var(--accent-primary)' : 'var(--border-hairline)'}" stroke-width="${isSelected ? '1.3' : '0.8'}" pointer-events="none" />`
+                    : "";
+
+                const tspansHtml = textLines.length === 1
+                    ? escapeHtml(textLines[0])
+                    : textLines.map((lineStr, li) => `<tspan x="${bestCand.x.toFixed(1)}" dy="${li === 0 ? 0 : lineH.toFixed(1)}">${escapeHtml(lineStr)}</tspan>`).join("");
+
+                labelsHtml += `
+                    ${leaderLine}
+                    ${pillBg}
+                    <text x="${bestCand.x.toFixed(1)}" y="${bestCand.baseTextY.toFixed(1)}"
+                        font-size="${fontSize}" font-weight="${(isTransfer || hasTerm || isSelected) ? 700 : 600}"
+                        fill="var(--text-primary)" ${pillBg ? '' : 'stroke="var(--bg-canvas)" stroke-width="3.6" paint-order="stroke"'}
+                        text-anchor="${bestCand.anchor}" pointer-events="none">${tspansHtml}</text>
+                `;
+            }
+
+            return labelsHtml;
+        },
+
+        renderLabelsOnly() {
+            const labelsLayer = document.getElementById("svgLayerLabels");
+            if (!labelsLayer) return;
+            if (!NetworkStore.showLabels) {
+                labelsLayer.innerHTML = "";
+                return;
+            }
+            if (!this._lastLabelScene) {
+                this.renderTracksAndStations();
+                return;
+            }
+            const { labelItems, obstacles, visibleTrackSegs, neighborsCache } = this._lastLabelScene;
+            labelsLayer.innerHTML = this.computeSmartLabelsHtml(labelItems, obstacles, visibleTrackSegs, neighborsCache);
         },
 
         renderTracksAndStations() {
@@ -3481,12 +4119,42 @@
             const labelsLayer = document.getElementById("svgLayerLabels");
             if (!tracksLayer || !stationsLayer || !labelsLayer) return;
 
+            let tracksCasingHtml = "";
             let tracksHtml = "";
             let trackHitsHtml = "";
             const visibleStationIds = new Set();
             const widthScale = NetworkStore.trackWidthScale || 1.0;
+            const visibleTrackSegs = [];
 
-            // 1. Renderizar trazados por línea y segmento con proporción exacta estilo Seoul Metro Map
+            // Pre-calcular tramos compartidos por 2+ líneas para dibujarlos en paralelo limpio sin encimarse
+            const sharedEdgeMap = new Map();
+            for (const line of NetworkStore.lines) {
+                if (!this.isLineVisible(line)) continue;
+                const branches = new Map();
+                for (const stop of (line.stops || [])) {
+                    const bKey = stop.branch || "main";
+                    if (!branches.has(bKey)) branches.set(bKey, []);
+                    branches.get(bKey).push(stop);
+                }
+                for (const [branchName, stops] of branches.entries()) {
+                    const n = stops.length;
+                    if (n < 2) continue;
+                    const limit = (line.is_circular && branchName === "main") ? n : n - 1;
+                    for (let i = 0; i < limit; i++) {
+                        const s1 = stops[i];
+                        const s2 = stops[(i + 1) % n];
+                        if (!this.isSegmentMatchingInfraFilter(s1)) continue;
+                        if ((Array.isArray(s1.waypoints) && s1.waypoints.length > 0)) continue;
+                        const a = Math.min(Number(s1.station_id), Number(s2.station_id));
+                        const b = Math.max(Number(s1.station_id), Number(s2.station_id));
+                        const edgeKey = `${a}:${b}`;
+                        if (!sharedEdgeMap.has(edgeKey)) sharedEdgeMap.set(edgeKey, []);
+                        sharedEdgeMap.get(edgeKey).push(`${line.code}|${branchName}|${i}`);
+                    }
+                }
+            }
+
+            // 1. Renderizar trazados por línea y segmento con uniones limpias y paralelismo en tramos compartidos
             for (const line of NetworkStore.lines) {
                 const visible = this.isLineVisible(line);
                 const lineOpacity = visible ? 1.0 : 0.08;
@@ -3526,7 +4194,7 @@
                         const isClosed = s1.segment_status === "closed_permanent" || s2.segment_status === "closed_permanent";
                         const isConst = s1.segment_status === "construction";
                         const baseWidth = (
-                            line.code === "A" ? 21.0 : (isBrt ? 13.8 : (isFeeder ? 13.4 : 15.8))
+                            line.code === "A" ? 20.0 : (isBrt ? 13.4 : (isFeeder ? 13.0 : 15.2))
                         ) * widthScale;
                         const p1 = this.logicalToSvgCoords(st1.x, st1.y);
                         const p2 = this.logicalToSvgCoords(st2.x, st2.y);
@@ -3535,7 +4203,42 @@
                             const spWp = this.logicalToSvgCoords(wp[0], wp[1]);
                             return [spWp.x, spWp.y];
                         });
-                        const polyPts = [[p1.x, p1.y], ...scaledWps, [p2.x, p2.y]].map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+                        let rawPts = [[p1.x, p1.y], ...scaledWps, [p2.x, p2.y]];
+
+                        // Desplazamiento paralelo en tramos compartidos rectos
+                        if (visible && matchesInfra && wps.length === 0) {
+                            const aId = Math.min(Number(s1.station_id), Number(s2.station_id));
+                            const bId = Math.max(Number(s1.station_id), Number(s2.station_id));
+                            const edgeList = sharedEdgeMap.get(`${aId}:${bId}`);
+                            if (edgeList && edgeList.length > 1) {
+                                const segTag = `${line.code}|${branchName}|${i}`;
+                                const idxInEdge = edgeList.indexOf(segTag);
+                                if (idxInEdge >= 0) {
+                                    const dirSign = Number(s1.station_id) <= Number(s2.station_id) ? 1 : -1;
+                                    const dx = p2.x - p1.x;
+                                    const dy = p2.y - p1.y;
+                                    const len = Math.hypot(dx, dy) || 1;
+                                    const nx = (-dy / len) * dirSign;
+                                    const ny = (dx / len) * dirSign;
+                                    const latOff = (idxInEdge - (edgeList.length - 1) / 2) * (baseWidth * 0.52);
+                                    rawPts = rawPts.map(pt => [pt[0] + nx * latOff, pt[1] + ny * latOff]);
+                                }
+                            }
+                        }
+
+                        if (visible && matchesInfra) {
+                            for (let k = 0; k < rawPts.length - 1; k++) {
+                                const ax = rawPts[k][0], ay = rawPts[k][1];
+                                const bx = rawPts[k + 1][0], by = rawPts[k + 1][1];
+                                visibleTrackSegs.push({
+                                    x1: ax, y1: ay, x2: bx, y2: by,
+                                    minX: Math.min(ax, bx) - 10, maxX: Math.max(ax, bx) + 10,
+                                    minY: Math.min(ay, by) - 10, maxY: Math.max(ay, by) + 10
+                                });
+                            }
+                        }
+
+                        const polyPts = rawPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
 
                         if (NetworkStore.editMode && visible && matchesInfra) {
                             trackHitsHtml += `
@@ -3546,6 +4249,15 @@
                                     data-s2-id="${s2.station_id}"
                                     points="${polyPts}" fill="none"
                                     stroke="transparent" stroke-width="${(Math.max(26, baseWidth + 12)).toFixed(1)}"
+                                    stroke-linecap="round" stroke-linejoin="round" />
+                            `;
+                        }
+
+                        // Halo separador en cruces de líneas para que las uniones e intersecciones se vean nítidas
+                        if (visible && matchesInfra && !isClosed) {
+                            tracksCasingHtml += `
+                                <polyline points="${polyPts}" fill="none"
+                                    stroke="var(--bg-canvas)" stroke-width="${(baseWidth + 3.4).toFixed(1)}" stroke-opacity="0.88"
                                     stroke-linecap="round" stroke-linejoin="round" />
                             `;
                         }
@@ -3610,20 +4322,22 @@
                     }
                 }
             }
-            tracksLayer.innerHTML = tracksHtml;
+            tracksLayer.innerHTML = tracksCasingHtml + tracksHtml;
             if (trackHitsLayer) trackHitsLayer.innerHTML = trackHitsHtml;
 
-            // 2. Renderizar las estaciones, los iconos numéricos de terminal al lado, sus tags y etiquetas
+            // 2. Renderizar las estaciones, los iconos numéricos de terminal al lado, sus tags y etiquetas anti-colisión
             let stationsHtml = "";
             let terminalBadgesHtml = "";
             let tagsHtml = "";
-            let labelsHtml = "";
             const placedTerminalCenters = [];
             const neighborsCache = this.buildStationNeighborsCache();
+            const labelObstacles = [];
+            const labelItems = [];
+            const isCloseZoom = (this.viewBox?.w || 4380) < 2400;
 
             for (const st of NetworkStore.stations) {
                 const sp = this.logicalToSvgCoords(st.x, st.y);
-                const isVis = visibleStationIds.has(st.id);
+                const isVis = visibleStationIds.has(st.id) || (!st.lines || st.lines.length === 0);
                 const stOpacity = isVis ? 1.0 : 0.12;
                 const isSelected = st.id === NetworkStore.selectedStationId;
                 const isClosed = st.operational_status === "closed_permanent";
@@ -3633,8 +4347,11 @@
                 const primaryLine = (!isOrphan && st.lines.length >= 1) ? NetworkStore.linesByCode.get(st.lines[0]) : null;
                 const stationCustomStroke = st.custom_color || (primaryLine ? primaryLine.color : (isOrphan ? "#94a3b8" : "#182026"));
 
-                const isTransfer = st.is_transfer || (Array.isArray(st.lines) && st.lines.length > 1);
-                const radius = isSelected ? 13.5 : (isTransfer ? 10.4 : (st.is_premium_stop ? 8.2 : 5.8));
+                const servedLinesArr = Array.isArray(st.lines) ? st.lines : [];
+                const lineCount = servedLinesArr.length;
+                const isTransfer = st.is_transfer || lineCount > 1;
+                const transferOuterR = isSelected ? 15.2 : (lineCount >= 4 ? 13.5 : (lineCount === 3 ? 12.0 : 10.6));
+                const radius = isSelected ? 14.0 : (isTransfer ? transferOuterR : (st.is_premium_stop ? 8.2 : 5.8));
                 const fill = isClosed ? "#FDE8E8" : (isOrphan ? "var(--bg-surface)" : (st.is_premium_stop ? "#F59E0B" : "#FFFFFF"));
                 const stroke = isSelected
                     ? "#0055A4"
@@ -3644,19 +4361,43 @@
                 const dashAttr = isOrphan ? ' stroke-dasharray="4.5 3"' : '';
                 const orphanHint = isOrphan ? " · Estación huérfana (sin línea asignada)" : "";
 
+                if (isVis) {
+                    labelObstacles.push({
+                        kind: "node",
+                        stationId: st.id,
+                        x1: sp.x - (radius + 3.5),
+                        y1: sp.y - (radius + 3.5),
+                        x2: sp.x + (radius + 3.5),
+                        y2: sp.y + (radius + 3.5)
+                    });
+                }
+
                 if (isTransfer) {
-                    // Estilo Nodo de Correspondencia / Transbordo Seoul Metro Map (Doble Anillo concéntrico característico)
-                    const outerR = isSelected ? 14.5 : 10.4;
-                    const innerR = isSelected ? 8.2 : 5.6;
-                    const outerStroke = isSelected ? "#0055A4" : (st.custom_color || "#1E293B");
-                    const innerStroke = isSelected ? "#0055A4" : (st.custom_color || (primaryLine ? primaryLine.color : "#1E293B"));
+                    // Nodo de Correspondencia perfeccionado: doble anillo + indicadores de colores de líneas servidas
+                    const outerR = transferOuterR;
+                    const innerR = isSelected ? 8.4 : Math.max(5.2, outerR * 0.54);
+                    const outerStroke = isSelected ? "#0055A4" : (st.custom_color || "#0F172A");
+                    const innerStroke = isSelected ? "#0055A4" : (st.custom_color || (primaryLine ? primaryLine.color : "#0F172A"));
+                    let petalDots = "";
+                    if (lineCount >= 2 && lineCount <= 6) {
+                        const ringR = outerR - 1.2;
+                        for (let li = 0; li < lineCount; li++) {
+                            const lnObj = NetworkStore.linesByCode.get(servedLinesArr[li]);
+                            const dotCol = lnObj ? lnObj.color : "#64748b";
+                            const ang = (-Math.PI / 2) + (li * 2 * Math.PI) / lineCount;
+                            const dx = sp.x + Math.cos(ang) * ringR;
+                            const dy = sp.y + Math.sin(ang) * ringR;
+                            petalDots += `<circle cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="2.1" fill="${dotCol}" stroke="#FFFFFF" stroke-width="0.9" pointer-events="none" />`;
+                        }
+                    }
                     stationsHtml += `
                         <g class="svg-station-node transfer-node${orphanClass}" data-station-id="${st.id}" opacity="${stOpacity}">
                             <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="${outerR}"
                                 fill="#FFFFFF" stroke="${outerStroke}" stroke-width="${strokeW}"${dashAttr} />
                             <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="${innerR}"
-                                fill="${fill}" stroke="${innerStroke}" stroke-width="1.8" />
-                            <title>${escapeHtml(st.name)} · Nodo de Correspondencia (${(Array.isArray(st.lines) ? st.lines : []).join(", ")})${orphanHint}</title>
+                                fill="${fill}" stroke="${innerStroke}" stroke-width="1.9" />
+                            ${petalDots}
+                            <title>${escapeHtml(st.name)} · Correspondencia (${servedLinesArr.join(" / ")})${orphanHint}</title>
                         </g>
                     `;
                 } else if (onlyBrt) {
@@ -3688,7 +4429,7 @@
                     `;
                 }
 
-                // 2A. Iconos con el número/código de línea al lado de cada terminal (estilo Seoul Metro Map)
+                // 2A. Iconos con el número/código de línea al lado de cada terminal
                 let rightBadgeMaxX = 0;
                 let hasTopTerminalBadge = false;
                 const termCodes = Array.isArray(st.terminal_lines) ? st.terminal_lines : [];
@@ -3706,7 +4447,6 @@
                         let bx = sp.x + ux * dist;
                         let by = sp.y + uy * dist;
 
-                        // Evitar colisión si dos líneas tienen terminal en la misma estación o muy cerca
                         const perpX = -uy;
                         const perpY = ux;
                         const candidateOffsets = [0, 34, -34, 68, -68];
@@ -3723,6 +4463,17 @@
                             }
                         }
                         placedTerminalCenters.push([bx, by]);
+
+                        if (tLineVis) {
+                            labelObstacles.push({
+                                kind: "terminal",
+                                stationId: st.id,
+                                x1: bx - rBadge - 2,
+                                y1: by - rBadge - 2,
+                                x2: bx + rBadge + 2,
+                                y2: by + rBadge + 2
+                            });
+                        }
 
                         if (bx > sp.x + 10 && Math.abs(by - sp.y) < 20) {
                             rightBadgeMaxX = Math.max(rightBadgeMaxX, bx + rBadge);
@@ -3769,18 +4520,28 @@
                     }
                 }
 
-                // 2B. Renderizar tags con iconos vectoriales a un costado de la estación (desplazados si hay insignia terminal a la derecha)
+                // 2B. Tags con iconos vectoriales a un costado de la estación
                 if (Array.isArray(st.icon_tags) && st.icon_tags.length > 0) {
                     const validTags = st.icon_tags.map(tid => STATION_ICON_TAGS_MAP.get(tid)).filter(Boolean);
                     if (validTags.length > 0) {
                         const baseTx = Math.max(sp.x + radius + 5.2, rightBadgeMaxX > 0 ? rightBadgeMaxX + 5.5 : 0);
                         const baseTy = sp.y - 8.0;
                         validTags.forEach((tagDef, tIdx) => {
-                            const tx = (baseTx + tIdx * 18.0).toFixed(1);
-                            const ty = baseTy.toFixed(1);
+                            const txNum = baseTx + tIdx * 18.0;
+                            const tyNum = baseTy;
+                            if (isVis) {
+                                labelObstacles.push({
+                                    kind: "tag",
+                                    stationId: st.id,
+                                    x1: txNum - 2,
+                                    y1: tyNum - 2,
+                                    x2: txNum + 18,
+                                    y2: tyNum + 18
+                                });
+                            }
                             tagsHtml += `
                                 <g class="svg-station-tag" data-station-id="${st.id}"
-                                   transform="translate(${tx}, ${ty})" opacity="${stOpacity}">
+                                   transform="translate(${txNum.toFixed(1)}, ${tyNum.toFixed(1)})" opacity="${stOpacity}">
                                     <title>${escapeHtml(st.name)} · ${escapeHtml(tagDef.label)}</title>
                                     <rect x="0" y="0" width="16" height="16" rx="3.8"
                                           fill="${tagDef.bg}" stroke="#FFFFFF" stroke-width="1.35" />
@@ -3794,25 +4555,43 @@
                 if (NetworkStore.showLabels && isVis) {
                     const hasTags = Array.isArray(st.icon_tags) && st.icon_tags.length > 0;
                     const hasTerm = termCodes.length > 0;
-                    const showLabel = st.is_transfer || st.is_terminal || hasTerm || st.is_premium_stop || isClosed || hasTags || Boolean(NetworkStore.isolatedLineCode);
+                    const showLabel = isSelected || isTransfer || st.is_terminal || hasTerm || st.is_premium_stop || isClosed || hasTags || isOrphan || Boolean(NetworkStore.isolatedLineCode) || isCloseZoom;
                     if (showLabel) {
-                        const fontSize = (st.is_transfer || hasTerm) ? 11.8 : 10.0;
-                        const pos = this.computeStationLabelPosition(st, radius, hasTopTerminalBadge, neighborsCache);
-                        labelsHtml += `
-                            <text x="${pos.x.toFixed(1)}" y="${pos.y.toFixed(1)}"
-                                font-size="${fontSize}" font-weight="${(st.is_transfer || hasTerm) ? 700 : 600}"
-                                fill="var(--text-primary)" stroke="var(--bg-canvas)" stroke-width="3.6"
-                                paint-order="stroke" text-anchor="${pos.anchor}" pointer-events="none">${escapeHtml(st.name)}</text>
-                        `;
+                        let priority = 10;
+                        if (isSelected) priority = 1000;
+                        else if (hasTerm || st.is_terminal) priority = 500 + lineCount * 20;
+                        else if (isTransfer) priority = 300 + lineCount * 25;
+                        else if (st.is_premium_stop || isClosed || hasTags || isOrphan) priority = 160;
+                        else if (NetworkStore.isolatedLineCode) priority = 90;
+
+                        labelItems.push({
+                            st,
+                            sp,
+                            radius,
+                            hasTopTerminalBadge,
+                            isTransfer,
+                            hasTerm,
+                            isSelected,
+                            priority
+                        });
                     }
                 }
             }
+
+            this._lastLabelScene = { labelItems, obstacles: labelObstacles, visibleTrackSegs, neighborsCache };
+            this.lastLabelZoomW = this.viewBox?.w || 4380;
+            const labelsHtml = NetworkStore.showLabels
+                ? this.computeSmartLabelsHtml(labelItems, labelObstacles, visibleTrackSegs, neighborsCache)
+                : "";
 
             stationsLayer.innerHTML = stationsHtml;
             if (terminalBadgesLayer) terminalBadgesLayer.innerHTML = terminalBadgesHtml;
             if (tagsLayer) tagsLayer.innerHTML = tagsHtml;
             labelsLayer.innerHTML = labelsHtml;
             this.renderCorridors();
+            if (typeof RealtimeAlertEngine !== "undefined" && typeof RealtimeAlertEngine.renderMapBeacons === "function") {
+                RealtimeAlertEngine.renderMapBeacons();
+            }
         },
 
         renderCorridors() {
@@ -3887,34 +4666,81 @@
             TrainSimulationEngine.svgTrainElements.clear();
 
             const ns = "http://www.w3.org/2000/svg";
+            const mk = (tag, attrs) => {
+                const el = document.createElementNS(ns, tag);
+                for (const [k, v] of Object.entries(attrs)) {
+                    el.setAttribute(k, String(v));
+                }
+                return el;
+            };
+
             for (const train of TrainSimulationEngine.trains) {
-                const g = document.createElementNS(ns, "g");
-                g.setAttribute("class", "svg-train-group");
-                g.setAttribute("data-train-id", train.id);
-
-                // Cuerpo del tren o autobús biarticulado escalado a los trazos estilo Seoul Metro
-                const rect = document.createElementNS(ns, "rect");
+                const g = mk("g", { class: "svg-train-group", "data-train-id": train.id });
                 const isBrt = train.networkType === "bus_articulado";
-                const w = train.isPremium ? 25 : (isBrt ? 20.5 : 22.5);
-                const h = train.isPremium ? 13.4 : 11.6;
-                rect.setAttribute("x", String(-w / 2));
-                rect.setAttribute("y", String(-h / 2));
-                rect.setAttribute("width", String(w));
-                rect.setAttribute("height", String(h));
-                rect.setAttribute("rx", isBrt ? "2.8" : "4.8");
-                rect.setAttribute("fill", train.color);
-                rect.setAttribute("stroke", train.isPremium ? "#F59E0B" : "#182026");
-                rect.setAttribute("stroke-width", train.isPremium ? "2.4" : "1.8");
 
-                // Faro frontal direccional
-                const nose = document.createElementNS(ns, "circle");
-                nose.setAttribute("cx", String(w / 2 - 3.6));
-                nose.setAttribute("cy", "0");
-                nose.setAttribute("r", "2.1");
-                nose.setAttribute("fill", "#FFFFFF");
+                // Halo de precaución por clima o alerta PCCO
+                const cautionRing = mk("rect", {
+                    class: "train-caution-ring",
+                    x: isBrt ? "-18" : "-21",
+                    y: "-9.5",
+                    width: isBrt ? "36" : "42",
+                    height: "19",
+                    rx: "7",
+                    fill: "none",
+                    stroke: "#F59E0B",
+                    "stroke-width": "2.2",
+                    opacity: "0"
+                });
+                g.appendChild(cautionRing);
 
-                g.appendChild(rect);
-                g.appendChild(nose);
+                if (isBrt) {
+                    // Autobús biarticulado BRT (2 módulos + fuelle articulado + HVAC techo + faros)
+                    g.appendChild(mk("rect", { x: "-14", y: "-6.2", width: "28", height: "12.4", rx: "3.2", fill: "#0F172A", opacity: "0.28" }));
+                    g.appendChild(mk("rect", { x: "-13.5", y: "-5.5", width: "12", height: "11", rx: "2.2", fill: train.color, stroke: "#0F172A", "stroke-width": "1.3" }));
+                    g.appendChild(mk("rect", { x: "-1.5", y: "-4.6", width: "3", height: "9.2", fill: "#334155" }));
+                    g.appendChild(mk("rect", { x: "1.5", y: "-5.5", width: "12.5", height: "11", rx: "2.6", fill: train.color, stroke: "#0F172A", "stroke-width": "1.3" }));
+                    // Parabrisas panorámico y HVAC techo
+                    g.appendChild(mk("rect", { x: "10.2", y: "-4.0", width: "2.6", height: "8.0", rx: "0.8", fill: "#0F172A", opacity: "0.8" }));
+                    g.appendChild(mk("rect", { x: "-9.5", y: "-2.8", width: "5", height: "5.6", rx: "1", fill: "#FFFFFF", opacity: "0.38" }));
+                    g.appendChild(mk("rect", { x: "3.5", y: "-2.8", width: "5", height: "5.6", rx: "1", fill: "#FFFFFF", opacity: "0.38" }));
+                    // Faros LED delanteros y luces de freno traseras
+                    g.appendChild(mk("circle", { cx: "13.6", cy: "-3.0", r: "1.3", fill: "#FEF9C3" }));
+                    g.appendChild(mk("circle", { cx: "13.6", cy: "3.0", r: "1.3", fill: "#FEF9C3" }));
+                    g.appendChild(mk("circle", { class: "train-brake-lights", cx: "-13.1", cy: "-3.0", r: "1.3", fill: "#EF4444", opacity: "0.35" }));
+                    g.appendChild(mk("circle", { class: "train-brake-lights", cx: "-13.1", cy: "3.0", r: "1.3", fill: "#EF4444", opacity: "0.35" }));
+                } else {
+                    // Convoy de Metro articulado de 3 carros con fuelles, ventanas y faros LED
+                    const strokeMain = train.isPremium ? "#F59E0B" : "#0F172A";
+                    // Sombra sutil bajo el convoy
+                    g.appendChild(mk("rect", { x: "-17.5", y: "-6.6", width: "35", height: "13.2", rx: "4.6", fill: "#0F172A", opacity: "0.26" }));
+                    // Carro trasero
+                    g.appendChild(mk("rect", { x: "-17.0", y: "-5.6", width: "10.2", height: "11.2", rx: "3.2", fill: train.color, stroke: strokeMain, "stroke-width": train.isPremium ? "1.8" : "1.3" }));
+                    // Fuelle 1
+                    g.appendChild(mk("rect", { x: "-6.8", y: "-4.4", width: "2.2", height: "8.8", fill: "#1E293B" }));
+                    // Carro intermedio
+                    g.appendChild(mk("rect", { x: "-4.6", y: "-5.6", width: "9.2", height: "11.2", rx: "1.4", fill: train.color, stroke: strokeMain, "stroke-width": train.isPremium ? "1.8" : "1.3" }));
+                    // Fuelle 2
+                    g.appendChild(mk("rect", { x: "4.6", y: "-4.4", width: "2.2", height: "8.8", fill: "#1E293B" }));
+                    // Carro cabina delantera aerodinámica
+                    g.appendChild(mk("rect", { x: "6.8", y: "-5.6", width: "10.4", height: "11.2", rx: "4.2", fill: train.color, stroke: strokeMain, "stroke-width": train.isPremium ? "1.8" : "1.3" }));
+                    // Franja superior de ventanas y techo
+                    g.appendChild(mk("rect", { x: "-14.2", y: "-3.6", width: "5.2", height: "7.2", rx: "1.2", fill: "#0F172A", opacity: "0.52" }));
+                    g.appendChild(mk("rect", { x: "-2.8", y: "-3.6", width: "5.6", height: "7.2", rx: "1.2", fill: "#0F172A", opacity: "0.52" }));
+                    g.appendChild(mk("rect", { x: "8.2", y: "-3.6", width: "5.2", height: "7.2", rx: "1.2", fill: "#0F172A", opacity: "0.52" }));
+                    // Franja dorada para Expreso Premium
+                    if (train.isPremium) {
+                        g.appendChild(mk("line", { x1: "-15", y1: "0", x2: "15", y2: "0", stroke: "#FDE68A", "stroke-width": "1.6", opacity: "0.9" }));
+                    }
+                    // Cabina panorámica frontal
+                    g.appendChild(mk("rect", { x: "13.6", y: "-3.5", width: "2.5", height: "7.0", rx: "1.0", fill: "#0F172A", opacity: "0.85" }));
+                    // Doble faro LED delantero
+                    g.appendChild(mk("circle", { cx: "16.6", cy: "-2.6", r: "1.35", fill: "#FFFFFF" }));
+                    g.appendChild(mk("circle", { cx: "16.6", cy: "2.6", r: "1.35", fill: "#FFFFFF" }));
+                    // Doble luz trasera de frenado
+                    g.appendChild(mk("circle", { class: "train-brake-lights", cx: "-16.4", cy: "-2.7", r: "1.4", fill: "#EF4444", opacity: "0.35" }));
+                    g.appendChild(mk("circle", { class: "train-brake-lights", cx: "-16.4", cy: "2.7", r: "1.4", fill: "#EF4444", opacity: "0.35" }));
+                }
+
                 layer.appendChild(g);
                 TrainSimulationEngine.svgTrainElements.set(train.id, g);
             }
@@ -3939,6 +4765,9 @@
                     "transform",
                     `translate(${sp.x.toFixed(1)}, ${sp.y.toFixed(1)}) rotate(${train.angleDeg.toFixed(1)}) scale(${scale})`
                 );
+                g.setAttribute("data-braking", train.isBraking ? "true" : "false");
+                const caution = (train.weatherFactor != null && train.weatherFactor < 0.9) || (line.effective_speed_factor != null && line.effective_speed_factor < 0.85);
+                g.setAttribute("data-weather-caution", caution ? "true" : "false");
             }
         },
 
@@ -5893,16 +6722,22 @@
             const listEl = document.getElementById("pccoAlertsList");
             if (!listEl) return;
 
-            const activeCount = NetworkStore.alerts.filter(a => a.is_active).length;
+            const activeAlerts = NetworkStore.alerts.filter(a => a.is_active);
+            const activeCount = activeAlerts.length;
             const kpiAlerts = document.getElementById("kpiActiveAlerts");
             if (kpiAlerts) kpiAlerts.textContent = String(activeCount);
 
             const healthTitle = document.getElementById("networkHealthTitle");
             const healthBadge = document.getElementById("networkHealthBadge");
             if (healthTitle && healthBadge) {
-                if (activeCount > 5) {
+                const critCount = activeAlerts.filter(a => a.severity === "critical").length;
+                if (critCount > 0) {
+                    healthTitle.textContent = "Alerta Crítica / Marcha de Seguridad";
+                    healthBadge.textContent = `${Math.max(82, 98.4 - activeCount * 1.4).toFixed(1).replace(".", ",")}% DISP.`;
+                    healthBadge.className = "health-badge caution";
+                } else if (activeCount > 3) {
                     healthTitle.textContent = "Regulación Activa Multi-Línea";
-                    healthBadge.textContent = "94,2% DISP.";
+                    healthBadge.textContent = `${Math.max(88, 98.4 - activeCount * 0.9).toFixed(1).replace(".", ",")}% DISP.`;
                     healthBadge.className = "health-badge caution";
                 } else {
                     healthTitle.textContent = "Operación Nominal Controlada";
@@ -5911,31 +6746,43 @@
                 }
             }
 
+            const filter = NetworkStore.alertFilter || "all";
+            const filtered = NetworkStore.alerts.filter(a => {
+                if (filter === "active") return a.is_active;
+                if (filter === "weather") return a.category === "weather";
+                if (filter === "critical") return a.severity === "critical" && a.is_active;
+                return true;
+            });
+
             let html = "";
-            for (const a of NetworkStore.alerts) {
+            for (const a of filtered) {
                 const badgeHtml = a.line_code
-                    ? `<span class="line-badge-sm" style="background:${a.line_color}; color:#fff;">${escapeHtml(a.line_code)}</span>`
-                    : "";
+                    ? `<span class="line-badge-sm" style="background:${a.line_color || "#475569"}; color:#fff;">${escapeHtml(a.line_code)}</span>`
+                    : `<span class="line-badge-sm" style="background:#0284C7; color:#fff;">CLIMA</span>`;
+                const ageText = RealtimeAlertEngine.formatAgeText(a);
+                const phaseText = RealtimeAlertEngine.getPhaseLabel(a);
+                const stationAttr = a.station_id ? `data-focus-station-id="${a.station_id}"` : "";
+                const clickableCls = a.station_id ? "clickable" : "";
                 html += `
-                    <article class="alert-card severity-${a.severity}">
+                    <article class="alert-card severity-${a.severity} ${clickableCls}" data-alert-id="${escapeHtml(String(a.id))}" ${stationAttr}>
                         <div class="alert-card-head">
-                            <div style="display:flex; align-items:center; gap:6px;">
+                            <div style="display:flex; align-items:center; gap:6px; min-width:0;">
                                 ${badgeHtml}
                                 <h4 class="alert-card-title">${escapeHtml(a.title)}</h4>
                             </div>
-                            <button type="button" class="btn-secondary btn-xs js-toggle-alert" data-alert-id="${a.id}">
+                            <button type="button" class="btn-secondary btn-xs js-toggle-alert" data-alert-id="${escapeHtml(String(a.id))}">
                                 ${a.is_active ? "Resolver" : "Reactivar"}
                             </button>
                         </div>
                         <p class="alert-card-desc">${escapeHtml(a.description)}</p>
                         <div class="alert-card-foot tabular">
-                            <span>${escapeHtml(a.category_label)} · Vel: ${Math.round(a.speed_factor * 100)}%</span>
-                            <span>${a.created_at}</span>
+                            <span>${escapeHtml(a.category_label)} · Vel: ${Math.round((a.speed_factor ?? 1) * 100)}% <em class="alert-phase-pill">${escapeHtml(phaseText)}</em></span>
+                            <span>${escapeHtml(a.created_at || "")}${ageText ? " · " + escapeHtml(ageText) : ""}</span>
                         </div>
                     </article>
                 `;
             }
-            listEl.innerHTML = html;
+            listEl.innerHTML = html || `<p class="form-hint" style="padding:10px; text-align:center;">Sin alertas en el filtro actual.</p>`;
         },
 
         renderMetricsTab() {
@@ -6374,6 +7221,10 @@
                         <div class="spec-item">
                             <span>Velocidad y Cadenamiento</span>
                             <strong>${tr.currentSpeedKmh} km/h · PK ${chainageKm} km</strong>
+                        </div>
+                        <div class="spec-item">
+                            <span>Clima EdoMex y Frenado</span>
+                            <strong>${WeatherEngine.current?.condition_label || "Nominal"} · Vel ${Math.round((tr.weatherFactor ?? 1) * 100)}% · Freno ${Math.round((tr.brakingMultiplier ?? 1) * 100)}%</strong>
                         </div>
                         <div class="spec-item">
                             <span>Estado de Marcha</span>
@@ -7235,8 +8086,16 @@
                 const toggleAlertBtn = e.target.closest(".js-toggle-alert");
                 if (toggleAlertBtn) {
                     const alertId = toggleAlertBtn.dataset.alertId;
-                    await ApiClient.post(`/api/alerts/${alertId}/toggle/`, {});
-                    await refreshNetworkDataAndRender();
+                    if (/^(rt-|weather-|local-)/.test(String(alertId))) {
+                        ApiClient.applyLocalMutation(`/api/alerts/${alertId}/toggle/`, {}, false);
+                        ControlCenterUI.renderAlertsPanel();
+                        RealtimeAlertEngine.renderMapBeacons();
+                    } else {
+                        await ApiClient.post(`/api/alerts/${alertId}/toggle/`, {});
+                        await refreshNetworkDataAndRender();
+                        RealtimeAlertEngine.recomputeLineSpeedFactors();
+                        RealtimeAlertEngine.renderMapBeacons();
+                    }
                     showToast("Estado de alerta actualizado en PCCO");
                     return;
                 }
@@ -7377,11 +8236,83 @@
                 }
             });
 
-            // Simular Incidente Realista con 1 clic
+            // Simular Incidente Realista con 1 clic (aleatorio real en tiempo real)
             document.getElementById("btnSimulateIncident")?.addEventListener("click", async () => {
                 const res = await ApiClient.post("/api/alerts/simulate/", {});
-                await refreshNetworkDataAndRender();
-                showToast(`Incidente simulado: ${res.data?.title || "Alerta emitida"}`);
+                const alertObj = res.data?.alert || res.alert;
+                if (alertObj) {
+                    if (!NetworkStore.alerts.some(a => String(a.id) === String(alertObj.id))) {
+                        alertObj.createdAtMs = Date.now();
+                        alertObj.ttlSec = 95;
+                        alertObj.isRealtimeAuto = true;
+                        NetworkStore.alerts.unshift(alertObj);
+                    }
+                    RealtimeAlertEngine.recomputeLineSpeedFactors();
+                    ControlCenterUI.renderAlertsPanel();
+                    RealtimeAlertEngine.renderMapBeacons();
+                    ControlCenterUI.appendTickerEvent(
+                        alertObj.line_code || "PCCO",
+                        alertObj.line_color || "#F59E0B",
+                        alertObj.title
+                    );
+                } else {
+                    await refreshNetworkDataAndRender();
+                }
+                showToast(`⚡ Incidente en vivo: ${res.data?.title || res.title || "Alerta emitida"}`);
+            });
+
+            // Botón activar/pausar eventos aleatorios automáticos en tiempo real
+            document.getElementById("btnToggleAutoAlerts")?.addEventListener("click", (e) => {
+                const active = RealtimeAlertEngine.toggleAutoGeneration();
+                const btn = e.currentTarget;
+                btn.classList.toggle("active", active);
+                btn.textContent = active ? "● Auto-Eventos: ON" : "○ Auto-Eventos: PAUSA";
+                showToast(active
+                    ? "Generación automática de eventos en tiempo real ACTIVADA"
+                    : "Generación automática de eventos PAUSADA");
+            });
+
+            // Filtros de alertas en PCCO
+            document.getElementById("alertFilterChips")?.addEventListener("click", (e) => {
+                const chip = e.target.closest("[data-alertfilter]");
+                if (!chip) return;
+                NetworkStore.alertFilter = chip.dataset.alertfilter || "all";
+                document.querySelectorAll("#alertFilterChips .filter-chip").forEach(c => {
+                    c.classList.toggle("active", c === chip);
+                });
+                ControlCenterUI.renderAlertsPanel();
+            });
+
+            // Clic en tarjeta de alerta -> volar a la estación afectada en el mapa
+            document.getElementById("pccoAlertsList")?.addEventListener("click", (e) => {
+                if (e.target.closest(".js-toggle-alert")) return;
+                const card = e.target.closest(".alert-card[data-focus-station-id]");
+                if (!card) return;
+                const stId = Number(card.dataset.focusStationId);
+                const st = NetworkStore.stationsById.get(stId);
+                if (st) {
+                    const sp = SchematicMapEngine.logicalToSvgCoords(st.x, st.y);
+                    SchematicMapEngine.flyToBox(sp.x - 520, sp.y - 360, 1040, 720);
+                    this.selectStation(st.id);
+                }
+            });
+
+            // Controles de Clima Norte del Estado de México
+            document.getElementById("btnRefreshWeather")?.addEventListener("click", async () => {
+                const sel = document.getElementById("weatherScenarioSelect");
+                if (sel) sel.value = "live";
+                await WeatherEngine.fetchLiveWeather(true);
+            });
+            document.getElementById("weatherScenarioSelect")?.addEventListener("change", async (e) => {
+                const val = e.target.value;
+                if (val === "live") {
+                    await WeatherEngine.fetchLiveWeather(true);
+                } else {
+                    WeatherEngine.applyScenario(val);
+                }
+            });
+            document.getElementById("topbarWeatherPill")?.addEventListener("click", () => {
+                this.switchRightTab("pcco");
             });
 
             // Modal Nueva Alerta
@@ -7508,7 +8439,8 @@
                 const stId = Number(document.getElementById("addRouteStationSelect")?.value);
                 const st = NetworkStore.stationsById.get(stId);
                 if (!st) return;
-                NetworkStore.draftRouteStops.push({
+                const lineCode = document.getElementById("editLineSelect")?.value;
+                const newStop = {
                     id: null,
                     station_id: st.id,
                     station_name: st.name,
@@ -7518,7 +8450,15 @@
                     depth_meters: st.depth_meters,
                     waypoints: [],
                     is_terminal_for_line: false
-                });
+                };
+                if (lineCode && NetworkStore.draftRouteStops.length >= 2) {
+                    const ins = findBestInsertionForLine(lineCode, st.x, st.y);
+                    const idx = Math.max(0, Math.min(NetworkStore.draftRouteStops.length, ins.insertIdx));
+                    newStop.branch = ins.branch || "main";
+                    NetworkStore.draftRouteStops.splice(idx, 0, newStop);
+                } else {
+                    NetworkStore.draftRouteStops.push(newStop);
+                }
                 this.renderLineRouteEditor();
             });
 
@@ -7911,9 +8851,6 @@
             });
             document.getElementById("btnOpenNewStationFromEditor")?.addEventListener("click", () => {
                 VisualEditorTools.openNewStationModal();
-            });
-            document.getElementById("btnToolAddStation")?.addEventListener("click", () => {
-                VisualEditorTools.setTool("station");
             });
 
             document.getElementById("btnCreateLineFromStationModal")?.addEventListener("click", () => {
@@ -8374,6 +9311,627 @@
     };
 
     // =========================================================================
+    // 7. MOTOR DE CLIMA REAL (NORTE DEL ESTADO DE MÉXICO) Y ALERTAS EN VIVO
+    // =========================================================================
+    const WeatherEngine = {
+        current: null,
+        pollTimer: null,
+        lastNotifiedKey: null,
+
+        SCENARIOS: {
+            clear: {
+                condition_key: "clear",
+                condition_label: "Despejado / Parcialmente Nublado",
+                icon: "⛅",
+                temp_c: 21.0,
+                humidity_pct: 46,
+                wind_kmh: 11.0,
+                wind_gusts_kmh: 16.0,
+                precipitation_mm: 0.0,
+                source: "Escenario Nominal EdoMex Norte",
+                protocol: {
+                    surface_speed_factor: 1.00,
+                    elevated_speed_factor: 1.00,
+                    underground_speed_factor: 1.00,
+                    braking_multiplier: 1.00,
+                    severity: "info",
+                    action_label: "Operación Nominal sin Restricciones",
+                    action_description: "Adherencia óptima en vía. Frenado estándar CBTC y velocidad comercial al 100%."
+                }
+            },
+            heat: {
+                condition_key: "heat",
+                condition_label: "Calor Extremo / Dilatación Térmica",
+                icon: "☀️",
+                temp_c: 32.5,
+                humidity_pct: 28,
+                wind_kmh: 14.0,
+                wind_gusts_kmh: 22.0,
+                precipitation_mm: 0.0,
+                source: "Simulación Climática EdoMex Norte",
+                protocol: {
+                    surface_speed_factor: 0.85,
+                    elevated_speed_factor: 0.85,
+                    underground_speed_factor: 0.95,
+                    braking_multiplier: 1.15,
+                    severity: "warning",
+                    action_label: "Precaución Térmica en Vía (85% vel.)",
+                    action_description: "Reducción preventiva al 85% por dilatación térmica de riel en superficie y frenado 115%."
+                }
+            },
+            fog: {
+                condition_key: "fog",
+                condition_label: "Neblina Densa / Visibilidad Reducida",
+                icon: "🌫️",
+                temp_c: 10.5,
+                humidity_pct: 92,
+                wind_kmh: 6.0,
+                wind_gusts_kmh: 9.0,
+                precipitation_mm: 0.0,
+                source: "Simulación Climática EdoMex Norte",
+                protocol: {
+                    surface_speed_factor: 0.72,
+                    elevated_speed_factor: 0.70,
+                    underground_speed_factor: 0.95,
+                    braking_multiplier: 1.35,
+                    severity: "warning",
+                    action_label: "Marcha por Balizas CBTC y Frenado 135%",
+                    action_description: "Baja visibilidad en corredor norte; luces altas de convoy y frenado anticipado en aproximación."
+                }
+            },
+            light_rain: {
+                condition_key: "light_rain",
+                condition_label: "Lluvia Ligera / Piso Húmedo",
+                icon: "🌦️",
+                temp_c: 15.8,
+                humidity_pct: 81,
+                wind_kmh: 16.0,
+                wind_gusts_kmh: 26.0,
+                precipitation_mm: 1.8,
+                source: "Simulación Climática EdoMex Norte",
+                protocol: {
+                    surface_speed_factor: 0.75,
+                    elevated_speed_factor: 0.72,
+                    underground_speed_factor: 0.95,
+                    braking_multiplier: 1.40,
+                    severity: "warning",
+                    action_label: "Frenado Anticipado por Piso Húmedo",
+                    action_description: "Frenado progresivo anticipado (140%) y velocidad al 72%–75% en tramos al aire libre."
+                }
+            },
+            high_wind: {
+                condition_key: "high_wind",
+                condition_label: "Viento Fuerte / Rachas ≥ 40 km/h",
+                icon: "💨",
+                temp_c: 18.2,
+                humidity_pct: 42,
+                wind_kmh: 36.0,
+                wind_gusts_kmh: 49.0,
+                precipitation_mm: 0.0,
+                source: "Simulación Climática EdoMex Norte",
+                protocol: {
+                    surface_speed_factor: 0.82,
+                    elevated_speed_factor: 0.68,
+                    underground_speed_factor: 1.00,
+                    braking_multiplier: 1.30,
+                    severity: "warning",
+                    action_label: "Restricción en Viaductos Elevados y BRT",
+                    action_description: "Reducción al 68% en tramos elevados y control lateral en autobuses articulados por rachas."
+                }
+            },
+            heavy_rain: {
+                condition_key: "heavy_rain",
+                condition_label: "Lluvia Fuerte / Chubasco",
+                icon: "🌧️",
+                temp_c: 14.2,
+                humidity_pct: 90,
+                wind_kmh: 24.0,
+                wind_gusts_kmh: 38.0,
+                precipitation_mm: 6.4,
+                source: "Simulación Climática EdoMex Norte",
+                protocol: {
+                    surface_speed_factor: 0.55,
+                    elevated_speed_factor: 0.52,
+                    underground_speed_factor: 0.88,
+                    braking_multiplier: 1.65,
+                    severity: "warning",
+                    action_label: "Marcha de Seguridad + Frenado Extendido",
+                    action_description: "Reducción a 52%–55% en superficie/elevado y distancia de frenado al 165%; cárcamos N+2 activos."
+                }
+            },
+            storm_hail: {
+                condition_key: "storm_hail",
+                condition_label: "Tormenta Eléctrica / Granizada",
+                icon: "⛈️",
+                temp_c: 11.4,
+                humidity_pct: 95,
+                wind_kmh: 34.0,
+                wind_gusts_kmh: 58.0,
+                precipitation_mm: 14.5,
+                source: "Simulación Climática EdoMex Norte",
+                protocol: {
+                    surface_speed_factor: 0.38,
+                    elevated_speed_factor: 0.35,
+                    underground_speed_factor: 0.82,
+                    braking_multiplier: 2.00,
+                    severity: "critical",
+                    action_label: "Frenado Preventivo Severo (35%–38% vel.)",
+                    action_description: "Frenado anticipado al 200%, marcha de seguridad extrema en vía expuesta y retención controlada."
+                }
+            }
+        },
+
+        iconForCondition(key) {
+            return this.SCENARIOS[key]?.icon || "⛅";
+        },
+
+        classifyRawWeather(tempC, hum, wind, gusts, precip, wmo) {
+            let key = "clear";
+            if (wmo >= 95 || precip >= 10.0) key = "storm_hail";
+            else if (precip >= 3.5 || [63, 65, 81, 82].includes(wmo)) key = "heavy_rain";
+            else if (Math.max(wind, gusts) >= 40.0) key = "high_wind";
+            else if (precip > 0.1 || [51, 53, 55, 61, 80].includes(wmo)) key = "light_rain";
+            else if ([45, 48].includes(wmo) || (hum >= 88 && tempC <= 14.0)) key = "fog";
+            else if (tempC >= 31.0) key = "heat";
+            const tpl = this.SCENARIOS[key];
+            return {
+                ...tpl,
+                temp_c: tempC,
+                humidity_pct: hum,
+                wind_kmh: wind,
+                wind_gusts_kmh: gusts,
+                precipitation_mm: precip
+            };
+        },
+
+        getSpeedFactorForTrain(train, infraType) {
+            if (!this.current || !this.current.protocol) return 1.0;
+            const p = this.current.protocol;
+            if (train.networkType === "bus_articulado" || infraType === "superficial") {
+                return Number(p.surface_speed_factor ?? 1.0);
+            }
+            if (infraType === "elevado") {
+                return Number(p.elevated_speed_factor ?? 1.0);
+            }
+            return Number(p.underground_speed_factor ?? 1.0);
+        },
+
+        getBrakingMultiplier(infraType) {
+            if (!this.current || !this.current.protocol) return 1.0;
+            if (infraType === "tunel_profundo" || infraType === "subterraneo") {
+                return Math.max(1.0, 1.0 + (Number(this.current.protocol.braking_multiplier || 1.0) - 1.0) * 0.25);
+            }
+            return Number(this.current.protocol.braking_multiplier ?? 1.0);
+        },
+
+        async fetchLiveWeather(notifyChange = false) {
+            const apiBase = (typeof ApiClient !== "undefined") ? ApiClient.getApiBase() : "";
+            const isStaticDefault = (typeof window !== "undefined" && (window.location.hostname.includes("github.io") || window.location.protocol === "file:")) && !apiBase;
+            let data = null;
+
+            if (!isStaticDefault) {
+                try {
+                    const url = apiBase ? `${apiBase}/api/weather/edomex-norte/` : "/api/weather/edomex-norte/";
+                    const r = await fetch(url);
+                    if (r.ok) {
+                        data = await r.json();
+                    }
+                } catch (e) {}
+            }
+
+            if (!data) {
+                try {
+                    const omUrl = "https://api.open-meteo.com/v1/forecast?latitude=19.6500&longitude=-99.2100&current=temperature_2m,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,wind_gusts_10m&timezone=America%2FMexico_City";
+                    const r = await fetch(omUrl);
+                    if (r.ok) {
+                        const raw = await r.json();
+                        const cur = raw.current || {};
+                        const classified = this.classifyRawWeather(
+                            Math.round((Number(cur.temperature_2m ?? 20)) * 10) / 10,
+                            Math.round(Number(cur.relative_humidity_2m ?? 52)),
+                            Math.round((Number(cur.wind_speed_10m ?? 12)) * 10) / 10,
+                            Math.round((Number(cur.wind_gusts_10m ?? 18)) * 10) / 10,
+                            Math.round((Number(cur.precipitation ?? 0)) * 100) / 100,
+                            Number(cur.weather_code ?? 2)
+                        );
+                        data = {
+                            ...classified,
+                            location: "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+                            source: "Open-Meteo En Vivo (EdoMex Norte)"
+                        };
+                    }
+                } catch (e) {}
+            }
+
+            if (!data) {
+                // Modelo climatológico local calibrado al Norte del Estado de México según hora real de México
+                const mx = NetworkStore.getMexicoNowParts();
+                const hour = mx.hour + mx.minute / 60;
+                const isRainSeason = mx.month >= 5 && mx.month <= 10;
+                const tempC = Math.round((17.0 + 7.5 * Math.sin(((hour - 9.0) / 24.0) * 2 * Math.PI) - (isRainSeason ? 0 : 1.5)) * 10) / 10;
+                const hum = (isRainSeason && hour >= 15 && hour <= 20.5) ? 78 : (hour < 8 || hour > 18 ? 68 : 48);
+                const precip = (isRainSeason && hour >= 16 && hour <= 19.5) ? 1.4 : 0.0;
+                const wind = 11.0 + (hour >= 14 && hour <= 18 ? 6.0 : 0.0);
+                const gusts = wind + 8.0;
+                const wmo = precip > 0 ? 61 : (hour <= 7 && hum >= 75 ? 45 : 2);
+                const classified = this.classifyRawWeather(tempC, hum, wind, gusts, precip, wmo);
+                data = {
+                    ...classified,
+                    location: "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+                    source: "Modelo Climatológico EdoMex Norte"
+                };
+            }
+
+            this.applyWeatherState(data, notifyChange);
+        },
+
+        applyScenario(key) {
+            const tpl = this.SCENARIOS[key] || this.SCENARIOS.clear;
+            this.applyWeatherState({
+                ...tpl,
+                location: "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)"
+            }, true);
+        },
+
+        applyWeatherState(state, notify = true) {
+            const prevKey = this.current?.condition_key;
+            this.current = {
+                ...state,
+                icon: state.icon || this.iconForCondition(state.condition_key)
+            };
+            this.renderWeatherUI();
+
+            if (notify || (prevKey && prevKey !== this.current.condition_key) || (!prevKey && this.current.condition_key !== "clear")) {
+                RealtimeAlertEngine.syncWeatherAlert(this.current);
+            }
+            this.lastNotifiedKey = this.current.condition_key;
+        },
+
+        renderWeatherUI() {
+            if (!this.current) return;
+            const w = this.current;
+            const p = w.protocol || {};
+            const pill = document.getElementById("topbarWeatherPill");
+            const pillCond = document.getElementById("topbarWeatherCondition");
+            const pillTemp = document.getElementById("topbarWeatherTemp");
+            if (pill && pillCond && pillTemp) {
+                const surfPct = Math.round((p.surface_speed_factor ?? 1.0) * 100);
+                pillCond.textContent = surfPct < 100 ? `EDOMEX NTE · VEL ${surfPct}%` : "EDOMEX NTE · NOMINAL";
+                pillTemp.textContent = `${w.icon} ${w.temp_c}°C`;
+                pill.className = `telemetry-stat weather-pill-wrap ${p.severity === "critical" ? "weather-crit" : (p.severity === "warning" ? "weather-warn" : "")}`;
+            }
+
+            const card = document.getElementById("weatherEdomexCard");
+            if (card) {
+                card.className = `weather-edomex-card severity-${p.severity || "info"}`;
+            }
+            const iconEl = document.getElementById("weatherMainIcon");
+            const tempEl = document.getElementById("weatherMainTemp");
+            const badgeEl = document.getElementById("weatherCondBadge");
+            const hwEl = document.getElementById("weatherHumidityWind");
+            const prEl = document.getElementById("weatherPrecipMeta");
+            const protEl = document.getElementById("weatherProtocolText");
+
+            if (iconEl) iconEl.textContent = w.icon;
+            if (tempEl) tempEl.textContent = `${w.temp_c}°C`;
+            if (badgeEl) badgeEl.textContent = w.condition_label;
+            if (hwEl) hwEl.textContent = `Hum: ${w.humidity_pct}% · Viento: ${w.wind_kmh} km/h (rachas ${w.wind_gusts_kmh})`;
+            if (prEl) prEl.textContent = `Lluvia: ${w.precipitation_mm} mm/h · ${w.source || "EdoMex Norte"}`;
+            if (protEl) {
+                const sPct = Math.round((p.surface_speed_factor ?? 1) * 100);
+                const ePct = Math.round((p.elevated_speed_factor ?? 1) * 100);
+                const bPct = Math.round((p.braking_multiplier ?? 1) * 100);
+                protEl.textContent = `${p.action_label} — Sup ${sPct}% · Elev ${ePct}% · Distancia de frenado ${bPct}%. ${p.action_description || ""}`;
+            }
+        },
+
+        start() {
+            this.fetchLiveWeather(false);
+            if (this.pollTimer) clearInterval(this.pollTimer);
+            this.pollTimer = setInterval(() => this.fetchLiveWeather(false), 300000);
+        }
+    };
+
+    const RealtimeAlertEngine = {
+        autoEnabled: true,
+        nextEventTimer: null,
+        lifecycleTimer: null,
+        CATEGORY_LABELS: {
+            signaling: "Señalización CBTC / Pilotaje Automático",
+            power: "Subestación Rectificadora 750 VCC",
+            rolling_stock: "Material Rodante / Puertas de Andén (PSD)",
+            weather: "Meteorología EdoMex Norte / Frenado y Drenaje",
+            civil: "Inspección de Vía / Obra Civil",
+            crowding: "Saturación de Andén / Despacho en Vacío"
+        },
+
+        start() {
+            const mx = NetworkStore.getMexicoNowParts();
+            NetworkStore.operationalTimeSec = mx.totalSec;
+            for (const a of NetworkStore.alerts) {
+                if (!a.createdAtMs) a.createdAtMs = Date.now();
+                if (!a.originalSeverity) a.originalSeverity = a.severity;
+            }
+            this.recomputeLineSpeedFactors();
+            this.scheduleNextRandomEvent();
+            if (this.lifecycleTimer) clearInterval(this.lifecycleTimer);
+            this.lifecycleTimer = setInterval(() => this.tickLifecycle(), 1000);
+        },
+
+        toggleAutoGeneration() {
+            this.autoEnabled = !this.autoEnabled;
+            if (this.autoEnabled) {
+                this.scheduleNextRandomEvent();
+            } else if (this.nextEventTimer) {
+                clearTimeout(this.nextEventTimer);
+                this.nextEventTimer = null;
+            }
+            return this.autoEnabled;
+        },
+
+        scheduleNextRandomEvent() {
+            if (this.nextEventTimer) clearTimeout(this.nextEventTimer);
+            if (!this.autoEnabled) return;
+            const delayMs = 22000 + Math.floor(Math.random() * 28000); // Entre 22s y 50s reales
+            this.nextEventTimer = setTimeout(() => {
+                if (this.autoEnabled) {
+                    this.generateRandomAlert(false);
+                    this.scheduleNextRandomEvent();
+                }
+            }, delayMs);
+        },
+
+        generateRandomAlert(manualTrigger = false) {
+            const activeAutoNonWeather = NetworkStore.alerts.filter(
+                a => a.is_active && a.category !== "weather" && a.isRealtimeAuto
+            );
+            if (!manualTrigger && activeAutoNonWeather.length >= 5) {
+                const oldest = activeAutoNonWeather[activeAutoNonWeather.length - 1];
+                if (oldest) {
+                    oldest.is_active = false;
+                    oldest.severity = "resolved";
+                    ControlCenterUI.appendTickerEvent(
+                        oldest.line_code || "PCCO",
+                        oldest.line_color || "#30D158",
+                        `Restablecida: ${oldest.title}`
+                    );
+                }
+            }
+
+            const operationalLines = NetworkStore.lines.filter(l => l.status !== "suspended" && Array.isArray(l.stops) && l.stops.length >= 2);
+            const chosenLine = operationalLines.length > 0
+                ? operationalLines[Math.floor(Math.random() * operationalLines.length)]
+                : NetworkStore.lines[0];
+            if (!chosenLine) return null;
+
+            const stops = chosenLine.stops || [];
+            const chosenStop = stops.length > 0 ? stops[Math.floor(Math.random() * stops.length)] : null;
+            const stObj = chosenStop ? (NetworkStore.stationsById.get(chosenStop.station_id) || null) : null;
+            const stName = stObj ? stObj.name : (chosenStop?.station_name || "Tramo Central");
+
+            const mx = NetworkStore.getMexicoNowParts();
+            // Eventos estrictamente aleatorios de operación (NUNCA de clima: el clima lo gobierna WeatherEngine)
+            const pool = [
+                {
+                    category: "signaling",
+                    severity: "warning",
+                    title: `Línea ${chosenLine.code} (${stName}): Ajuste de cantonamiento CBTC / baliza`,
+                    description: `Regulación automática de intervalo en ${stName}. Marcha controlada por PCCO para mantener separación segura.`,
+                    speed_factor: Math.round((0.68 + Math.random() * 0.16) * 100) / 100,
+                    delay_seconds: 25 + Math.floor(Math.random() * 35),
+                    ttlSec: 55 + Math.floor(Math.random() * 65)
+                },
+                {
+                    category: "rolling_stock",
+                    severity: "warning",
+                    title: `Línea ${chosenLine.code} (${stName}): Revisión de puertas PSD y enclavamiento`,
+                    description: `Verificación de sensor de andén en ${stName}. Frenado anticipado y reducción de velocidad en ingreso a estación.`,
+                    speed_factor: Math.round((0.72 + Math.random() * 0.14) * 100) / 100,
+                    delay_seconds: 20 + Math.floor(Math.random() * 30),
+                    ttlSec: 50 + Math.floor(Math.random() * 55)
+                },
+                {
+                    category: "power",
+                    severity: "critical",
+                    title: `Línea ${chosenLine.code} (${stName}): Oscilación en Subestación 750 VCC`,
+                    description: `Conmutación de alimentador eléctrico en zona ${stName}. Convoyes en marcha de seguridad con frenado limitado.`,
+                    speed_factor: Math.round((0.45 + Math.random() * 0.18) * 100) / 100,
+                    delay_seconds: 70 + Math.floor(Math.random() * 50),
+                    ttlSec: 45 + Math.floor(Math.random() * 55)
+                },
+                {
+                    category: "civil",
+                    severity: "info",
+                    title: `Línea ${chosenLine.code} (${stName}): Inspección preventiva de aparato de vía`,
+                    description: `Brigada técnica verificando geometría de vía y agujas en ${stName}. Precaución temporal.`,
+                    speed_factor: Math.round((0.82 + Math.random() * 0.10) * 100) / 100,
+                    delay_seconds: 15 + Math.floor(Math.random() * 20),
+                    ttlSec: 50 + Math.floor(Math.random() * 60)
+                }
+            ];
+
+            if (mx.isPeak || Math.random() < 0.45) {
+                pool.push({
+                    category: "crowding",
+                    severity: "warning",
+                    title: `Línea ${chosenLine.code} (${stName}): Alta afluencia · Despacho en vacío`,
+                    description: `Saturación detectada en andenes de ${stName} (${mx.timeStr} hrs). Regulación de frecuencia activa.`,
+                    speed_factor: Math.round((0.76 + Math.random() * 0.12) * 100) / 100,
+                    delay_seconds: 25 + Math.floor(Math.random() * 30),
+                    ttlSec: 60 + Math.floor(Math.random() * 60)
+                });
+            }
+
+            const picked = pool[Math.floor(Math.random() * pool.length)];
+            const alertObj = {
+                id: `rt-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
+                title: picked.title,
+                description: picked.description,
+                severity: picked.severity,
+                originalSeverity: picked.severity,
+                category: picked.category,
+                category_label: this.CATEGORY_LABELS[picked.category] || "Operación PCCO",
+                line_id: chosenLine.id,
+                line_code: chosenLine.code,
+                line_color: chosenLine.color,
+                station_id: stObj ? stObj.id : null,
+                station_name: stName,
+                speed_factor: picked.speed_factor,
+                delay_seconds: picked.delay_seconds,
+                is_active: true,
+                created_at: mx.timeStr,
+                createdAtMs: Date.now(),
+                ttlSec: picked.ttlSec,
+                isRealtimeAuto: true
+            };
+
+            NetworkStore.alerts.unshift(alertObj);
+            if (NetworkStore.alerts.length > 45) {
+                NetworkStore.alerts.length = 45;
+            }
+            this.recomputeLineSpeedFactors();
+            ControlCenterUI.renderAlertsPanel();
+            this.renderMapBeacons();
+            ControlCenterUI.appendTickerEvent(chosenLine.code, chosenLine.color, `${picked.title} (Vel. ${Math.round(picked.speed_factor * 100)}%)`);
+            showToast(`⚡ Alerta en vivo: ${picked.title}`);
+            return alertObj;
+        },
+
+        syncWeatherAlert(weatherState) {
+            if (!weatherState || !weatherState.protocol) return;
+            const p = weatherState.protocol;
+            const mx = NetworkStore.getMexicoNowParts();
+
+            // Resolver cualquier alerta climática previa activa
+            for (const a of NetworkStore.alerts) {
+                if (a.category === "weather" && a.is_active) {
+                    a.is_active = false;
+                    a.severity = "resolved";
+                }
+            }
+
+            if (weatherState.condition_key === "clear") {
+                this.recomputeLineSpeedFactors();
+                ControlCenterUI.renderAlertsPanel();
+                this.renderMapBeacons();
+                ControlCenterUI.appendTickerEvent("CLIMA", "#30D158", `EdoMex Norte: ${weatherState.condition_label} (${weatherState.temp_c}°C) — Frenado y velocidad normalizados al 100%.`);
+                showToast(`⛅ Clima EdoMex Norte despejado (${weatherState.temp_c}°C) — Operación al 100%`);
+                return;
+            }
+
+            const surfPct = Math.round((p.surface_speed_factor ?? 1.0) * 100);
+            const elevPct = Math.round((p.elevated_speed_factor ?? 1.0) * 100);
+            const brakePct = Math.round((p.braking_multiplier ?? 1.0) * 100);
+            const exposedLine = NetworkStore.lines.find(l => l.network_type === "bus_articulado" || l.code === "A" || l.code === "14") || NetworkStore.lines[0];
+
+            const weatherAlert = {
+                id: `weather-${Date.now()}`,
+                title: `Clima EdoMex Norte (${weatherState.condition_label}): Frenado ${brakePct}% · Sup ${surfPct}% / Elev ${elevPct}%`,
+                description: `${p.action_label}. Temp ${weatherState.temp_c}°C, Hum ${weatherState.humidity_pct}%, Viento ${weatherState.wind_kmh} km/h, Lluvia ${weatherState.precipitation_mm} mm/h. ${p.action_description}`,
+                severity: p.severity || "warning",
+                originalSeverity: p.severity || "warning",
+                category: "weather",
+                category_label: this.CATEGORY_LABELS.weather,
+                line_id: exposedLine ? exposedLine.id : null,
+                line_code: exposedLine ? exposedLine.code : null,
+                line_color: exposedLine ? exposedLine.color : "#0284C7",
+                station_id: null,
+                station_name: "Corredor Norte EdoMex",
+                speed_factor: Math.min(p.surface_speed_factor ?? 1, p.elevated_speed_factor ?? 1),
+                delay_seconds: Math.round((1 - Math.min(p.surface_speed_factor ?? 1, p.elevated_speed_factor ?? 1)) * 90),
+                is_active: true,
+                created_at: mx.timeStr,
+                createdAtMs: Date.now(),
+                ttlSec: null,
+                isRealtimeAuto: false
+            };
+
+            NetworkStore.alerts.unshift(weatherAlert);
+            this.recomputeLineSpeedFactors();
+            ControlCenterUI.renderAlertsPanel();
+            this.renderMapBeacons();
+            ControlCenterUI.appendTickerEvent("CLIMA", "#0284C7", `${weatherState.icon} ${weatherAlert.title}`);
+            showToast(`${weatherState.icon} Protocolo Climático EdoMex: ${p.action_label}`);
+        },
+
+        tickLifecycle() {
+            let changed = false;
+            const nowMs = Date.now();
+            for (const a of NetworkStore.alerts) {
+                if (a.is_active && a.ttlSec && a.createdAtMs) {
+                    const elapsedSec = (nowMs - a.createdAtMs) / 1000;
+                    if (elapsedSec >= a.ttlSec) {
+                        a.is_active = false;
+                        a.severity = "resolved";
+                        changed = true;
+                        ControlCenterUI.appendTickerEvent(
+                            a.line_code || "PCCO",
+                            "#30D158",
+                            `✓ Incidencia superada: ${a.title}`
+                        );
+                    }
+                }
+            }
+            if (changed) {
+                this.recomputeLineSpeedFactors();
+                this.renderMapBeacons();
+            }
+            ControlCenterUI.renderAlertsPanel();
+        },
+
+        formatAgeText(alert) {
+            if (!alert || !alert.createdAtMs) return "";
+            const sec = Math.max(0, Math.floor((Date.now() - alert.createdAtMs) / 1000));
+            if (sec < 60) return `hace ${sec}s`;
+            const min = Math.floor(sec / 60);
+            return `hace ${min}m ${sec % 60}s`;
+        },
+
+        getPhaseLabel(alert) {
+            if (!alert.is_active) return "RESUELTA";
+            if (alert.category === "weather") return "CLIMA ACTIVO";
+            if (!alert.createdAtMs) return "ACTIVA";
+            const sec = Math.floor((Date.now() - alert.createdAtMs) / 1000);
+            if (sec < 15) return "DETECTADA";
+            if (alert.ttlSec && sec > alert.ttlSec * 0.65) return "RESTABLECIENDO";
+            return "BRIGADA EN SITIO";
+        },
+
+        recomputeLineSpeedFactors() {
+            for (const ln of NetworkStore.lines) {
+                const lineAlerts = NetworkStore.alerts.filter(a => a.is_active && a.line_code === ln.code);
+                ln.effective_speed_factor = lineAlerts.reduce((minF, a) => Math.min(minF, Number(a.speed_factor ?? 1.0)), 1.0);
+                ln.extra_delay_seconds = lineAlerts.reduce((sumD, a) => sumD + Number(a.delay_seconds ?? 0), 0);
+                ln.active_alerts_count = lineAlerts.length;
+            }
+        },
+
+        renderMapBeacons() {
+            const g = document.getElementById("svgLayerAlertBeacons");
+            if (!g) return;
+            let html = "";
+            const seenStations = new Set();
+            for (const a of NetworkStore.alerts) {
+                if (!a.is_active || !a.station_id || seenStations.has(a.station_id)) continue;
+                const st = NetworkStore.stationsById.get(Number(a.station_id));
+                if (!st) continue;
+                seenStations.add(a.station_id);
+                const sp = SchematicMapEngine.logicalToSvgCoords(st.x, st.y);
+                const color = a.severity === "critical" ? "#EF4444" : (a.category === "weather" ? "#0284C7" : "#F59E0B");
+                html += `
+                    <g pointer-events="none">
+                        <circle class="svg-alert-beacon-pulse" cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="18"
+                            fill="none" stroke="${color}" stroke-width="2.8" />
+                        <circle cx="${sp.x.toFixed(1)}" cy="${sp.y.toFixed(1)}" r="13.5"
+                            fill="none" stroke="${color}" stroke-width="1.6" stroke-dasharray="4 3" opacity="0.85" />
+                    </g>
+                `;
+            }
+            g.innerHTML = html;
+        }
+    };
+
+    // =========================================================================
     // UTILIDADES Y ARRANQUE PRINCIPAL
     // =========================================================================
     async function refreshNetworkDataAndRender(rebuildFleet = false) {
@@ -8403,14 +9961,19 @@
         }
     }
 
-    let lastRenderedClockSec = -1;
+    let lastRenderedClockStr = "";
     function updateClockUI() {
-        const curSec = Math.floor(NetworkStore.operationalTimeSec);
-        if (curSec === lastRenderedClockSec) return;
-        lastRenderedClockSec = curSec;
+        const mx = NetworkStore.getMexicoNowParts();
+        NetworkStore.operationalTimeSec = mx.totalSec;
+        if (mx.timeStr === lastRenderedClockStr) return;
+        lastRenderedClockStr = mx.timeStr;
         const el = document.getElementById("operationalClock");
         if (el) {
-            el.textContent = formatSecondsToHHMMSS(curSec);
+            el.textContent = mx.timeStr;
+        }
+        const metaEl = document.getElementById("mexicoClockMeta");
+        if (metaEl) {
+            metaEl.textContent = `CDMX / EDOMEX · ${mx.dateShort}`;
         }
     }
 
@@ -8449,6 +10012,8 @@
 
     async function bootstrap() {
         try {
+            updateClockUI();
+            setInterval(updateClockUI, 250);
             await NetworkStore.fetchAll();
             TrainSimulationEngine.buildFleet();
             SchematicMapEngine.init();
@@ -8456,6 +10021,8 @@
             ControlCenterUI.init();
             ApiClient.initBadgeClickHandler();
             VisualEditorTools.initActiveLinePicker();
+            RealtimeAlertEngine.start();
+            WeatherEngine.start();
             requestAnimationFrame((t) => TrainSimulationEngine.step(t));
         } catch (err) {
             console.error("Error inicializando SMyT:", err);

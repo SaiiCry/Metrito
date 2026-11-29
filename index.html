@@ -77,13 +77,20 @@
                 <span class="stat-label">ALERTAS</span>
                 <span class="stat-value tabular status-warn" id="kpiActiveAlerts">0</span>
             </div>
-            <div class="clock-box">
-                <span class="clock-time tabular" id="operationalClock">06:30:00</span>
-                <div class="sim-speed-group" role="group" aria-label="Velocidad de simulación">
+            <div class="telemetry-stat weather-pill-wrap" id="topbarWeatherPill" title="Clima en tiempo real del Norte del Estado de México (Cuautitlán / Tlalnepantla / Ecatepec / Zumpango)">
+                <span class="stat-label" id="topbarWeatherCondition">CLIMA EDOMEX NTE</span>
+                <span class="stat-value tabular" id="topbarWeatherTemp">--°C</span>
+            </div>
+            <div class="clock-box" title="Hora Oficial de México (America/Mexico_City)">
+                <div class="clock-main-col">
+                    <span class="clock-time tabular" id="operationalClock">--:--:--</span>
+                    <span class="clock-meta tabular" id="mexicoClockMeta">CDMX / EDOMEX · CST</span>
+                </div>
+                <div class="sim-speed-group" role="group" aria-label="Velocidad de simulación de trenes">
                     <button type="button" class="speed-chip active" data-speed="1">1×</button>
                     <button type="button" class="speed-chip" data-speed="3">3×</button>
                     <button type="button" class="speed-chip" data-speed="8">8×</button>
-                    <button type="button" class="speed-chip" data-speed="0" id="btnPauseSim" title="Pausar / Reanudar movimiento">⏸</button>
+                    <button type="button" class="speed-chip" data-speed="0" id="btnPauseSim" title="Pausar / Reanudar movimiento de trenes">⏸</button>
                 </div>
             </div>
             <button type="button" class="icon-btn" id="btnThemeToggle" title="Cambiar tema visual (Oscuro PCCO / Claro Editorial)" aria-label="Cambiar tema visual">
@@ -308,11 +315,11 @@
 
             <!-- Vista 1 (Principal): Esquema de Metro Vectorial SVG (5520 x 3980 · 54 u/km) -->
             <div class="schematic-viewport" id="schematicViewport">
-                <!-- Tarjeta de título cartográfico estilo Seoul Metro Map -->
+                <!-- Tarjeta de título cartográfico oficial -->
                 <div class="metro-schematic-title-card" id="metroTitleCard" aria-hidden="true">
-                    <div class="metro-title-sub-kr">수도권 도시철도 노선도</div>
+                    <div class="metro-title-sub-kr">SISTEMA INTEGRADO DE MOVILIDAD · VALLE DE MÉXICO Y EDOMEX NORTE</div>
                     <div class="metro-title-main">RED METROPOLITANA DE TRANSPORTE</div>
-                    <div class="metro-title-meta">PLANO ESQUEMÁTICO OFICIAL · ESTACIONES & CORRESPONDENCIAS</div>
+                    <div class="metro-title-meta">PLANO ESQUEMÁTICO OFICIAL · ESTACIONES &amp; CORRESPONDENCIAS</div>
                 </div>
                 <svg id="metroSchematicSvg" viewBox="0 0 5520 3980" preserveAspectRatio="xMidYMid meet" aria-label="Esquema cartográfico SIMMA">
                     <defs>
@@ -343,6 +350,8 @@
                     <g id="svgLayerStationTags"></g>
                     <!-- Capa 5: Etiquetas tipográficas de estaciones y terminales -->
                     <g id="svgLayerLabels"></g>
+                    <!-- Capa 5B: Balizas en vivo de alertas e incidencias -->
+                    <g id="svgLayerAlertBeacons"></g>
                     <!-- Capa 6: Trenes de Metro y Autobuses Articulados en tiempo real (60 fps) -->
                     <g id="svgLayerTrains"></g>
                     <!-- Capa 7: Vértices de edición de trazos de líneas y polígonos urbanos -->
@@ -515,15 +524,64 @@
                     </div>
                 </div>
 
+                <!-- Tarjeta Meteorológica en Tiempo Real: Norte del Estado de México -->
+                <div class="weather-edomex-card" id="weatherEdomexCard">
+                    <div class="weather-card-top">
+                        <div>
+                            <span class="section-eyebrow">CLIMA · NORTE DEL ESTADO DE MÉXICO</span>
+                            <div class="weather-location-sub" id="weatherLocationLabel">Cuautitlán · Tlalnepantla · Ecatepec · Zumpango</div>
+                        </div>
+                        <button type="button" class="btn-secondary btn-xs" id="btnRefreshWeather" title="Actualizar datos meteorológicos reales">↻ Actualizar</button>
+                    </div>
+                    <div class="weather-metrics-row tabular">
+                        <div class="weather-temp-main">
+                            <span class="weather-icon" id="weatherMainIcon">⛅</span>
+                            <strong id="weatherMainTemp">--°C</strong>
+                            <span class="weather-cond-badge" id="weatherCondBadge">Cargando...</span>
+                        </div>
+                        <div class="weather-stats-mini">
+                            <span id="weatherHumidityWind">Hum: --% · Viento: -- km/h</span>
+                            <span id="weatherPrecipMeta">Lluvia: 0.0 mm/h · Fuente: --</span>
+                        </div>
+                    </div>
+                    <div class="weather-protocol-box" id="weatherProtocolBox">
+                        <strong>Protocolo de Frenado y Velocidad:</strong>
+                        <span id="weatherProtocolText">Evaluando condiciones meteorológicas...</span>
+                    </div>
+                    <div class="weather-sim-row">
+                        <label for="weatherScenarioSelect">Escenario Clima:</label>
+                        <select id="weatherScenarioSelect" class="form-control">
+                            <option value="live">En Vivo (EdoMex Norte)</option>
+                            <option value="clear">Despejado / Nominal (100%)</option>
+                            <option value="heat">Calor Extremo ≥ 31°C (85% · Dilatación)</option>
+                            <option value="fog">Neblina Densa (72% · Frenado 1.35×)</option>
+                            <option value="light_rain">Lluvia Ligera (75% · Frenado 1.40×)</option>
+                            <option value="high_wind">Viento Fuerte ≥ 40 km/h (68% Elevado)</option>
+                            <option value="heavy_rain">Lluvia Fuerte / Chubasco (52% · Frenado 1.65×)</option>
+                            <option value="storm_hail">Tormenta / Granizada (35% · Frenado 2.00×)</option>
+                        </select>
+                    </div>
+                </div>
+
                 <!-- Acciones de Simulación de Alertas en PCCO -->
                 <div class="alerts-section-header">
                     <span class="section-eyebrow">ALERTAS E INCIDENCIAS EN TIEMPO REAL</span>
                     <div class="alerts-actions">
-                        <button type="button" class="btn-secondary btn-xs" id="btnOpenNewAlertModal">+ Crear Alerta</button>
-                        <button type="button" class="btn-primary btn-xs" id="btnSimulateIncident" title="Genera un incidente operativo verosímil que modifica velocidades y frecuencias">
-                            ⚡ Simular Incidente
+                        <button type="button" class="btn-secondary btn-xs active" id="btnToggleAutoAlerts" title="Activar o pausar generación automática de eventos aleatorios en tiempo real">
+                            ● Auto-Eventos: ON
+                        </button>
+                        <button type="button" class="btn-secondary btn-xs" id="btnOpenNewAlertModal">+ Crear</button>
+                        <button type="button" class="btn-primary btn-xs" id="btnSimulateIncident" title="Genera un incidente operativo aleatorio inmediato">
+                            ⚡ Evento
                         </button>
                     </div>
+                </div>
+
+                <div class="alert-filter-row" id="alertFilterChips">
+                    <button type="button" class="filter-chip active" data-alertfilter="all">Todas</button>
+                    <button type="button" class="filter-chip" data-alertfilter="active">Activas</button>
+                    <button type="button" class="filter-chip" data-alertfilter="weather">Clima</button>
+                    <button type="button" class="filter-chip" data-alertfilter="critical">Críticas</button>
                 </div>
 
                 <div class="alerts-list" id="pccoAlertsList">
@@ -1127,6 +1185,6 @@
     <!-- Librerías sin dependencias de pago: Leaflet + Motion One (Web Animations / Framer Motion API) -->
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
     <script src="https://cdn.jsdelivr.net/npm/motion@11.11.13/dist/motion.js"></script>
-    <script src="static/network/js/app.js?v=1.4"></script>
+    <script src="static/network/js/app.js?v=2.0"></script>
 </body>
 </html>

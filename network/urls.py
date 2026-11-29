@@ -13,6 +13,7 @@ urlpatterns = [
     path("api/alerts/simulate/", views.api_simulate_alert, name="api_simulate_alert"),
     path("api/alerts/toggle/<int:alert_id>/", views.api_toggle_alert, name="api_toggle_alert_alt"),
     path("api/alerts/<int:alert_id>/toggle/", views.api_toggle_alert, name="api_toggle_alert"),
+    path("api/weather/edomex-norte/", views.api_weather_edomex_norte, name="api_weather_edomex_norte"),
     path("api/stations/create/", views.api_create_station, name="api_create_station"),
     path("api/stations/<int:station_id>/delete/", views.api_delete_station, name="api_delete_station"),
     path("api/lines/create/", views.api_create_line, name="api_create_line"),

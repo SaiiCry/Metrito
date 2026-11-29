@@ -8,6 +8,8 @@ trazados cartográficos, polígonos de la ciudad y alertas del PCCO.
 import json
 import math
 import random
+import time
+import urllib.request
 import uuid
 from django.db import models, transaction
 from django.http import HttpResponse, JsonResponse
@@ -243,7 +245,7 @@ def api_network_data(request):
             "speed_factor": a.speed_factor,
             "delay_seconds": a.delay_seconds,
             "is_active": a.is_active,
-            "created_at": a.created_at.strftime("%H:%M:%S") if a.created_at else "05:00:00",
+            "created_at": timezone.localtime(a.created_at).strftime("%H:%M:%S") if a.created_at else timezone.localtime().strftime("%H:%M:%S"),
         }
         for a in OperationalAlert.objects.select_related("line", "station").all()[:40]
     ]
@@ -414,16 +416,30 @@ def api_update_station(request, station_id):
             if target_line_obj:
                 ls_exists = LineStation.objects.filter(station=station, line=target_line_obj).exists()
                 if not ls_exists:
-                    max_seq = LineStation.objects.filter(line=target_line_obj).count()
-                    LineStation.objects.create(
-                        line=target_line_obj,
-                        station=station,
-                        sequence=max_seq + 1,
-                        branch="main",
-                        segment_infrastructure=station.infrastructure_type,
-                        segment_status=station.operational_status,
-                        depth_meters=station.depth_meters,
-                    )
+                    with transaction.atomic():
+                        branch_name, seq, split_ls_id = find_best_insertion_for_line(
+                            target_line_obj, station.x, station.y
+                        )
+                        _shift_branch_sequences(target_line_obj, branch_name, seq)
+                        if split_ls_id:
+                            LineStation.objects.filter(id=split_ls_id).update(waypoints=[])
+                        LineStation.objects.create(
+                            line=target_line_obj,
+                            station=station,
+                            sequence=seq,
+                            branch=branch_name,
+                            segment_infrastructure=station.infrastructure_type,
+                            segment_status=station.operational_status,
+                            depth_meters=station.depth_meters,
+                        )
+                        target_line_obj.declared_stations_count = LineStation.objects.filter(line=target_line_obj).count()
+                        target_line_obj.operational_stations_count = LineStation.objects.filter(
+                            line=target_line_obj, segment_status="operational"
+                        ).count()
+                        target_line_obj.is_custom_modified = True
+                        target_line_obj.save(
+                            update_fields=["declared_stations_count", "operational_stations_count", "is_custom_modified"]
+                        )
         elif target_line == "":
             LineStation.objects.filter(station=station).delete()
             station.is_transfer = False
@@ -825,82 +841,267 @@ def api_create_alert(request):
     return JsonResponse({"ok": True, "alert_id": alert.id})
 
 
+_WEATHER_CACHE = {"timestamp": 0.0, "payload": None}
+
+
+def _classify_edomex_weather_protocol(temp_c, humidity_pct, wind_kmh, wind_gusts_kmh, precip_mm, weather_code):
+    """Calcula la condición operativa y protocolos de frenado/velocidad para EdoMex Norte."""
+    wmo = int(weather_code or 0)
+    gusts = max(float(wind_kmh or 0.0), float(wind_gusts_kmh or 0.0))
+    precip = float(precip_mm or 0.0)
+    temp = float(temp_c or 20.0)
+
+    if wmo >= 95 or wmo in (96, 99) or precip >= 10.0:
+        condition_key = "storm_hail"
+        condition_label = "Tormenta Eléctrica / Granizo"
+        protocol = {
+            "surface_speed_factor": 0.38,
+            "elevated_speed_factor": 0.35,
+            "underground_speed_factor": 0.82,
+            "braking_multiplier": 2.00,
+            "severity": "critical",
+            "action_label": "Frenado Preventivo Severo (35%–38% vel.)",
+            "action_description": "Frenado anticipado al 200% de distancia, marcha de seguridad en tramos superficiales/elevados y bombeo pluvial N+2.",
+        }
+    elif precip >= 3.5 or wmo in (63, 65, 81, 82):
+        condition_key = "heavy_rain"
+        condition_label = "Lluvia Fuerte / Chubasco"
+        protocol = {
+            "surface_speed_factor": 0.55,
+            "elevated_speed_factor": 0.52,
+            "underground_speed_factor": 0.88,
+            "braking_multiplier": 1.65,
+            "severity": "warning",
+            "action_label": "Marcha de Seguridad + Frenado Extendido",
+            "action_description": "Reducción a 52%–55% en superficie y viaducto elevado por baja adherencia rueda-riel; distancia de frenado al 165%.",
+        }
+    elif gusts >= 40.0:
+        condition_key = "high_wind"
+        condition_label = "Viento Fuerte / Rachas"
+        protocol = {
+            "surface_speed_factor": 0.82,
+            "elevated_speed_factor": 0.68,
+            "underground_speed_factor": 1.00,
+            "braking_multiplier": 1.30,
+            "severity": "warning",
+            "action_label": "Restricción en Viaductos Elevados y BRT",
+            "action_description": "Reducción al 68% en tramos elevados y control lateral en autobuses articulados por rachas de viento.",
+        }
+    elif precip > 0.1 or wmo in (51, 53, 55, 61, 80):
+        condition_key = "light_rain"
+        condition_label = "Lluvia Ligera / Llovizna"
+        protocol = {
+            "surface_speed_factor": 0.75,
+            "elevated_speed_factor": 0.72,
+            "underground_speed_factor": 0.95,
+            "braking_multiplier": 1.40,
+            "severity": "warning",
+            "action_label": "Frenado Anticipado por Piso Húmedo",
+            "action_description": "Frenado progresivo anticipado (140%) y velocidad reducida a 72%–75% en tramos al aire libre.",
+        }
+    elif wmo in (45, 48) or (humidity_pct >= 88 and temp <= 14.0):
+        condition_key = "fog"
+        condition_label = "Neblina / Visibilidad Reducida"
+        protocol = {
+            "surface_speed_factor": 0.72,
+            "elevated_speed_factor": 0.70,
+            "underground_speed_factor": 0.95,
+            "braking_multiplier": 1.35,
+            "severity": "warning",
+            "action_label": "Marcha por Balizas CBTC y Frenado 135%",
+            "action_description": "Visibilidad reducida en corredor norte; luces altas de convoy y frenado anticipado en aproximación a andén.",
+        }
+    elif temp >= 31.0:
+        condition_key = "heat"
+        condition_label = "Calor Extremo / Dilatación Térmica"
+        protocol = {
+            "surface_speed_factor": 0.85,
+            "elevated_speed_factor": 0.85,
+            "underground_speed_factor": 0.95,
+            "braking_multiplier": 1.15,
+            "severity": "warning",
+            "action_label": "Precaución Térmica en Vía (85% vel.)",
+            "action_description": "Vigilancia de dilatación de riel en tramos superficiales y ventilación HVAC máxima en túneles.",
+        }
+    else:
+        condition_key = "clear"
+        condition_label = "Despejado / Parcialmente Nublado"
+        protocol = {
+            "surface_speed_factor": 1.00,
+            "elevated_speed_factor": 1.00,
+            "underground_speed_factor": 1.00,
+            "braking_multiplier": 1.00,
+            "severity": "info",
+            "action_label": "Operación Nominal sin Restricciones",
+            "action_description": "Adherencia óptima en vía. Frenado estándar CBTC y velocidad comercial al 100%.",
+        }
+
+    return condition_key, condition_label, protocol
+
+
+@require_http_methods(["GET"])
+def api_weather_edomex_norte(request):
+    """
+    Devuelve las condiciones meteorológicas en tiempo real del Norte del Estado de México
+    (Cuautitlán Izcalli / Tlalnepantla / Ecatepec / Zumpango) junto con los factores
+    de frenado y reducción de velocidad ferroviaria aplicables.
+    """
+    now_ts = time.time()
+    if _WEATHER_CACHE["payload"] and (now_ts - _WEATHER_CACHE["timestamp"] < 300.0):
+        return JsonResponse(_WEATHER_CACHE["payload"])
+
+    local_now = timezone.localtime()
+    payload = None
+
+    try:
+        url = (
+            "https://api.open-meteo.com/v1/forecast"
+            "?latitude=19.6500&longitude=-99.2100"
+            "&current=temperature_2m,relative_humidity_2m,apparent_temperature,"
+            "precipitation,weather_code,wind_speed_10m,wind_gusts_10m"
+            "&timezone=America%2FMexico_City"
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Metrito-SIMMA/1.0"})
+        with urllib.request.urlopen(req, timeout=3.5) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+            cur = raw.get("current") or {}
+            temp_c = round(float(cur.get("temperature_2m", 19.5)), 1)
+            apparent_c = round(float(cur.get("apparent_temperature", temp_c)), 1)
+            hum = int(round(float(cur.get("relative_humidity_2m", 55))))
+            precip = round(float(cur.get("precipitation", 0.0)), 2)
+            wind = round(float(cur.get("wind_speed_10m", 12.0)), 1)
+            gusts = round(float(cur.get("wind_gusts_10m", wind + 6.0)), 1)
+            wmo = int(cur.get("weather_code", 1))
+            cond_key, cond_label, protocol = _classify_edomex_weather_protocol(
+                temp_c, hum, wind, gusts, precip, wmo
+            )
+            payload = {
+                "location": "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+                "timezone": "America/Mexico_City",
+                "observed_at": local_now.strftime("%H:%M:%S"),
+                "temp_c": temp_c,
+                "apparent_temp_c": apparent_c,
+                "humidity_pct": hum,
+                "wind_kmh": wind,
+                "wind_gusts_kmh": gusts,
+                "precipitation_mm": precip,
+                "weather_code": wmo,
+                "condition_key": cond_key,
+                "condition_label": cond_label,
+                "source": "Open-Meteo En Vivo (EdoMex Norte)",
+                "protocol": protocol,
+            }
+    except Exception:
+        # Modelo climático local calibrado a la climatología del Norte del EdoMex (2,250 m s.n.m.)
+        hour = local_now.hour + (local_now.minute / 60.0)
+        month = local_now.month
+        is_rain_season = 5 <= month <= 10
+        base_temp = 17.0 + 7.5 * math.sin(((hour - 9.0) / 24.0) * 2.0 * math.pi)
+        if not is_rain_season:
+            base_temp -= 1.5
+        temp_c = round(base_temp, 1)
+        hum = 68 if (hour < 8.0 or hour > 18.0) else 48
+        if is_rain_season and 15.0 <= hour <= 20.5:
+            hum = 78
+        precip = 1.4 if (is_rain_season and 16.0 <= hour <= 19.5) else 0.0
+        wind = round(11.0 + (6.0 if 14.0 <= hour <= 18.0 else 0.0), 1)
+        gusts = round(wind + 8.0, 1)
+        wmo = 61 if precip > 0 else (45 if (hour <= 7.0 and hum >= 75) else 2)
+        cond_key, cond_label, protocol = _classify_edomex_weather_protocol(
+            temp_c, hum, wind, gusts, precip, wmo
+        )
+        payload = {
+            "location": "Norte del Estado de México (Cuautitlán · Tlalnepantla · Ecatepec · Zumpango)",
+            "timezone": "America/Mexico_City",
+            "observed_at": local_now.strftime("%H:%M:%S"),
+            "temp_c": temp_c,
+            "apparent_temp_c": round(temp_c - 0.5, 1),
+            "humidity_pct": hum,
+            "wind_kmh": wind,
+            "wind_gusts_kmh": gusts,
+            "precipitation_mm": precip,
+            "weather_code": wmo,
+            "condition_key": cond_key,
+            "condition_label": cond_label,
+            "source": "Modelo Climatológico EdoMex Norte",
+            "protocol": protocol,
+        }
+
+    _WEATHER_CACHE["timestamp"] = now_ts
+    _WEATHER_CACHE["payload"] = payload
+    return JsonResponse(payload)
+
+
 @csrf_exempt
 @require_http_methods(["POST"])
 def api_simulate_alert(request):
     """
-    Genera y activa un incidente operativo realista del Plan Maestro SMyT
-    para demostrar la respuesta en tiempo real del Centro de Control Operativo.
+    Genera y activa un incidente operativo aleatorio REAL usando líneas y estaciones reales
+    de la red (excluyendo eventos climáticos, los cuales se gobiernan por el clima de EdoMex Norte).
     """
-    scenarios = [
+    operational_lines = list(
+        TransitLine.objects.exclude(status="suspended").prefetch_related("line_stations__station")
+    )
+    if not operational_lines:
+        return JsonResponse({"error": "No hay líneas operativas disponibles para simular alertas."}, status=400)
+
+    line = random.choice(operational_lines)
+    stops = list(line.line_stations.select_related("station").all())
+    station = random.choice(stops).station if stops else Station.objects.order_by("?").first()
+    st_name = station.name if station else "Tramo Central"
+
+    local_hour = timezone.localtime().hour
+    is_peak = (7 <= local_hour <= 9) or (17 <= local_hour <= 20)
+
+    templates = [
         {
-            "line_code": "1",
-            "station_name": "Santa Mónica",
-            "severity": "warning",
-            "category": "crowding",
-            "title": "Línea 1 (Nodo Santa Mónica): Despacho de 3 trenes en vacío por saturación de triple andén",
-            "description": "Afluencia superior al 92% en la correspondencia 1/4/7/15/18. Se reduce intervalo a 75 s y se regulan accesos en torniquetes.",
-            "speed_factor": 0.82,
-            "delay_seconds": 30,
-        },
-        {
-            "line_code": "7",
-            "station_name": "Fórum Monarca",
             "severity": "warning",
             "category": "signaling",
-            "title": "Línea 7 (Túnel Profundo -50 m): Reconfiguración de cantonamiento CBTC en Fórum Monarca",
-            "description": "Conmutación automática a canal redundante de pilotaje en el tramo subterráneo profundo. Velocidad comercial limitada a 38 km/h.",
-            "speed_factor": 0.68,
-            "delay_seconds": 55,
+            "title": f"Línea {line.code} ({st_name}): Ajuste de cantonamiento CBTC / baliza de vía",
+            "description": f"Conmutación preventiva a canal secundario de señalización en el entorno de {st_name}. Marcha regulada para preservar intervalo seguro.",
+            "speed_factor": round(random.uniform(0.65, 0.82), 2),
+            "delay_seconds": random.randint(25, 65),
         },
         {
-            "line_code": "A",
-            "station_name": "Aeropuerto Álvarez Morisset (Terminal 1-2)",
-            "severity": "info",
+            "severity": "warning",
             "category": "rolling_stock",
-            "title": "Línea A (Circuito Periférico): Prioridad de vía para convoyes Expresos Premium en sector Sur",
-            "description": "Sincronización de enclavamientos en los 6 andenes de Terminal Aérea Álvarez Morisset para garantizar frecuencia de 300 s.",
-            "speed_factor": 0.95,
-            "delay_seconds": 15,
+            "title": f"Línea {line.code} ({st_name}): Revisión de puertas automáticas de andén (PSD) y convoy",
+            "description": f"Inspección rápida por sensor de cierre en andén de {st_name}. Reducción temporal de velocidad en aproximación.",
+            "speed_factor": round(random.uniform(0.70, 0.86), 2),
+            "delay_seconds": random.randint(20, 50),
         },
         {
-            "line_code": "14",
-            "station_name": "La Miel",
             "severity": "critical",
             "category": "power",
-            "title": "Línea 14: Disparo momentáneo de disyuntor en Subestación Rectificadora 750 VCC (Tramo Elevado)",
-            "description": "Restablecimiento por telecontrol desde PCCO en curso. Trenes circulan a marcha de seguridad sobre el viaducto elevado.",
-            "speed_factor": 0.45,
-            "delay_seconds": 110,
+            "title": f"Línea {line.code} ({st_name}): Oscilación de tensión en Subestación 750 VCC",
+            "description": f"Transferencia de carga a subestación adyacente en {st_name}. Trenes con marcha de seguridad y frenado regenerativo limitado.",
+            "speed_factor": round(random.uniform(0.42, 0.62), 2),
+            "delay_seconds": random.randint(75, 130),
         },
         {
-            "line_code": "8",
-            "station_name": "Túnel Emisor",
-            "severity": "warning",
-            "category": "weather",
-            "title": "Línea 8: Arranque de bombas N+2 en cárcamo de gran profundidad (-75 m) en Túnel Emisor",
-            "description": "Caudal pluvial extraordinario en lumbreras del sector norte. Operación segura con supervisión de humedad en vía.",
-            "speed_factor": 0.75,
-            "delay_seconds": 40,
-        },
-        {
-            "line_code": "S2",
-            "station_name": "Río Tíber",
-            "severity": "warning",
-            "category": "signaling",
-            "title": "Sistema 2 (Autobuses Articulados): Onda verde prioritaria activada en bifurcación 2A/2B Río Tíber",
-            "description": "Ajuste de fase semafórica en carril confinado BRT para absorber demanda procedente de Línea 9.",
-            "speed_factor": 0.80,
-            "delay_seconds": 25,
+            "severity": "info",
+            "category": "civil",
+            "title": f"Línea {line.code} ({st_name}): Cuadrilla de inspección de vía y aparato de cambio",
+            "description": f"Supervisión programada de geometría de vía y agujas en zona {st_name}. Precaución al paso.",
+            "speed_factor": round(random.uniform(0.80, 0.92), 2),
+            "delay_seconds": random.randint(15, 35),
         },
     ]
 
-    chosen = random.choice(scenarios)
-    line = TransitLine.objects.filter(code=chosen["line_code"]).first()
-    station = Station.objects.filter(name__icontains=chosen["station_name"]).first()
+    if is_peak or random.random() < 0.45:
+        templates.append({
+            "severity": "warning",
+            "category": "crowding",
+            "title": f"Línea {line.code} ({st_name}): Alta afluencia y despacho de tren en vacío",
+            "description": f"Sobredemanda detectada en andenes de {st_name}. Regulación de frecuencia y refuerzo de flota en hora crítica.",
+            "speed_factor": round(random.uniform(0.74, 0.88), 2),
+            "delay_seconds": random.randint(25, 55),
+        })
+
+    chosen = random.choice(templates)
 
     if line and chosen["category"] == "crowding":
-        line.current_occupancy_pct = min(98, line.current_occupancy_pct + 12)
+        line.current_occupancy_pct = min(98, (line.current_occupancy_pct or 60) + 9)
         line.save(update_fields=["current_occupancy_pct"])
 
     alert = OperationalAlert.objects.create(
@@ -914,7 +1115,29 @@ def api_simulate_alert(request):
         delay_seconds=chosen["delay_seconds"],
         is_active=True,
     )
-    return JsonResponse({"ok": True, "alert_id": alert.id, "title": alert.title})
+    return JsonResponse({
+        "ok": True,
+        "alert_id": alert.id,
+        "title": alert.title,
+        "alert": {
+            "id": alert.id,
+            "title": alert.title,
+            "description": alert.description,
+            "severity": alert.severity,
+            "severity_label": alert.get_severity_display(),
+            "category": alert.category,
+            "category_label": alert.get_category_display(),
+            "line_id": alert.line_id,
+            "line_code": line.code,
+            "line_color": line.color,
+            "station_id": alert.station_id,
+            "station_name": station.name if station else None,
+            "speed_factor": alert.speed_factor,
+            "delay_seconds": alert.delay_seconds,
+            "is_active": alert.is_active,
+            "created_at": timezone.localtime(alert.created_at).strftime("%H:%M:%S"),
+        },
+    })
 
 
 @csrf_exempt
@@ -963,6 +1186,173 @@ def api_cartografia_logo(request):
 # =============================================================================
 # ENDPOINTS DEL EDITOR VISUAL DE RED (CREACIÓN, CONEXIÓN, TRANSFERENCIA Y PERSISTENCIA)
 # =============================================================================
+
+# =============================================================================
+# HELPERS DE INSERCIÓN TOPOLÓGICA POR CERCANÍA GEOMÉTRICA
+# =============================================================================
+
+def _point_to_segment_distance(px, py, ax, ay, bx, by):
+    """Distancia euclidiana mínima desde el punto (px, py) al segmento [A, B]."""
+    dx = bx - ax
+    dy = by - ay
+    len_sq = dx * dx + dy * dy
+    if len_sq <= 1e-6:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / len_sq))
+    proj_x = ax + t * dx
+    proj_y = ay + t * dy
+    return math.hypot(px - proj_x, py - proj_y)
+
+
+def _point_to_polyline_distance(px, py, pts):
+    """Distancia mínima desde (px, py) a una polilínea [[x, y], ...]."""
+    if not pts:
+        return float("inf")
+    if len(pts) == 1:
+        return math.hypot(px - float(pts[0][0]), py - float(pts[0][1]))
+    best = float("inf")
+    for k in range(len(pts) - 1):
+        d = _point_to_segment_distance(
+            px, py,
+            float(pts[k][0]), float(pts[k][1]),
+            float(pts[k + 1][0]), float(pts[k + 1][1]),
+        )
+        if d < best:
+            best = d
+    return best
+
+
+def _shift_branch_sequences(line_obj, branch, start_seq):
+    """
+    Desplaza sequence += 1 fila por fila en orden descendente para no violar
+    unique_together = [('line', 'branch', 'sequence')] en SQLite/PostgreSQL.
+    """
+    rows = list(
+        LineStation.objects.filter(
+            line=line_obj,
+            branch=branch,
+            sequence__gte=start_seq,
+        ).order_by("-sequence")
+    )
+    for row in rows:
+        row.sequence += 1
+        row.save(update_fields=["sequence"])
+
+
+def find_best_insertion_for_line(line_obj, x, y, preferred_s1_id=None, preferred_s2_id=None):
+    """
+    Determina la posición topológica óptima (branch, insert_seq, split_ls_id) para insertar
+    una estación o correspondencia en `line_obj` en base a su cercanía física (x, y) con los
+    tramos y estaciones existentes, evitando conectarla erróneamente con una terminal lejana.
+    """
+    px = float(x)
+    py = float(y)
+
+    if preferred_s1_id and preferred_s2_id:
+        ls1 = LineStation.objects.filter(line=line_obj, station_id=preferred_s1_id).first()
+        ls2 = LineStation.objects.filter(line=line_obj, station_id=preferred_s2_id).first()
+        if ls1 and ls2 and ls1.branch == ls2.branch:
+            min_ls = ls1 if ls1.sequence <= ls2.sequence else ls2
+            return (min_ls.branch, min_ls.sequence + 1, min_ls.id)
+
+    all_stops = list(
+        LineStation.objects.filter(line=line_obj)
+        .select_related("station")
+        .order_by("branch", "sequence")
+    )
+    if not all_stops:
+        return ("main", 0, None)
+
+    branches = {}
+    for ls in all_stops:
+        branches.setdefault(ls.branch or "main", []).append(ls)
+
+    best_choice = None  # (cost, branch, insert_seq, split_ls_id)
+
+    for branch_name, stops in branches.items():
+        n = len(stops)
+        if n == 1:
+            st0 = stops[0].station
+            d0 = math.hypot(px - float(st0.x), py - float(st0.y))
+            candidate = (d0, branch_name, stops[0].sequence + 1, None)
+            if best_choice is None or candidate[0] < best_choice[0]:
+                best_choice = candidate
+            continue
+
+        # 1. Estación más cercana dentro de esta rama
+        nearest_idx = 0
+        min_st_dist = float("inf")
+        for idx, ls in enumerate(stops):
+            d_st = math.hypot(px - float(ls.station.x), py - float(ls.station.y))
+            if d_st < min_st_dist:
+                min_st_dist = d_st
+                nearest_idx = idx
+
+        # 2. Mejor tramo interior (S_i -> S_{i+1}), incluyendo cierre circular si aplica
+        is_circ = bool(line_obj.is_circular and branch_name == "main")
+        seg_limit = n if is_circ else (n - 1)
+        best_seg_cost = float("inf")
+        best_seg_dist = float("inf")
+        best_seg_choice = None
+
+        for i in range(seg_limit):
+            ls_a = stops[i]
+            ls_b = stops[(i + 1) % n]
+            st_a = ls_a.station
+            st_b = ls_b.station
+            ax, ay = float(st_a.x), float(st_a.y)
+            bx, by = float(st_b.x), float(st_b.y)
+
+            wps = ls_a.waypoints if isinstance(ls_a.waypoints, list) else []
+            pts = [[ax, ay]] + [[float(w[0]), float(w[1])] for w in wps if isinstance(w, (list, tuple)) and len(w) >= 2] + [[bx, by]]
+            seg_dist = _point_to_polyline_distance(px, py, pts)
+            direct_ab = math.hypot(bx - ax, by - ay)
+            detour = (math.hypot(px - ax, py - ay) + math.hypot(bx - px, by - py)) - direct_ab
+            seg_cost = (seg_dist * 1.4) + (detour * 0.6)
+
+            if seg_cost < best_seg_cost:
+                best_seg_cost = seg_cost
+                best_seg_dist = seg_dist
+                insert_seq = ls_a.sequence + 1
+                best_seg_choice = (seg_cost, branch_name, insert_seq, ls_a.id)
+
+        # 3. Evaluar si el punto está genuinamente MÁS ALLÁ de una terminal (solo en líneas no circulares)
+        chosen_branch_candidate = best_seg_choice
+        if not is_circ:
+            # Extremo inicial S_0
+            if nearest_idx == 0:
+                s0 = stops[0].station
+                s1 = stops[1].station
+                v_to_p_x, v_to_p_y = px - float(s0.x), py - float(s0.y)
+                v_in_x, v_in_y = float(s1.x) - float(s0.x), float(s1.y) - float(s0.y)
+                dot_start = (v_to_p_x * v_in_x) + (v_to_p_y * v_in_y)
+                d_s0 = math.hypot(v_to_p_x, v_to_p_y)
+                if dot_start < 0 and d_s0 <= (best_seg_dist * 1.05 + 1e-6):
+                    term_cand = (d_s0, branch_name, stops[0].sequence, None)
+                    if chosen_branch_candidate is None or term_cand[0] <= chosen_branch_candidate[0]:
+                        chosen_branch_candidate = term_cand
+
+            # Extremo final S_{n-1}
+            if nearest_idx == n - 1:
+                sn = stops[-1].station
+                sn_prev = stops[-2].station
+                v_to_p_x, v_to_p_y = px - float(sn.x), py - float(sn.y)
+                v_in_x, v_in_y = float(sn_prev.x) - float(sn.x), float(sn_prev.y) - float(sn.y)
+                dot_end = (v_to_p_x * v_in_x) + (v_to_p_y * v_in_y)
+                d_sn = math.hypot(v_to_p_x, v_to_p_y)
+                if dot_end < 0 and d_sn <= (best_seg_dist * 1.05 + 1e-6):
+                    term_cand = (d_sn, branch_name, stops[-1].sequence + 1, None)
+                    if chosen_branch_candidate is None or term_cand[0] <= chosen_branch_candidate[0]:
+                        chosen_branch_candidate = term_cand
+
+        if chosen_branch_candidate is not None:
+            if best_choice is None or chosen_branch_candidate[0] < best_choice[0]:
+                best_choice = chosen_branch_candidate
+
+    if best_choice is None:
+        return ("main", 0, None)
+    return (best_choice[1], best_choice[2], best_choice[3])
+
 
 @csrf_exempt
 @require_http_methods(["POST"])
@@ -1055,69 +1445,42 @@ def api_create_station(request):
             if line_obj:
                 s1_id = payload.get("s1_id")
                 s2_id = payload.get("s2_id")
-                seq = None
 
-                if s1_id and s2_id:
-                    ls1 = LineStation.objects.filter(line=line_obj, station_id=s1_id).first()
-                    ls2 = LineStation.objects.filter(line=line_obj, station_id=s2_id).first()
-                    if ls1 and ls2:
-                        min_seq = min(ls1.sequence, ls2.sequence)
-                        seq = min_seq + 1
-                        LineStation.objects.filter(line=line_obj, sequence__gte=seq).update(sequence=models.F("sequence") + 1)
-                        ls1.waypoints = []
-                        ls1.save(update_fields=["waypoints"])
-                if seq is None:
-                    # Detectar si (x, y) cae entre dos estaciones de esta línea
-                    stops_in_order = list(LineStation.objects.filter(line=line_obj).select_related("station").order_by("sequence"))
-                    for i in range(len(stops_in_order) - 1):
-                        st_a = stops_in_order[i].station
-                        st_b = stops_in_order[i + 1].station
-                        dx = float(st_b.x) - float(st_a.x)
-                        dy = float(st_b.y) - float(st_a.y)
-                        len_sq = dx * dx + dy * dy
-                        if len_sq == 0:
-                            continue
-                        t = ((x - float(st_a.x)) * dx + (y - float(st_a.y)) * dy) / len_sq
-                        if -0.05 <= t <= 1.05:
-                            t_clamped = max(0.0, min(1.0, t))
-                            proj_x = float(st_a.x) + t_clamped * dx
-                            proj_y = float(st_a.y) + t_clamped * dy
-                            dist = ((x - proj_x) ** 2 + (y - proj_y) ** 2) ** 0.5
-                            if dist <= 75.0:
-                                ls1 = stops_in_order[i]
-                                seq = ls1.sequence + 1
-                                LineStation.objects.filter(line=line_obj, sequence__gte=seq).update(sequence=models.F("sequence") + 1)
-                                ls1.waypoints = []
-                                ls1.save(update_fields=["waypoints"])
-                                break
+                with transaction.atomic():
+                    branch_name, seq, split_ls_id = find_best_insertion_for_line(
+                        line_obj,
+                        station.x,
+                        station.y,
+                        preferred_s1_id=s1_id,
+                        preferred_s2_id=s2_id,
+                    )
+                    _shift_branch_sequences(line_obj, branch_name, seq)
+                    if split_ls_id:
+                        LineStation.objects.filter(id=split_ls_id).update(waypoints=[])
 
-                if seq is None:
-                    last_seq = LineStation.objects.filter(line=line_obj, branch="main").order_by("-sequence").values_list("sequence", flat=True).first()
-                    seq = (last_seq + 1) if last_seq is not None else 0
+                    # Una estación insertada nunca es terminal salvo indicación explícita
+                    if station.is_terminal and not terminal_lines:
+                        station.is_terminal = False
+                        station.terminal_lines = []
+                        station.save(update_fields=["is_terminal", "terminal_lines"])
 
-                # Una estación intermedia insertada nunca es terminal
-                if station.is_terminal and not terminal_lines:
-                    station.is_terminal = False
-                    station.terminal_lines = []
-                    station.save(update_fields=["is_terminal", "terminal_lines"])
-
-                LineStation.objects.create(
-                    line=line_obj,
-                    station=station,
-                    sequence=seq,
-                    branch="main",
-                    segment_infrastructure=station.infrastructure_type,
-                    segment_status=station.operational_status,
-                    depth_meters=station.depth_meters,
-                    chainage_km=0.0,
-                    waypoints=[],
-                    correspondences_text="",
-                )
-                assigned_lines.append(line_obj.code)
-                line_obj.declared_stations_count = LineStation.objects.filter(line=line_obj).count()
-                line_obj.operational_stations_count = LineStation.objects.filter(line=line_obj, segment_status="operational").count()
-                line_obj.is_custom_modified = True
-                line_obj.save(update_fields=["declared_stations_count", "operational_stations_count", "is_custom_modified"])
+                    LineStation.objects.create(
+                        line=line_obj,
+                        station=station,
+                        sequence=seq,
+                        branch=branch_name,
+                        segment_infrastructure=station.infrastructure_type,
+                        segment_status=station.operational_status,
+                        depth_meters=station.depth_meters,
+                        chainage_km=0.0,
+                        waypoints=[],
+                        correspondences_text="",
+                    )
+                    assigned_lines.append(line_obj.code)
+                    line_obj.declared_stations_count = LineStation.objects.filter(line=line_obj).count()
+                    line_obj.operational_stations_count = LineStation.objects.filter(line=line_obj, segment_status="operational").count()
+                    line_obj.is_custom_modified = True
+                    line_obj.save(update_fields=["declared_stations_count", "operational_stations_count", "is_custom_modified"])
 
     if assigned_lines:
         corr_text = "/".join(sorted(assigned_lines))
@@ -1716,16 +2079,23 @@ def api_create_correspondence(request):
                 "error": f"Límite excedido: una estación puede tener como máximo {MAX_CORRESPONDENCES_PER_STATION} correspondencias. '{st.name}' cuenta con {current_count} líneas activas y solo puede agregar hasta {disponibles} más (intentando agregar {len(valid_target_lines)})."
             }, status=400)
 
+        inserted_positions = {}
         with transaction.atomic():
             for target_line in valid_target_lines:
-                last_seq = LineStation.objects.filter(line=target_line, branch="main").order_by("-sequence").values_list("sequence", flat=True).first()
-                seq = (last_seq + 1) if last_seq is not None else 0
+                branch_name, seq, split_ls_id = find_best_insertion_for_line(
+                    target_line,
+                    st.x,
+                    st.y,
+                )
+                _shift_branch_sequences(target_line, branch_name, seq)
+                if split_ls_id:
+                    LineStation.objects.filter(id=split_ls_id).update(waypoints=[])
 
                 LineStation.objects.create(
                     line=target_line,
                     station=st,
                     sequence=seq,
-                    branch="main",
+                    branch=branch_name,
                     segment_infrastructure=st.infrastructure_type,
                     segment_status=st.operational_status,
                     depth_meters=st.depth_meters,
@@ -1733,6 +2103,26 @@ def api_create_correspondence(request):
                     waypoints=[],
                     correspondences_text="",
                 )
+
+                # Encontrar estación vecina más cercana en esa línea para trazabilidad
+                nearest_ls = (
+                    LineStation.objects.filter(line=target_line, branch=branch_name)
+                    .exclude(station=st)
+                    .select_related("station")
+                )
+                nearest_name = None
+                nearest_d = float("inf")
+                for cand in nearest_ls:
+                    d = math.hypot(float(cand.station.x) - float(st.x), float(cand.station.y) - float(st.y))
+                    if d < nearest_d:
+                        nearest_d = d
+                        nearest_name = cand.station.name
+
+                inserted_positions[target_line.code] = {
+                    "branch": branch_name,
+                    "sequence": seq,
+                    "nearest_station": nearest_name,
+                }
 
                 target_line.declared_stations_count = LineStation.objects.filter(line=target_line).count()
                 target_line.operational_stations_count = LineStation.objects.filter(line=target_line, segment_status="operational").count()
@@ -1757,6 +2147,7 @@ def api_create_correspondence(request):
             "added_lines": [l.code for l in valid_target_lines],
             "served_lines": sorted(served_codes),
             "total_lines_count": len(served_codes),
+            "inserted_positions": inserted_positions,
         })
 
     elif raw_s1 and raw_s2:
@@ -1788,10 +2179,12 @@ def api_create_correspondence(request):
             st1.is_custom_modified = True
             st2.is_custom_modified = True
 
-            # Reciprocidad en terminal_lines entre estaciones vinculadas por correspondencia
+            # Reciprocidad en terminal_lines solo cuando ambas estaciones son terminales
             valid_line_codes = set(TransitLine.objects.values_list("code", flat=True))
-            combined_terminals = sorted([c for c in set(st1.terminal_lines or []).union(set(st2.terminal_lines or [])) if c in valid_line_codes])
-            if combined_terminals:
+            t1 = {c for c in (st1.terminal_lines or []) if c in valid_line_codes}
+            t2 = {c for c in (st2.terminal_lines or []) if c in valid_line_codes}
+            if t1 and t2:
+                combined_terminals = sorted(t1.union(t2))
                 st1.terminal_lines = combined_terminals
                 st2.terminal_lines = combined_terminals
                 st1.is_terminal = True

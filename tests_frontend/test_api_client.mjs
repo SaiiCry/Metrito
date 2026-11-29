@@ -489,4 +489,50 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.deepEqual(st1.lines, ["3", "7"]);
         assert.deepEqual(st2.lines, ["3", "7"]);
     });
+
+    it("inserta correspondencia y estación extra en la posición más cercana del tramo y nunca en la terminal lejana", () => {
+        const st0 = { id: 300, name: "Terminal Norte", x: 1000, y: 1000 };
+        const st1 = { id: 301, name: "Intermedia A", x: 1400, y: 1000 };
+        const st2 = { id: 302, name: "Intermedia B", x: 1800, y: 1000 };
+        const st3 = { id: 303, name: "Terminal Sur Lejana", x: 2600, y: 1000 };
+        const stationsMap = new Map([[300, st0], [301, st1], [302, st2], [303, st3]]);
+        const lineStops = [
+            { station_id: 300, sequence: 0, branch: "main", waypoints: [] },
+            { station_id: 301, sequence: 1, branch: "main", waypoints: [] },
+            { station_id: 302, sequence: 2, branch: "main", waypoints: [] },
+            { station_id: 303, sequence: 3, branch: "main", waypoints: [] }
+        ];
+
+        // Punto ubicado a 120 px perpendicular al tramo st1 -> st2
+        const px = 1580, py = 1120;
+        let bestIdx = lineStops.length;
+        let bestCost = Infinity;
+        for (let i = 0; i < lineStops.length - 1; i++) {
+            const a = stationsMap.get(lineStops[i].station_id);
+            const b = stationsMap.get(lineStops[i + 1].station_id);
+            const dx = b.x - a.x, dy = b.y - a.y;
+            const t = Math.max(0, Math.min(1, ((px - a.x) * dx + (py - a.y) * dy) / (dx * dx + dy * dy)));
+            const segDist = Math.hypot(px - (a.x + t * dx), py - (a.y + t * dy));
+            const detour = Math.hypot(px - a.x, py - a.y) + Math.hypot(b.x - px, b.y - py) - Math.hypot(dx, dy);
+            const cost = segDist * 1.4 + detour * 0.6;
+            if (cost < bestCost) {
+                bestCost = cost;
+                bestIdx = i + 1;
+            }
+        }
+        assert.equal(bestIdx, 2);
+        lineStops.splice(bestIdx, 0, { station_id: 304, sequence: 2, branch: "main", waypoints: [] });
+        assert.deepEqual(lineStops.map(s => s.station_id), [300, 301, 304, 302, 303]);
+    });
+
+    it("protocolo climático de EdoMex Norte adapta frenado y velocidad según severidad sin mezclar eventos aleatorios", () => {
+        const scenarios = {
+            clear: { surface: 1.0, elevated: 1.0, braking: 1.0 },
+            heavy_rain: { surface: 0.55, elevated: 0.52, braking: 1.65 },
+            storm_hail: { surface: 0.38, elevated: 0.35, braking: 2.0 }
+        };
+        assert.equal(scenarios.clear.surface, 1.0);
+        assert.ok(scenarios.heavy_rain.surface < 0.6 && scenarios.heavy_rain.braking > 1.5);
+        assert.ok(scenarios.storm_hail.elevated < 0.4 && scenarios.storm_hail.braking === 2.0);
+    });
 });

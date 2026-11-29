@@ -2829,3 +2829,245 @@ body.tool-active-add_corridor #schematicViewport {
     }
 }
 
+/* ==========================================================================
+   Mejoras de Diseño PCCO, Reloj de México, Clima EdoMex Norte y Trenes
+   ========================================================================== */
+.clock-main-col {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    line-height: 1.15;
+}
+
+.clock-meta {
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    text-transform: uppercase;
+}
+
+.weather-pill-wrap {
+    padding: 4px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.weather-pill-wrap:hover {
+    border-color: var(--border-strong);
+}
+
+.weather-pill-wrap.weather-warn {
+    border-color: rgba(245, 158, 11, 0.55);
+    background: rgba(245, 158, 11, 0.12);
+}
+
+.weather-pill-wrap.weather-crit {
+    border-color: rgba(239, 68, 68, 0.65);
+    background: rgba(239, 68, 68, 0.14);
+}
+
+.weather-edomex-card {
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-md);
+    padding: 11px 12px;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.weather-edomex-card.severity-warning {
+    border-left: 4px solid var(--status-warn);
+}
+
+.weather-edomex-card.severity-critical {
+    border-left: 4px solid var(--status-crit);
+}
+
+.weather-edomex-card.severity-info {
+    border-left: 4px solid var(--status-ok);
+}
+
+.weather-card-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.weather-location-sub {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-top: 2px;
+}
+
+.weather-metrics-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-sm);
+}
+
+.weather-temp-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.weather-icon {
+    font-size: 18px;
+    line-height: 1;
+}
+
+.weather-temp-main strong {
+    font-size: 16px;
+    font-weight: 800;
+}
+
+.weather-cond-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    color: var(--text-primary);
+}
+
+.weather-stats-mini {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    font-size: 10px;
+    color: var(--text-secondary);
+    gap: 2px;
+}
+
+.weather-protocol-box {
+    font-size: 11px;
+    line-height: 1.4;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    color: var(--text-primary);
+}
+
+.weather-sim-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+}
+
+.weather-sim-row label {
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.weather-sim-row .form-control {
+    font-size: 11px;
+    padding: 4px 8px;
+    height: 28px;
+}
+
+.alert-filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 8px;
+}
+
+.alert-card {
+    border-left-width: 4px;
+    transition: transform 120ms ease, border-color 140ms ease;
+}
+
+.alert-card.clickable {
+    cursor: pointer;
+}
+
+.alert-card.clickable:hover {
+    transform: translateY(-1px);
+    border-color: var(--border-strong);
+}
+
+.alert-card.severity-critical {
+    border-left-color: var(--status-crit);
+}
+
+.alert-card.severity-warning {
+    border-left-color: var(--status-warn);
+}
+
+.alert-card.severity-info {
+    border-left-color: var(--status-info);
+}
+
+.alert-card.severity-resolved {
+    border-left-color: var(--status-ok);
+    opacity: 0.76;
+}
+
+.alert-phase-pill {
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.btn-xs.active {
+    background-color: var(--status-ok);
+    color: #ffffff;
+    border-color: var(--status-ok);
+}
+
+.svg-train-group {
+    cursor: pointer;
+}
+
+.svg-train-group[data-braking="true"] .train-brake-lights {
+    opacity: 1 !important;
+    fill: #FF2D20 !important;
+}
+
+.svg-train-group[data-weather-caution="true"] .train-caution-ring {
+    opacity: 0.9 !important;
+}
+
+.svg-alert-beacon-pulse {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: beaconPulse 1.8s ease-out infinite;
+}
+
+@keyframes beaconPulse {
+    0% {
+        transform: scale(0.8);
+        opacity: 0.85;
+    }
+    70% {
+        transform: scale(1.9);
+        opacity: 0.12;
+    }
+    100% {
+        transform: scale(2.1);
+        opacity: 0;
+    }
+}
+
+

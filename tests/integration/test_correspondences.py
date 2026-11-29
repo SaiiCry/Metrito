@@ -426,3 +426,51 @@ class TestCorrespondencesEndpoint:
         )
         assert del_resp.status_code == 200
 
+    def test_correspondence_inserts_near_closest_station_not_terminal(self, api_client, line_factory, station_factory):
+        """
+        Regresión crítica: al agregar una correspondencia de una estación hacia otra línea,
+        debe insertarse junto al tramo/estación más cercana geográficamente y NO conectarse
+        con la estación terminal ni marcarse como terminal.
+        """
+        l1 = line_factory(code="C1", name="Línea C1", route_title="Norte – Sur")
+        l2 = line_factory(code="C2", name="Línea C2", route_title="Oeste – Este")
+
+        # Línea C1 tiene 4 estaciones: (1000, 1000) -> (1400, 1000) -> (1800, 1000) -> (2600, 1000) [Terminal]
+        s1_0 = station_factory(code="c1-0", name="C1 Inicio", x=1000.0, y=1000.0, is_terminal=True, terminal_lines=["C1"])
+        s1_1 = station_factory(code="c1-1", name="C1 Medio A", x=1400.0, y=1000.0)
+        s1_2 = station_factory(code="c1-2", name="C1 Medio B", x=1800.0, y=1000.0)
+        s1_3 = station_factory(code="c1-3", name="C1 Terminal Lejana", x=2600.0, y=1000.0, is_terminal=True, terminal_lines=["C1"])
+
+        for idx, st in enumerate([s1_0, s1_1, s1_2, s1_3]):
+            LineStation.objects.create(line=l1, station=st, sequence=idx, branch="main")
+
+        # Estación de C2 ubicada muy cerca del tramo entre Medio A (1400, 1000) y Medio B (1800, 1000)
+        st_c2_mid = station_factory(code="c2-mid", name="C2 Cruce Intermedio", x=1560.0, y=1090.0)
+        LineStation.objects.create(line=l2, station=st_c2_mid, sequence=0, branch="main")
+
+        resp = api_client.post(
+            "/api/correspondences/create/",
+            data=json.dumps({
+                "station_id": st_c2_mid.id,
+                "target_line_code": "C1",
+            }),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+
+        st_c2_mid.refresh_from_db()
+        assert st_c2_mid.is_transfer is True
+        assert st_c2_mid.is_terminal is False
+        assert "C1" not in (st_c2_mid.terminal_lines or [])
+
+        ordered_ids = list(
+            LineStation.objects.filter(line=l1, branch="main")
+            .order_by("sequence")
+            .values_list("station_id", flat=True)
+        )
+        # Debe insertarse entre s1_1 (idx 1) y s1_2 (idx 2), nunca al final después de s1_3
+        assert ordered_ids == [s1_0.id, s1_1.id, st_c2_mid.id, s1_2.id, s1_3.id]
+
+

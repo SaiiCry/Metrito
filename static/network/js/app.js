@@ -145,7 +145,11 @@
                 ApiClient.applyStoredEditsToStore();
             }
             if (typeof ApiClient !== "undefined" && typeof ApiClient.autoCircularizeLineAIfNeeded === "function") {
-                ApiClient.autoCircularizeLineAIfNeeded();
+                try {
+                    ApiClient.autoCircularizeLineAIfNeeded();
+                } catch (err) {
+                    console.warn("No se pudo auto-rectificar Línea A:", err);
+                }
             }
             return data;
         },
@@ -369,6 +373,27 @@
 
     const TAN_22_5 = Math.tan((22.5 * Math.PI) / 180.0);
 
+    function normStationId(id) {
+        if (typeof id === "number" && Number.isFinite(id)) return id;
+        const s = String(id ?? "").trim();
+        if (/^-?\d+$/.test(s)) return Number(s);
+        return s;
+    }
+
+    function sanitizeWaypoints(raw) {
+        if (!Array.isArray(raw)) return [];
+        const clean = [];
+        for (const w of raw) {
+            if (Array.isArray(w) && w.length >= 2) {
+                const wx = Number(w[0]), wy = Number(w[1]);
+                if (Number.isFinite(wx) && Number.isFinite(wy)) {
+                    clean.push([wx, wy]);
+                }
+            }
+        }
+        return clean;
+    }
+
     function pointInPolygon(x, y, poly) {
         const n = Array.isArray(poly) ? poly.length : 0;
         if (n < 3) return false;
@@ -397,8 +422,10 @@
     }
 
     function computeOctilinearConnectorWaypoints(pFrom, pTo, cx, cy, radius, keepInside) {
+        if (!Array.isArray(pFrom) || !Array.isArray(pTo) || pFrom.length < 2 || pTo.length < 2) return [];
         const x1 = Number(pFrom[0]), y1 = Number(pFrom[1]);
         const x2 = Number(pTo[0]), y2 = Number(pTo[1]);
+        if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) return [];
         const dx = x2 - x1;
         const dy = y2 - y1;
         const adx = Math.abs(dx);
@@ -434,6 +461,7 @@
         const coreLimit = 0.55 * Math.max(120.0, refRadius);
         for (const nid of interiorIds) {
             const p = coordsById.get(nid);
+            if (!Array.isArray(p) || p.length < 2 || !Number.isFinite(p[0]) || !Number.isFinite(p[1])) continue;
             nodes.set(nid, [p[0], p[1]]);
             origNodes.set(nid, [p[0], p[1]]);
             isCore.set(nid, Math.hypot(p[0] - cx, p[1] - cy) <= coreLimit);
@@ -443,23 +471,22 @@
         const edges = [];
         let wpCounter = 0;
         for (const seg of allSegments) {
-            if (!interiorIds.has(seg.uId) || !interiorIds.has(seg.vId)) continue;
+            if (!nodes.has(seg.uId) || !nodes.has(seg.vId)) continue;
             const chain = [seg.uId];
-            for (const wp of (seg.wps || [])) {
-                if (Array.isArray(wp) && wp.length >= 2) {
-                    const vid = `__wp_${wpCounter++}`;
-                    const wx = Number(wp[0]), wy = Number(wp[1]);
-                    nodes.set(vid, [wx, wy]);
-                    origNodes.set(vid, [wx, wy]);
-                    isCore.set(vid, Math.hypot(wx - cx, wy - cy) <= coreLimit);
-                    chain.push(vid);
-                }
+            for (const wp of sanitizeWaypoints(seg.wps)) {
+                const vid = `__wp_${wpCounter++}`;
+                const wx = wp[0], wy = wp[1];
+                nodes.set(vid, [wx, wy]);
+                origNodes.set(vid, [wx, wy]);
+                isCore.set(vid, Math.hypot(wx - cx, wy - cy) <= coreLimit);
+                chain.push(vid);
             }
             chain.push(seg.vId);
             segChains.set(seg.segKey, chain);
             for (let i = 0; i < chain.length - 1; i++) {
                 const a = chain[i], b = chain[i + 1];
                 const pa = nodes.get(a), pb = nodes.get(b);
+                if (!pa || !pb) continue;
                 const dx = pb[0] - pa[0], dy = pb[1] - pa[1];
                 if (Math.hypot(dx, dy) < 1.0) continue;
                 edges.push([a, b, classifyOctilinearAxis(dx, dy)]);
@@ -999,98 +1026,115 @@
         },
 
         autoCircularizeLineAIfNeeded() {
-            const flagKey = "simma_line_a_rectified_interior_v3";
             try {
-                if (typeof localStorage !== "undefined" && localStorage.getItem(flagKey) === "1") {
-                    return false;
-                }
-            } catch (e) {}
-
-            const lineA = NetworkStore.linesByCode.get("A");
-            if (!lineA || !Array.isArray(lineA.stops)) return false;
-
-            const mainStops = lineA.stops
-                .filter(s => (s.branch || "main") === "main")
-                .sort((a, b) => Number(a.sequence) - Number(b.sequence));
-            if (mainStops.length < 10) return false;
-
-            const ringIds = new Set();
-            const coords = mainStops.map(sp => {
-                ringIds.add(Number(sp.station_id));
-                const st = NetworkStore.stationsById.get(sp.station_id) || sp;
-                return [Number(st.x) || 0, Number(st.y) || 0];
-            });
-            const hasWaypoints = mainStops.some(sp => Array.isArray(sp.waypoints) && sp.waypoints.length > 0);
-            const fit = fitCircleKasa(coords);
-            const isPerfect = Boolean(lineA.is_circular) && !hasWaypoints && fit.R >= 40.0 && coords.every(
-                ([x, y]) => Math.abs(Math.hypot(x - fit.cx, y - fit.cy) - fit.R) <= 2.5
-            );
-
-            // Detectar si las líneas interiores quedaron deformadas por efecto ojo de pez previo
-            let hasWarpedInterior = false;
-            if (isPerfect) {
-                const interiorIds = new Set();
-                for (const st of NetworkStore.stations) {
-                    const stId = Number(st.id);
-                    if (!ringIds.has(stId) && pointInPolygon(Number(st.x), Number(st.y), coords)) {
-                        interiorIds.add(stId);
+                const flagKey = "simma_line_a_rectified_interior_v3";
+                try {
+                    if (typeof localStorage !== "undefined" && localStorage.getItem(flagKey) === "1") {
+                        return false;
                     }
+                } catch (e) {}
+
+                const lineA = NetworkStore.linesByCode.get("A");
+                if (!lineA || !Array.isArray(lineA.stops)) return false;
+
+                const mainStops = lineA.stops
+                    .filter(s => (s.branch || "main") === "main")
+                    .sort((a, b) => Number(a.sequence) - Number(b.sequence));
+                if (mainStops.length < 10) return false;
+
+                const ringIds = new Set();
+                const coords = [];
+                for (const sp of mainStops) {
+                    const sid = normStationId(sp.station_id);
+                    const st = NetworkStore.stationsById.get(sid) || sp;
+                    const sx = Number(st?.x), sy = Number(st?.y);
+                    if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+                    ringIds.add(sid);
+                    coords.push([sx, sy]);
                 }
-                for (const ln of NetworkStore.lines) {
-                    const branches = new Map();
-                    for (const sp of (ln.stops || [])) {
-                        const bk = sp.branch || "main";
-                        if (!branches.has(bk)) branches.set(bk, []);
-                        branches.get(bk).push(sp);
+                if (coords.length < 10) return false;
+
+                const hasWaypoints = mainStops.some(sp => sanitizeWaypoints(sp.waypoints).length > 0);
+                const fit = fitCircleKasa(coords);
+                const isPerfect = Boolean(lineA.is_circular) && !hasWaypoints && fit.R >= 40.0 && coords.every(
+                    ([x, y]) => Math.abs(Math.hypot(x - fit.cx, y - fit.cy) - fit.R) <= 2.5
+                );
+
+                // Detectar si las líneas interiores quedaron deformadas por efecto ojo de pez previo
+                let hasWarpedInterior = false;
+                if (isPerfect) {
+                    const interiorIds = new Set();
+                    for (const st of NetworkStore.stations) {
+                        const stId = normStationId(st.id);
+                        const sx = Number(st.x), sy = Number(st.y);
+                        if (!ringIds.has(stId) && Number.isFinite(sx) && Number.isFinite(sy) && pointInPolygon(sx, sy, coords)) {
+                            interiorIds.add(stId);
+                        }
                     }
-                    for (const [bk, chain] of branches.entries()) {
-                        if (ln.code === "A" && bk === "main") continue;
-                        chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
-                        for (let i = 0; i < chain.length - 1; i++) {
-                            const s1 = chain[i], s2 = chain[i + 1];
-                            if (!interiorIds.has(Number(s1.station_id)) || !interiorIds.has(Number(s2.station_id))) continue;
-                            const st1 = NetworkStore.stationsById.get(s1.station_id) || s1;
-                            const st2 = NetworkStore.stationsById.get(s2.station_id) || s2;
-                            const pts = [[Number(st1.x), Number(st1.y)], ...(Array.isArray(s1.waypoints) ? s1.waypoints.map(w => [Number(w[0]), Number(w[1])]) : []), [Number(st2.x), Number(st2.y)]];
-                            for (let k = 0; k < pts.length - 1; k++) {
-                                const dx = pts[k + 1][0] - pts[k][0], dy = pts[k + 1][1] - pts[k][1];
-                                if (Math.hypot(dx, dy) >= 2.0 && octilinearDeviationDeg(dx, dy) > 1.0) {
-                                    hasWarpedInterior = true;
-                                    break;
+                    for (const ln of NetworkStore.lines) {
+                        const branches = new Map();
+                        for (const sp of (ln.stops || [])) {
+                            const bk = sp.branch || "main";
+                            if (!branches.has(bk)) branches.set(bk, []);
+                            branches.get(bk).push(sp);
+                        }
+                        for (const [bk, chain] of branches.entries()) {
+                            if (ln.code === "A" && bk === "main") continue;
+                            chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
+                            for (let i = 0; i < chain.length - 1; i++) {
+                                const s1 = chain[i], s2 = chain[i + 1];
+                                const uId = normStationId(s1.station_id);
+                                const vId = normStationId(s2.station_id);
+                                if (!interiorIds.has(uId) || !interiorIds.has(vId)) continue;
+                                const st1 = NetworkStore.stationsById.get(uId) || s1;
+                                const st2 = NetworkStore.stationsById.get(vId) || s2;
+                                const x1 = Number(st1?.x), y1 = Number(st1?.y);
+                                const x2 = Number(st2?.x), y2 = Number(st2?.y);
+                                if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) continue;
+                                const pts = [[x1, y1], ...sanitizeWaypoints(s1.waypoints), [x2, y2]];
+                                for (let k = 0; k < pts.length - 1; k++) {
+                                    const dx = pts[k + 1][0] - pts[k][0], dy = pts[k + 1][1] - pts[k][1];
+                                    if (Math.hypot(dx, dy) >= 2.0 && octilinearDeviationDeg(dx, dy) > 1.0) {
+                                        hasWarpedInterior = true;
+                                        break;
+                                    }
                                 }
+                                if (hasWarpedInterior) break;
                             }
                             if (hasWarpedInterior) break;
                         }
                         if (hasWarpedInterior) break;
                     }
-                    if (hasWarpedInterior) break;
                 }
-            }
 
-            const needsRun = !isPerfect || hasWarpedInterior;
-            if (needsRun) {
-                const opts = { morph_neighbors: true, adapt_branches: true, rectify_interior: true, expand_ring: true };
-                this.applyLocalMutation("/api/lines/A/circularize/", opts, true);
-                if (this.isServerAvailable) {
-                    const apiBase = this.getApiBase();
-                    const fullUrl = apiBase ? `${apiBase}/api/lines/A/circularize/` : "/api/lines/A/circularize/";
-                    if (typeof fetch === "function") {
-                        fetch(fullUrl, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify(opts)
-                        }).catch(() => {});
+                const needsRun = !isPerfect || hasWarpedInterior;
+                if (needsRun) {
+                    const opts = { morph_neighbors: true, adapt_branches: true, rectify_interior: true, expand_ring: true };
+                    this.applyLocalMutation("/api/lines/A/circularize/", opts, true);
+                    if (this.isServerAvailable) {
+                        const apiBase = this.getApiBase();
+                        const fullUrl = apiBase ? `${apiBase}/api/lines/A/circularize/` : "/api/lines/A/circularize/";
+                        if (typeof fetch === "function") {
+                            fetch(fullUrl, {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify(opts)
+                            }).catch(() => {});
+                        }
                     }
                 }
-            }
 
-            try {
-                if (typeof localStorage !== "undefined") {
-                    localStorage.setItem(flagKey, "1");
-                    localStorage.setItem("simma_line_a_auto_circularized_v2", "1");
-                }
-            } catch (e) {}
-            return needsRun;
+                try {
+                    if (typeof localStorage !== "undefined") {
+                        localStorage.setItem(flagKey, "1");
+                        localStorage.setItem("simma_line_a_auto_circularized_v2", "1");
+                    }
+                } catch (e) {}
+                return needsRun;
+            } catch (err) {
+                console.warn("Error controlado en autoCircularizeLineAIfNeeded:", err);
+                return false;
+            }
         },
 
         async post(endpoint, payload) {
@@ -2244,11 +2288,21 @@
                     return { ok: false, error: `La Línea ${lineCode} requiere al menos 4 paradas para circularizarse.` };
                 }
 
-                const origRingCoords = mainStops.map(sp => {
-                    const st = NetworkStore.stationsById.get(sp.station_id) || sp;
-                    return [Number(st.x) || 0, Number(st.y) || 0];
-                });
-                const ringIdsOrdered = mainStops.map(sp => Number(sp.station_id));
+                const origRingCoords = [];
+                const ringIdsOrdered = [];
+                const validRingStops = [];
+                for (const sp of mainStops) {
+                    const sid = normStationId(sp.station_id);
+                    const st = NetworkStore.stationsById.get(sid) || sp;
+                    const sx = Number(st?.x), sy = Number(st?.y);
+                    if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+                    origRingCoords.push([sx, sy]);
+                    ringIdsOrdered.push(sid);
+                    validRingStops.push(sp);
+                }
+                if (origRingCoords.length < 4) {
+                    return { ok: false, error: `La Línea ${lineCode} requiere al menos 4 paradas válidas para circularizarse.` };
+                }
                 const ringStationIds = new Set(ringIdsOrdered);
 
                 const isLineA = String(lineCode).trim().toUpperCase() === "A";
@@ -2269,10 +2323,14 @@
 
                 const coordsById = new Map();
                 for (const st of NetworkStore.stations) {
-                    coordsById.set(Number(st.id), [Number(st.x) || 0, Number(st.y) || 0]);
+                    const sid = normStationId(st.id);
+                    const sx = Number(st.x), sy = Number(st.y);
+                    if (Number.isFinite(sx) && Number.isFinite(sy)) {
+                        coordsById.set(sid, [sx, sy]);
+                    }
                 }
-                mainStops.forEach((sp, idx) => {
-                    const sid = Number(sp.station_id);
+                validRingStops.forEach((sp, idx) => {
+                    const sid = ringIdsOrdered[idx];
                     if (!coordsById.has(sid)) coordsById.set(sid, origRingCoords[idx]);
                 });
 
@@ -2282,6 +2340,13 @@
                 for (const otherLn of NetworkStore.lines) {
                     const branchesMap = new Map();
                     for (const sp of (otherLn.stops || [])) {
+                        const sid = normStationId(sp.station_id);
+                        if (!coordsById.has(sid)) {
+                            const spx = Number(sp.x), spy = Number(sp.y);
+                            if (Number.isFinite(spx) && Number.isFinite(spy)) {
+                                coordsById.set(sid, [spx, spy]);
+                            }
+                        }
                         const bKey = sp.branch || "main";
                         if (!branchesMap.has(bKey)) branchesMap.set(bKey, []);
                         branchesMap.get(bKey).push(sp);
@@ -2290,14 +2355,17 @@
                         chain.sort((a, b) => Number(a.sequence) - Number(b.sequence));
                         lineChains.push({ line: otherLn, branch: bKey, chain });
                         if (otherLn.code === lineCode && bKey === "main") continue;
-                        if (chain.some(s => ringStationIds.has(Number(s.station_id)))) adaptedBranchesCount++;
+                        if (chain.some(s => ringStationIds.has(normStationId(s.station_id)))) adaptedBranchesCount++;
                         for (let i = 0; i < chain.length - 1; i++) {
                             const s1 = chain[i], s2 = chain[i + 1];
+                            const uId = normStationId(s1.station_id);
+                            const vId = normStationId(s2.station_id);
+                            if (!coordsById.has(uId) || !coordsById.has(vId)) continue;
                             allSegments.push({
                                 segKey: `${otherLn.code}|${bKey}|${i}`,
-                                uId: Number(s1.station_id),
-                                vId: Number(s2.station_id),
-                                wps: Array.isArray(s1.waypoints) ? s1.waypoints.map(w => [Number(w[0]), Number(w[1])]) : []
+                                uId,
+                                vId,
+                                wps: sanitizeWaypoints(s1.waypoints)
                             });
                         }
                     }
@@ -2305,10 +2373,9 @@
 
                 const interiorIds = new Set();
                 const exteriorIds = new Set();
-                for (const st of NetworkStore.stations) {
-                    const stId = Number(st.id);
+                for (const [stId, pt] of coordsById.entries()) {
                     if (ringStationIds.has(stId)) continue;
-                    if (pointInPolygon(Number(st.x) || 0, Number(st.y) || 0, origRingCoords)) {
+                    if (pointInPolygon(pt[0], pt[1], origRingCoords)) {
                         interiorIds.add(stId);
                     } else {
                         exteriorIds.add(stId);
@@ -2319,7 +2386,9 @@
                 let hasDistortion = false;
                 for (const seg of allSegments) {
                     if (!interiorIds.has(seg.uId) || !interiorIds.has(seg.vId)) continue;
-                    const pts = [coordsById.get(seg.uId), ...seg.wps, coordsById.get(seg.vId)];
+                    const pU = coordsById.get(seg.uId), pV = coordsById.get(seg.vId);
+                    if (!pU || !pV) continue;
+                    const pts = [pU, ...seg.wps, pV];
                     for (let i = 0; i < pts.length - 1; i++) {
                         const dx = pts[i + 1][0] - pts[i][0], dy = pts[i + 1][1] - pts[i][1];
                         if (Math.hypot(dx, dy) >= 2.0 && octilinearDeviationDeg(dx, dy) > 0.6) {
@@ -2347,8 +2416,9 @@
                 // Calcular radio máximo interior y dimensionar círculo amplio con holgura
                 let maxInR = 0.0;
                 for (const iid of interiorIds) {
-                    const [ix, iy] = coordsById.get(iid);
-                    maxInR = Math.max(maxInR, Math.hypot(ix - cx, iy - cy));
+                    const p = coordsById.get(iid);
+                    if (!p) continue;
+                    maxInR = Math.max(maxInR, Math.hypot(p[0] - cx, p[1] - cy));
                 }
                 for (const seg of allSegments) {
                     if (interiorIds.has(seg.uId) && interiorIds.has(seg.vId)) {
@@ -2588,7 +2658,9 @@
                         }
                         const connRings = [];
                         for (const nid of compNodes) {
-                            for (const rid of (ringLinks.get(nid) || [])) connRings.push(rid);
+                            for (const rid of (ringLinks.get(nid) || [])) {
+                                if (ringDispById.has(rid)) connRings.push(rid);
+                            }
                         }
                         let dxC = 0.0, dyC = 0.0;
                         if (connRings.length > 0) {
@@ -2600,32 +2672,39 @@
                             dxC /= connRings.length;
                             dyC /= connRings.length;
                         }
-                        let gx = 0, gy = 0;
+                        let gx = 0, gy = 0, gCnt = 0;
                         for (const nid of compNodes) {
-                            const [ox, oy] = coordsById.get(nid);
-                            gx += ox + dxC;
-                            gy += oy + dyC;
+                            const pt = coordsById.get(nid);
+                            if (!pt) continue;
+                            gx += pt[0] + dxC;
+                            gy += pt[1] + dyC;
+                            gCnt++;
                         }
-                        gx /= compNodes.length;
-                        gy /= compNodes.length;
+                        if (gCnt === 0) continue;
+                        gx /= gCnt;
+                        gy /= gCnt;
                         let gvx = gx - cx, gvy = gy - cy;
                         let gNorm = Math.hypot(gvx, gvy);
                         if (gNorm < 1e-6) {
-                            let bestN = compNodes[0], bestR = -1;
+                            let bestPt = null, bestR = -1;
                             for (const nid of compNodes) {
-                                const [ox, oy] = coordsById.get(nid);
-                                const r = Math.hypot(ox - cx, oy - cy);
-                                if (r > bestR) { bestR = r; bestN = nid; }
+                                const pt = coordsById.get(nid);
+                                if (!pt) continue;
+                                const r = Math.hypot(pt[0] - cx, pt[1] - cy);
+                                if (r > bestR) { bestR = r; bestPt = pt; }
                             }
-                            gvx = coordsById.get(bestN)[0] - cx;
-                            gvy = coordsById.get(bestN)[1] - cy;
+                            if (bestPt) {
+                                gvx = bestPt[0] - cx;
+                                gvy = bestPt[1] - cy;
+                            }
                             gNorm = Math.max(1.0, Math.hypot(gvx, gvy));
                         }
                         const rux = gvx / gNorm, ruy = gvy / gNorm;
                         let extra = 0.0;
                         for (const nid of compNodes) {
-                            const [ox, oy] = coordsById.get(nid);
-                            const px = ox + dxC - cx, py = oy + dyC - cy;
+                            const pt = coordsById.get(nid);
+                            if (!pt) continue;
+                            const px = pt[0] + dxC - cx, py = pt[1] + dyC - cy;
                             if (Math.hypot(px, py) < minReqR) {
                                 const b = px * rux + py * ruy;
                                 const cVal = (px * px + py * py) - (minReqR * minReqR);
@@ -2636,9 +2715,10 @@
                         }
                         const finalShift = [Math.round((dxC + extra * rux) * 10) / 10, Math.round((dyC + extra * ruy) * 10) / 10];
                         for (const nid of compNodes) {
+                            const pt = coordsById.get(nid);
+                            if (!pt) continue;
                             extShifts.set(nid, finalShift);
-                            const [ox, oy] = coordsById.get(nid);
-                            newCoordsById.set(nid, [Math.round((ox + finalShift[0]) * 10) / 10, Math.round((oy + finalShift[1]) * 10) / 10]);
+                            newCoordsById.set(nid, [Math.round((pt[0] + finalShift[0]) * 10) / 10, Math.round((pt[1] + finalShift[1]) * 10) / 10]);
                         }
                     }
                 }
@@ -2649,7 +2729,7 @@
                 const oldCoordsSnapshot = new Map();
 
                 for (const st of NetworkStore.stations) {
-                    const stId = Number(st.id);
+                    const stId = normStationId(st.id);
                     const oldX = Number(st.x), oldY = Number(st.y);
                     oldCoordsSnapshot.set(stId, [oldX, oldY]);
                     const nextCoords = newCoordsById.get(stId);
@@ -2674,7 +2754,8 @@
                     let wpsChanged = false;
                     for (let i = 0; i < chain.length; i++) {
                         const sp = chain[i];
-                        const st = NetworkStore.stationsById.get(sp.station_id);
+                        const spId = normStationId(sp.station_id);
+                        const st = NetworkStore.stationsById.get(spId) || NetworkStore.stationsById.get(sp.station_id);
                         if (st) {
                             sp.x = st.x;
                             sp.y = st.y;
@@ -2690,10 +2771,10 @@
                         }
                         if (i + 1 >= chain.length) continue;
                         const nextSp = chain[i + 1];
-                        const uId = Number(sp.station_id);
-                        const vId = Number(nextSp.station_id);
+                        const uId = spId;
+                        const vId = normStationId(nextSp.station_id);
                         const segKey = `${otherLn.code}|${bKey}|${i}`;
-                        let newWps = Array.isArray(sp.waypoints) ? sp.waypoints.map(w => [Number(w[0]), Number(w[1])]) : [];
+                        let newWps = sanitizeWaypoints(sp.waypoints);
 
                         if (interiorIds.has(uId) && interiorIds.has(vId)) {
                             if (rectWps.has(segKey)) {
@@ -2712,7 +2793,7 @@
                                     Math.round((wp[1] + sh[1]) * 10) / 10
                                 ]);
                             }
-                        } else if (morphNeighbors && adaptBranches && (ringStationIds.has(uId) !== ringStationIds.has(vId))) {
+                        } else if (morphNeighbors && adaptBranches && (ringStationIds.has(uId) !== ringStationIds.has(vId)) && newCoordsById.has(uId) && newCoordsById.has(vId)) {
                             const otherId = ringStationIds.has(uId) ? vId : uId;
                             const ringId = ringStationIds.has(uId) ? uId : vId;
                             const keepIn = interiorIds.has(otherId);
@@ -2744,23 +2825,24 @@
                 if (morphNeighbors && Array.isArray(NetworkStore.transferCorridors) && NetworkStore.transferCorridors.length > 0) {
                     let corrChanged = false;
                     for (const corr of NetworkStore.transferCorridors) {
-                        const s1Id = Number(corr.from_station_id || corr.station1_id || corr.fromStationId);
-                        const s2Id = Number(corr.to_station_id || corr.station2_id || corr.toStationId);
+                        const s1Id = normStationId(corr.from_station_id || corr.station1_id || corr.fromStationId);
+                        const s2Id = normStationId(corr.to_station_id || corr.station2_id || corr.toStationId);
                         if (!newCoordsById.has(s1Id) || !newCoordsById.has(s2Id)) continue;
                         const p1 = newCoordsById.get(s1Id), p2 = newCoordsById.get(s2Id);
                         const o1 = oldCoordsSnapshot.get(s1Id), o2 = oldCoordsSnapshot.get(s2Id);
                         const m1 = o1 && Math.hypot(p1[0] - o1[0], p1[1] - o1[1]) > 0.1;
                         const m2 = o2 && Math.hypot(p2[0] - o2[0], p2[1] - o2[1]) > 0.1;
-                        if (exteriorIds.has(s1Id) && exteriorIds.has(s2Id) && Array.isArray(corr.waypoints) && corr.waypoints.length > 0) {
+                        const cleanCorrWps = sanitizeWaypoints(corr.waypoints);
+                        if (exteriorIds.has(s1Id) && exteriorIds.has(s2Id) && cleanCorrWps.length > 0) {
                             const sh1 = extShifts.get(s1Id) || [0, 0], sh2 = extShifts.get(s2Id) || [0, 0];
                             if (sh1[0] === sh2[0] && sh1[1] === sh2[1] && (Math.abs(sh1[0]) > 0.05 || Math.abs(sh1[1]) > 0.05)) {
-                                corr.waypoints = corr.waypoints.map(wp => [Math.round((Number(wp[0]) + sh1[0]) * 10) / 10, Math.round((Number(wp[1]) + sh1[1]) * 10) / 10]);
+                                corr.waypoints = cleanCorrWps.map(wp => [Math.round((wp[0] + sh1[0]) * 10) / 10, Math.round((wp[1] + sh1[1]) * 10) / 10]);
                                 corrChanged = true;
                             }
-                        } else if (m1 || m2 || (Array.isArray(corr.waypoints) && corr.waypoints.length > 0)) {
+                        } else if (m1 || m2 || cleanCorrWps.length > 0) {
                             const keepIn = interiorIds.has(s1Id) || interiorIds.has(s2Id);
                             let nw = computeOctilinearConnectorWaypoints(p1, p2, cx, cy, radius, keepIn);
-                            if (nw.length === 0 && Array.isArray(corr.waypoints) && corr.waypoints.length > 0) {
+                            if (nw.length === 0 && cleanCorrWps.length > 0) {
                                 nw = [[Math.round(((p1[0] + p2[0]) * 0.5) * 10) / 10, Math.round(((p1[1] + p2[1]) * 0.5) * 10) / 10]];
                             }
                             if (JSON.stringify(nw) !== JSON.stringify(corr.waypoints || [])) {

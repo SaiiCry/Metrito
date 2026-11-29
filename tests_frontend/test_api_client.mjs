@@ -875,4 +875,112 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
             }
         }
     });
+
+    it("data/network.json conserva IDs canónicos 5808..6635 y app.js resiste IDs locales, huérfanos y waypoints malformados al cargar", async () => {
+        const fs = await import("node:fs");
+        const vm = await import("node:vm");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const netData = JSON.parse(fs.readFileSync(new URL("../data/network.json", import.meta.url), "utf8"));
+
+        assert.ok(appCode.includes("function normStationId"));
+        assert.ok(appCode.includes("function sanitizeWaypoints"));
+        assert.ok(appCode.includes("Error controlado en autoCircularizeLineAIfNeeded"));
+
+        const ids = netData.stations.map(s => s.id).sort((a, b) => a - b);
+        assert.equal(ids.length, 828);
+        assert.equal(ids[0], 5808);
+        assert.equal(ids[ids.length - 1], 6635);
+
+        // Simular carga real en Node VM con localStorage heredado: ID local, ID huérfano y waypoints malformados
+        const line1 = netData.lines.find(l => l.code === "1");
+        const lsData = {
+            simma_user_network_edits_v1: JSON.stringify({
+                createdStations: [
+                    { id: "local-test-1", code: "local-test-1", name: "Local Test", x: 1800, y: 1800, lines: ["1"] }
+                ],
+                lines: {
+                    "1": {
+                        stops: [
+                            { station_id: 999999, branch: "main", sequence: 0, waypoints: [null, [10], ["NaN", 20]] },
+                            { station_id: "local-test-1", branch: "main", sequence: 1, waypoints: null },
+                            ...line1.stops.slice(0, 3).map((s, idx) => ({ ...s, sequence: idx + 2 }))
+                        ]
+                    },
+                    // Forzar también un waypoint en Línea A para activar autoCircularizeLineAIfNeeded()
+                    "A": {
+                        stops: netData.lines.find(l => l.code === "A").stops.map((s, idx) =>
+                            idx === 0 ? { ...s, waypoints: [[2125, 600]] } : s
+                        )
+                    }
+                }
+            })
+        };
+
+        let domCb = null;
+        const errorsLogged = [];
+        const stubClassList = { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false };
+        const makeStubEl = () => ({
+            style: {},
+            dataset: {},
+            value: "",
+            innerHTML: "",
+            textContent: "",
+            checked: false,
+            options: [],
+            children: [],
+            classList: stubClassList,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            appendChild: () => {},
+            prepend: () => {},
+            replaceChildren: () => {},
+            remove: () => {},
+            setAttribute: () => {},
+            getAttribute: () => null,
+            removeAttribute: () => {},
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }),
+            closest: () => null
+        });
+        const ctx = {
+            console: { ...console, error: (...args) => errorsLogged.push(args.join(" ")), warn: () => {}, info: () => {}, log: () => {} },
+            Math, Number, String, Array, Object, Map, Set, JSON, Date, Intl, Error, RegExp, performance,
+            setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+            requestAnimationFrame: () => 0,
+            encodeURIComponent, decodeURIComponent,
+            localStorage: {
+                getItem: k => (k in lsData ? lsData[k] : null),
+                setItem: (k, v) => { lsData[k] = String(v); },
+                removeItem: k => { delete lsData[k]; }
+            },
+            fetch: async () => ({ ok: true, json: async () => JSON.parse(JSON.stringify(netData)) }),
+            document: {
+                documentElement: {
+                    getAttribute: () => "light",
+                    setAttribute: () => {},
+                    classList: stubClassList
+                },
+                body: { classList: stubClassList, appendChild: () => {} },
+                createElement: makeStubEl,
+                createElementNS: () => makeStubEl(),
+                addEventListener: (ev, fn) => { if (ev === "DOMContentLoaded") domCb = fn; },
+                getElementById: makeStubEl,
+                querySelector: makeStubEl,
+                querySelectorAll: () => []
+            },
+            window: {
+                location: { hostname: "saiicry.github.io", protocol: "https:", href: "https://saiicry.github.io/Metrito/" },
+                matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+                addEventListener: () => {}
+            }
+        };
+        ctx.globalThis = ctx;
+        vm.runInNewContext(appCode, ctx);
+        assert.equal(typeof domCb, "function");
+        await domCb();
+
+        assert.equal(errorsLogged.length, 0, `Errores inesperados en bootstrap: ${errorsLogged.join(" | ")}`);
+        assert.equal(lsData.simma_line_a_rectified_interior_v3, "1");
+    });
 });

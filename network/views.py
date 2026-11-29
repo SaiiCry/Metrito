@@ -5,6 +5,7 @@ y permite editar en tiempo real líneas, estaciones, horarios, frecuencias,
 trazados cartográficos, polígonos de la ciudad y alertas del PCCO.
 """
 
+from datetime import timedelta
 import json
 import math
 import random
@@ -53,6 +54,31 @@ def index_view(request):
     """Renderiza la aplicación principal del Centro de Control y Mapa Interactivo SMyT."""
     seed_database(force_reset=False)
     return render(request, "network/index.html")
+
+
+def _alert_auto_resolve_seconds(severity, category):
+    """Duración por defecto antes de auto-resolver una alerta operativa."""
+    if str(category or "").lower() == "weather":
+        return None
+    sev = str(severity or "warning").lower()
+    if sev == "critical":
+        return 90
+    if sev == "info":
+        return 45
+    return 65
+
+
+def _auto_resolve_expired_alerts(max_age_seconds=180):
+    """Marca como resueltas las alertas operativas activas cuyo tiempo máximo haya expirado."""
+    cutoff = timezone.now() - timedelta(seconds=max_age_seconds)
+    OperationalAlert.objects.filter(
+        is_active=True,
+        created_at__lt=cutoff,
+    ).exclude(category="weather").update(
+        is_active=False,
+        severity="resolved",
+        resolved_at=timezone.now(),
+    )
 
 
 @require_http_methods(["GET"])
@@ -228,6 +254,34 @@ def api_network_data(request):
             }
         )
 
+    alerts_qs = list(OperationalAlert.objects.select_related("line", "station").all()[:40])
+    cutoff = timezone.now() - timedelta(seconds=180)
+    expired_alerts = [
+        a for a in alerts_qs
+        if a.is_active and a.category != "weather" and a.created_at and a.created_at < cutoff
+    ]
+    if expired_alerts:
+        expired_ids = [a.id for a in expired_alerts]
+        now_ts = timezone.now()
+        OperationalAlert.objects.filter(id__in=expired_ids).update(
+            is_active=False,
+            severity="resolved",
+            resolved_at=now_ts,
+        )
+        expired_id_set = set(expired_ids)
+        affected_line_ids = {a.line_id for a in expired_alerts if a.line_id}
+        for a in alerts_qs:
+            if a.id in expired_id_set:
+                a.is_active = False
+                a.severity = "resolved"
+        if affected_line_ids:
+            for line_item in lines_list:
+                if line_item["id"] in affected_line_ids:
+                    line_active = [a for a in alerts_qs if a.is_active and a.line_id == line_item["id"]]
+                    line_item["effective_speed_factor"] = min([a.speed_factor for a in line_active], default=1.0)
+                    line_item["extra_delay_seconds"] = sum(a.delay_seconds for a in line_active)
+                    line_item["active_alerts_count"] = len(line_active)
+
     alerts_list = [
         {
             "id": a.id,
@@ -245,9 +299,10 @@ def api_network_data(request):
             "speed_factor": a.speed_factor,
             "delay_seconds": a.delay_seconds,
             "is_active": a.is_active,
+            "auto_resolve_seconds": _alert_auto_resolve_seconds(a.severity, a.category),
             "created_at": timezone.localtime(a.created_at).strftime("%H:%M:%S") if a.created_at else timezone.localtime().strftime("%H:%M:%S"),
         }
-        for a in OperationalAlert.objects.select_related("line", "station").all()[:40]
+        for a in alerts_qs
     ]
 
     transfer_corridors_list = get_cached_transfer_corridors()
@@ -875,7 +930,11 @@ def api_create_alert(request):
         delay_seconds=int(payload.get("delay_seconds", 45)),
         is_active=True,
     )
-    return JsonResponse({"ok": True, "alert_id": alert.id})
+    return JsonResponse({
+        "ok": True,
+        "alert_id": alert.id,
+        "auto_resolve_seconds": _alert_auto_resolve_seconds(alert.severity, alert.category),
+    })
 
 
 _WEATHER_CACHE = {"timestamp": 0.0, "payload": None}
@@ -1178,6 +1237,7 @@ def api_simulate_alert(request):
             "speed_factor": alert.speed_factor,
             "delay_seconds": alert.delay_seconds,
             "is_active": alert.is_active,
+            "auto_resolve_seconds": _alert_auto_resolve_seconds(alert.severity, alert.category),
             "created_at": timezone.localtime(alert.created_at).strftime("%H:%M:%S"),
         },
     })
@@ -1186,8 +1246,25 @@ def api_simulate_alert(request):
 @csrf_exempt
 @require_http_methods(["POST"])
 def api_toggle_alert(request, alert_id):
-    """Alterna el estado activa/resuelta de una alerta en el PCCO."""
+    """Alterna o fuerza la resolución de una alerta en el PCCO."""
     alert = get_object_or_404(OperationalAlert, id=alert_id)
+    try:
+        payload = json.loads(request.body.decode("utf-8")) if request.body else {}
+    except json.JSONDecodeError:
+        payload = {}
+
+    if payload.get("force_resolve"):
+        alert.is_active = False
+        alert.severity = "resolved"
+        alert.resolved_at = alert.resolved_at or timezone.now()
+        alert.save()
+        return JsonResponse({
+            "ok": True,
+            "id": alert.id,
+            "is_active": False,
+            "auto_resolved": True,
+        })
+
     alert.is_active = not alert.is_active
     if not alert.is_active:
         alert.severity = "resolved"

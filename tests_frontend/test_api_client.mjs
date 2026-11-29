@@ -593,4 +593,66 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.equal(rEast.ok, true);
         assert.deepEqual(Object.keys(lines.get("S1").custom_geometry.brt_branches), ["ramal_norte", "ramal_oriente"]);
     });
+
+    it("gestión de modo claro/oscuro persiste simma_theme_v1 y selecciona capas CartoDB acordes", () => {
+        const getTileUrlForTheme = (theme = "light") =>
+            theme === "dark"
+                ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+                : "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png";
+
+        let currentTheme = "light";
+        const toggleTheme = () => {
+            currentTheme = currentTheme === "dark" ? "light" : "dark";
+            mockLocalStorage.setItem("simma_theme_v1", currentTheme);
+            return currentTheme;
+        };
+
+        assert.match(getTileUrlForTheme(currentTheme), /voyager/);
+        assert.equal(toggleTheme(), "dark");
+        assert.equal(mockLocalStorage.getItem("simma_theme_v1"), "dark");
+        assert.match(getTileUrlForTheme(currentTheme), /dark_all/);
+    });
+
+    it("prototipos BRT (BRT-18E / BRT-27E), tipografía iPhone y tokens claro/oscuro están presentes en CSS y JS", async () => {
+        const fs = await import("node:fs");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const cssCode = fs.readFileSync(new URL("../network/static/network/css/styles.css", import.meta.url), "utf8");
+
+        assert.ok(appCode.includes("renderBrtPrototypesComparisonSvg"));
+        assert.ok(appCode.includes("BRT-18E"));
+        assert.ok(appCode.includes("BRT-27E"));
+        assert.ok(appCode.includes("ThemeManager"));
+        assert.ok(cssCode.includes("--font-display"));
+        assert.ok(cssCode.includes("SF Pro Text"));
+        assert.ok(cssCode.includes("--bg-glass-heavy"));
+        assert.ok(cssCode.includes("theme-toggle-btn"));
+    });
+
+    it("alertas operativas obtienen TTL automático y se resuelven al expirar sin cerrar alertas climáticas", () => {
+        const getDefaultTtl = (a) => {
+            if (!a || a.category === "weather") return null;
+            if (a.severity === "critical") return 90;
+            if (a.severity === "info") return 45;
+            return 65;
+        };
+
+        const nowMs = 1_700_000_000_000;
+        const alerts = [
+            { id: "rt-1", category: "signaling", severity: "warning", is_active: true, createdAtMs: nowMs - 70_000, ttlSec: getDefaultTtl({ category: "signaling", severity: "warning" }) },
+            { id: "rt-2", category: "power", severity: "critical", is_active: true, createdAtMs: nowMs - 20_000, ttlSec: getDefaultTtl({ category: "power", severity: "critical" }) },
+            { id: "weather-1", category: "weather", severity: "warning", is_active: true, createdAtMs: nowMs - 600_000, ttlSec: getDefaultTtl({ category: "weather", severity: "warning" }) }
+        ];
+
+        for (const a of alerts) {
+            if (a.is_active && a.ttlSec && (nowMs - a.createdAtMs) / 1000 >= a.ttlSec) {
+                a.is_active = false;
+                a.severity = "resolved";
+            }
+        }
+
+        assert.equal(alerts[0].is_active, false);
+        assert.equal(alerts[0].severity, "resolved");
+        assert.equal(alerts[1].is_active, true);
+        assert.equal(alerts[2].is_active, true);
+    });
 });

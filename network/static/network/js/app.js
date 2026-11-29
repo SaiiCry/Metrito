@@ -150,11 +150,24 @@
             this.cityOutlines = data.city_outlines || [];
             this.lines = data.lines || [];
             this.stations = data.stations || [];
+            const prevById = new Map((this.alerts || []).map(a => [String(a.id), a]));
             const realtimeOnly = (this.alerts || []).filter(
                 a => typeof a.id === "string" && (a.id.startsWith("rt-") || a.id.startsWith("weather-") || a.id.startsWith("local-"))
             );
-            const serverAlerts = data.alerts || [];
+            const serverAlerts = (data.alerts || []).map(sa => {
+                const prev = prevById.get(String(sa.id));
+                if (!prev) return sa;
+                return {
+                    ...sa,
+                    createdAtMs: prev.createdAtMs,
+                    ttlSec: prev.ttlSec,
+                    originalSeverity: prev.originalSeverity || sa.severity
+                };
+            });
             this.alerts = [...realtimeOnly, ...serverAlerts];
+            if (typeof RealtimeAlertEngine !== "undefined" && typeof RealtimeAlertEngine.ensureAllAlertsHaveTtl === "function") {
+                RealtimeAlertEngine.ensureAllAlertsHaveTtl(false);
+            }
             this.kpis = data.kpis || {};
 
             this.linesByCode.clear();
@@ -1904,6 +1917,7 @@
                     title: payload?.title || "Incidencia operativa PCCO",
                     description: payload?.description || "Regulación de marcha activa.",
                     severity: payload?.severity || "warning",
+                    originalSeverity: payload?.severity || "warning",
                     category: payload?.category || "signaling",
                     category_label: RealtimeAlertEngine.CATEGORY_LABELS[payload?.category || "signaling"] || "Operación PCCO",
                     line_id: ln ? ln.id : null,
@@ -1916,7 +1930,10 @@
                     is_active: true,
                     created_at: mx.timeStr,
                     createdAtMs: Date.now(),
-                    ttlSec: null,
+                    ttlSec: RealtimeAlertEngine.getDefaultTtlSeconds({
+                        severity: payload?.severity || "warning",
+                        category: payload?.category || "signaling"
+                    }),
                     isRealtimeAuto: false
                 };
                 NetworkStore.alerts.unshift(newAlert);
@@ -1934,10 +1951,19 @@
                 const alertId = match ? match[1] : null;
                 const target = NetworkStore.alerts.find(a => String(a.id) === String(alertId));
                 if (target) {
-                    target.is_active = !target.is_active;
-                    target.severity = target.is_active
-                        ? (target.originalSeverity || (target.severity === "resolved" ? "warning" : target.severity))
-                        : "resolved";
+                    if (payload?.force_resolve) {
+                        target.is_active = false;
+                        target.severity = "resolved";
+                    } else {
+                        target.is_active = !target.is_active;
+                        target.severity = target.is_active
+                            ? (target.originalSeverity || (target.severity === "resolved" ? "warning" : target.severity))
+                            : "resolved";
+                        if (target.is_active) {
+                            target.createdAtMs = Date.now();
+                            target.ttlSec = RealtimeAlertEngine.getDefaultTtlSeconds(target);
+                        }
+                    }
                     RealtimeAlertEngine.recomputeLineSpeedFactors();
                     return { ok: true, server: false, id: target.id, is_active: target.is_active };
                 }
@@ -4975,9 +5001,9 @@
                 // Halo de precaución por clima o alerta PCCO
                 const cautionRing = mk("rect", {
                     class: "train-caution-ring",
-                    x: isBrt ? "-18" : "-21",
+                    x: "-21",
                     y: "-9.5",
-                    width: isBrt ? "36" : "42",
+                    width: "42",
                     height: "19",
                     rx: "7",
                     fill: "none",
@@ -4988,20 +5014,60 @@
                 g.appendChild(cautionRing);
 
                 if (isBrt) {
-                    // Autobús biarticulado BRT (2 módulos + fuelle articulado + HVAC techo + faros)
-                    g.appendChild(mk("rect", { x: "-14", y: "-6.2", width: "28", height: "12.4", rx: "3.2", fill: "#0F172A", opacity: "0.28" }));
-                    g.appendChild(mk("rect", { x: "-13.5", y: "-5.5", width: "12", height: "11", rx: "2.2", fill: train.color, stroke: "#0F172A", "stroke-width": "1.3" }));
-                    g.appendChild(mk("rect", { x: "-1.5", y: "-4.6", width: "3", height: "9.2", fill: "#334155" }));
-                    g.appendChild(mk("rect", { x: "1.5", y: "-5.5", width: "12.5", height: "11", rx: "2.6", fill: train.color, stroke: "#0F172A", "stroke-width": "1.3" }));
-                    // Parabrisas panorámico y HVAC techo
-                    g.appendChild(mk("rect", { x: "10.2", y: "-4.0", width: "2.6", height: "8.0", rx: "0.8", fill: "#0F172A", opacity: "0.8" }));
-                    g.appendChild(mk("rect", { x: "-9.5", y: "-2.8", width: "5", height: "5.6", rx: "1", fill: "#FFFFFF", opacity: "0.38" }));
-                    g.appendChild(mk("rect", { x: "3.5", y: "-2.8", width: "5", height: "5.6", rx: "1", fill: "#FFFFFF", opacity: "0.38" }));
-                    // Faros LED delanteros y luces de freno traseras
-                    g.appendChild(mk("circle", { cx: "13.6", cy: "-3.0", r: "1.3", fill: "#FEF9C3" }));
-                    g.appendChild(mk("circle", { cx: "13.6", cy: "3.0", r: "1.3", fill: "#FEF9C3" }));
-                    g.appendChild(mk("circle", { class: "train-brake-lights", cx: "-13.1", cy: "-3.0", r: "1.3", fill: "#EF4444", opacity: "0.35" }));
-                    g.appendChild(mk("circle", { class: "train-brake-lights", cx: "-13.1", cy: "3.0", r: "1.3", fill: "#EF4444", opacity: "0.35" }));
+                    const isBranchUnit = Array.isArray(train.routeStops) && train.routeStops.some(s => s.branch && s.branch !== "main");
+                    if (isBranchUnit) {
+                        // Prototipo BRT-18E Articulado Eléctrico (2 módulos + fuelle articulado acanalado + pod baterías/HVAC)
+                        g.appendChild(mk("rect", { x: "-15", y: "-6.6", width: "30", height: "13.2", rx: "4.0", fill: "#0F172A", opacity: "0.28" }));
+                        g.appendChild(mk("rect", { x: "-14.2", y: "-5.7", width: "12.4", height: "11.4", rx: "2.4", fill: train.color, stroke: "#0F172A", "stroke-width": "1.25" }));
+                        // Fuelle acanalado central
+                        g.appendChild(mk("rect", { x: "-1.8", y: "-4.7", width: "3.4", height: "9.4", rx: "0.6", fill: "#1E293B" }));
+                        g.appendChild(mk("line", { x1: "-0.1", y1: "-4.5", x2: "-0.1", y2: "4.5", stroke: "#64748B", "stroke-width": "0.8" }));
+                        // Módulo delantero aerodinámico
+                        g.appendChild(mk("rect", { x: "1.6", y: "-5.7", width: "13.2", height: "11.4", rx: "3.8", fill: train.color, stroke: "#0F172A", "stroke-width": "1.25" }));
+                        // Ventanillas panorámicas y carenado de techo (batería + HVAC)
+                        g.appendChild(mk("rect", { x: "-11.8", y: "-3.6", width: "8.2", height: "7.2", rx: "1.3", fill: "#0F172A", opacity: "0.42" }));
+                        g.appendChild(mk("rect", { x: "3.4", y: "-3.6", width: "7.6", height: "7.2", rx: "1.3", fill: "#0F172A", opacity: "0.42" }));
+                        g.appendChild(mk("rect", { x: "-10.5", y: "-2.1", width: "6.4", height: "4.2", rx: "1.0", fill: "#E2E8F0", stroke: "#475569", "stroke-width": "0.65" }));
+                        g.appendChild(mk("rect", { x: "4.0", y: "-2.1", width: "5.2", height: "4.2", rx: "1.0", fill: "#E2E8F0", stroke: "#475569", "stroke-width": "0.65" }));
+                        // Parabrisas curvo + matriz LED de ruta
+                        g.appendChild(mk("rect", { x: "11.2", y: "-4.1", width: "2.7", height: "8.2", rx: "1.1", fill: "#0B1220" }));
+                        g.appendChild(mk("rect", { x: "10.0", y: "-2.2", width: "1.1", height: "4.4", rx: "0.4", fill: "#FACC15" }));
+                        // Faros LED DRL y luces de freno
+                        g.appendChild(mk("circle", { cx: "14.2", cy: "-3.1", r: "1.3", fill: "#FEF9C3" }));
+                        g.appendChild(mk("circle", { cx: "14.2", cy: "3.1", r: "1.3", fill: "#FEF9C3" }));
+                        g.appendChild(mk("rect", { class: "train-brake-lights", x: "-14.2", y: "-4.0", width: "1.2", height: "2.4", rx: "0.5", fill: "#EF4444", opacity: "0.4" }));
+                        g.appendChild(mk("rect", { class: "train-brake-lights", x: "-14.2", y: "1.6", width: "1.2", height: "2.4", rx: "0.5", fill: "#EF4444", opacity: "0.4" }));
+                    } else {
+                        // Prototipo BRT-27E Biarticulado Troncal Eléctrico (3 módulos + 2 fuelles acanalados + pantógrafo techo)
+                        g.appendChild(mk("rect", { x: "-17.6", y: "-6.8", width: "35.2", height: "13.6", rx: "4.4", fill: "#0F172A", opacity: "0.28" }));
+                        // Módulo trasero
+                        g.appendChild(mk("rect", { x: "-16.8", y: "-5.7", width: "9.8", height: "11.4", rx: "2.4", fill: train.color, stroke: "#0F172A", "stroke-width": "1.25" }));
+                        // Fuelle 1
+                        g.appendChild(mk("rect", { x: "-7.0", y: "-4.6", width: "2.4", height: "9.2", fill: "#1E293B" }));
+                        g.appendChild(mk("line", { x1: "-5.8", y1: "-4.4", x2: "-5.8", y2: "4.4", stroke: "#64748B", "stroke-width": "0.7" }));
+                        // Módulo central
+                        g.appendChild(mk("rect", { x: "-4.6", y: "-5.7", width: "9.0", height: "11.4", rx: "1.2", fill: train.color, stroke: "#0F172A", "stroke-width": "1.25" }));
+                        // Fuelle 2
+                        g.appendChild(mk("rect", { x: "4.4", y: "-4.6", width: "2.4", height: "9.2", fill: "#1E293B" }));
+                        g.appendChild(mk("line", { x1: "5.6", y1: "-4.4", x2: "5.6", y2: "4.4", stroke: "#64748B", "stroke-width": "0.7" }));
+                        // Cabina delantera perfilada
+                        g.appendChild(mk("rect", { x: "6.8", y: "-5.7", width: "10.6", height: "11.4", rx: "4.0", fill: train.color, stroke: "#0F172A", "stroke-width": "1.25" }));
+                        // Banda lateral continua + pods de baterías / HVAC y módulo de carga rápida
+                        g.appendChild(mk("rect", { x: "-14.4", y: "-3.6", width: "6.2", height: "7.2", rx: "1.1", fill: "#0F172A", opacity: "0.42" }));
+                        g.appendChild(mk("rect", { x: "-3.1", y: "-3.6", width: "6.0", height: "7.2", rx: "1.1", fill: "#0F172A", opacity: "0.42" }));
+                        g.appendChild(mk("rect", { x: "8.1", y: "-3.6", width: "5.2", height: "7.2", rx: "1.1", fill: "#0F172A", opacity: "0.42" }));
+                        g.appendChild(mk("rect", { x: "-13.2", y: "-2.0", width: "4.6", height: "4.0", rx: "0.9", fill: "#E2E8F0", stroke: "#475569", "stroke-width": "0.6" }));
+                        g.appendChild(mk("rect", { x: "-2.1", y: "-2.0", width: "4.2", height: "4.0", rx: "0.9", fill: "#F8FAFC", stroke: "#475569", "stroke-width": "0.6" }));
+                        g.appendChild(mk("rect", { x: "8.8", y: "-2.0", width: "3.4", height: "4.0", rx: "0.9", fill: "#E2E8F0", stroke: "#475569", "stroke-width": "0.6" }));
+                        // Parabrisas panorámico envolvente + letrero LED ámbar frontal
+                        g.appendChild(mk("rect", { x: "13.7", y: "-4.1", width: "2.7", height: "8.2", rx: "1.1", fill: "#0B1220" }));
+                        g.appendChild(mk("rect", { x: "12.5", y: "-2.3", width: "1.1", height: "4.6", rx: "0.4", fill: "#FACC15" }));
+                        // Faros LED diurnos y barras traseras de frenado
+                        g.appendChild(mk("circle", { cx: "16.8", cy: "-3.0", r: "1.35", fill: "#FEF9C3" }));
+                        g.appendChild(mk("circle", { cx: "16.8", cy: "3.0", r: "1.35", fill: "#FEF9C3" }));
+                        g.appendChild(mk("rect", { class: "train-brake-lights", x: "-16.8", y: "-4.1", width: "1.2", height: "2.5", rx: "0.5", fill: "#EF4444", opacity: "0.4" }));
+                        g.appendChild(mk("rect", { class: "train-brake-lights", x: "-16.8", y: "1.6", width: "1.2", height: "2.5", rx: "0.5", fill: "#EF4444", opacity: "0.4" }));
+                    }
                 } else {
                     // Convoy de Metro articulado de 3 carros con fuelles, ventanas y faros LED
                     const strokeMain = train.isPremium ? "#F59E0B" : "#0F172A";
@@ -5943,8 +6009,24 @@
     // =========================================================================
     const GeoMapEngine = {
         map: null,
+        tileLayer: null,
         layerGroup: null,
         trainLayerGroup: null,
+
+        getTileUrlForTheme(theme = "light") {
+            return theme === "dark"
+                ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+                : "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png";
+        },
+
+        syncThemeTiles(theme = null) {
+            if (!this.map) return;
+            const currentTheme = theme || document.documentElement.getAttribute("data-theme") || "light";
+            const url = this.getTileUrlForTheme(currentTheme);
+            if (this.tileLayer && typeof this.tileLayer.setUrl === "function") {
+                this.tileLayer.setUrl(url);
+            }
+        },
 
         init() {
             if (this.map || typeof L === "undefined") return;
@@ -5954,8 +6036,9 @@
                 zoomControl: false
             });
 
-            // Capa base cartográfica clara estilo señalización real
-            L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+            const currentTheme = document.documentElement.getAttribute("data-theme") || "light";
+            // Capa base cartográfica adaptable a Modo Claro / Modo Oscuro
+            this.tileLayer = L.tileLayer(this.getTileUrlForTheme(currentTheme), {
                 attribution: "&copy; OpenStreetMap &copy; CARTO · SIMMA Geoespacial (54 u/km)",
                 subdomains: "abcd",
                 maxZoom: 19
@@ -6063,15 +6146,26 @@
                 }
             }
 
-            // 3. Marcadores de trenes en movimiento
+            // 3. Marcadores de trenes y autobuses articulados BRT en movimiento
             for (const train of TrainSimulationEngine.trains) {
-                const m = L.circleMarker([train.lat, train.lng], {
-                    radius: train.isPremium ? 6.5 : 5,
-                    fillColor: train.color,
-                    color: train.isPremium ? "#facc15" : "#ffffff",
-                    weight: 2,
-                    fillOpacity: 1
-                }).bindTooltip(`${train.id} · ${train.lineName}`);
+                let m = null;
+                if (train.networkType === "bus_articulado") {
+                    const icon = L.divIcon({
+                        className: "geo-brt-marker-wrap",
+                        html: `<div class="geo-brt-pill" style="background:${train.color};color:${train.textColor || "#FFFFFF"};">${escapeHtml(train.lineCode)}</div>`,
+                        iconSize: [24, 13],
+                        iconAnchor: [12, 6]
+                    });
+                    m = L.marker([train.lat, train.lng], { icon }).bindTooltip(`${train.id} · BRT Biarticulado (${train.lineName})`);
+                } else {
+                    m = L.circleMarker([train.lat, train.lng], {
+                        radius: train.isPremium ? 6.5 : 5,
+                        fillColor: train.color,
+                        color: train.isPremium ? "#facc15" : "#ffffff",
+                        weight: 2,
+                        fillOpacity: 1
+                    }).bindTooltip(`${train.id} · ${train.lineName}`);
+                }
                 m.on("click", () => ControlCenterUI.selectTrain(train.id));
                 m.addTo(this.trainLayerGroup);
                 TrainSimulationEngine.geoTrainMarkers.set(train.id, m);
@@ -6196,16 +6290,16 @@
             </svg>`;
         },
 
-        // --- Primitivas estilo enesozturk/dimensional-drawing (monocromo, variables y cotas) ---
+        // --- Primitivas estilo enesozturk/dimensional-drawing (adaptables a tema claro y oscuro) ---
         _dimH(x1, x2, y, label) {
             const mx = (x1 + x2) / 2;
             const bw = Math.max(26, label.length * 5.6 + 8);
             return `
-                <line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="#767676" stroke-width="0.9"/>
-                <polygon points="${x1},${y} ${x1 + 5},${y - 2.2} ${x1 + 5},${y + 2.2}" fill="#767676"/>
-                <polygon points="${x2},${y} ${x2 - 5},${y - 2.2} ${x2 - 5},${y + 2.2}" fill="#767676"/>
-                <rect x="${mx - bw / 2}" y="${y - 6.5}" width="${bw}" height="13" fill="#ffffff"/>
-                <text x="${mx}" y="${y + 3}" fill="#111111" font-size="8.5" font-weight="700" font-family="monospace" text-anchor="middle">${escapeHtml(label)}</text>
+                <line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="var(--dim-muted, #767676)" stroke-width="0.9"/>
+                <polygon points="${x1},${y} ${x1 + 5},${y - 2.2} ${x1 + 5},${y + 2.2}" fill="var(--dim-muted, #767676)"/>
+                <polygon points="${x2},${y} ${x2 - 5},${y - 2.2} ${x2 - 5},${y + 2.2}" fill="var(--dim-muted, #767676)"/>
+                <rect x="${mx - bw / 2}" y="${y - 6.5}" width="${bw}" height="13" fill="var(--dim-bg, #ffffff)"/>
+                <text class="svg-mono" x="${mx}" y="${y + 3}" fill="var(--dim-ink, #111111)" font-size="8.5" font-weight="700" text-anchor="middle">${escapeHtml(label)}</text>
             `;
         },
 
@@ -6214,10 +6308,10 @@
             const tx = side === "right" ? x + 5 : x - 5;
             const anchor = side === "right" ? "start" : "end";
             return `
-                <line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="#767676" stroke-width="0.9"/>
-                <polygon points="${x},${y1} ${x - 2.2},${y1 + 5} ${x + 2.2},${y1 + 5}" fill="#767676"/>
-                <polygon points="${x},${y2} ${x - 2.2},${y2 - 5} ${x + 2.2},${y2 - 5}" fill="#767676"/>
-                <text x="${tx}" y="${my + 3}" fill="#111111" font-size="8.5" font-weight="700" font-family="monospace" text-anchor="${anchor}">${escapeHtml(label)}</text>
+                <line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="var(--dim-muted, #767676)" stroke-width="0.9"/>
+                <polygon points="${x},${y1} ${x - 2.2},${y1 + 5} ${x + 2.2},${y1 + 5}" fill="var(--dim-muted, #767676)"/>
+                <polygon points="${x},${y2} ${x - 2.2},${y2 - 5} ${x + 2.2},${y2 - 5}" fill="var(--dim-muted, #767676)"/>
+                <text class="svg-mono" x="${tx}" y="${my + 3}" fill="var(--dim-ink, #111111)" font-size="8.5" font-weight="700" text-anchor="${anchor}">${escapeHtml(label)}</text>
             `;
         },
 
@@ -6485,64 +6579,175 @@
         renderRedesignedTrainsComparisonSvg() {
             return `
                 <div class="dim-drawing-sheet">
-                    <div style="display:flex; justify-content:space-between; align-items:center; padding:2px 4px 6px; border-bottom:1px solid #e4e4e7; margin-bottom:6px; font-family:monospace; font-size:9.5px; color:#111111;">
+                    <div class="dim-sheet-header">
                         <strong>MAT-ROD-01 / 02 · COMPARATIVA DE MATERIAL RODANTE REDISEÑADO</strong>
-                        <span style="color:#52525b;">M-900 vs AL-450</span>
+                        <span class="dim-sheet-meta">M-900 vs AL-450</span>
                     </div>
-                    <svg viewBox="0 0 680 215" width="100%" aria-label="Trenes rediseñados lado a lado" style="display:block; background:#ffffff;">
+                    <svg viewBox="0 0 680 215" width="100%" aria-label="Trenes rediseñados lado a lado" style="display:block; background:var(--dim-bg, #ffffff);">
                         <!-- VARIANTE A: METRO PESADO M-900 -->
-                        <text x="16" y="16" fill="#0f172a" font-size="9.5" font-family="sans-serif" font-weight="700">VARIANTE A · SERIE M-900 (CAJA METÁLICA + BANDA CONTINUA)</text>
-                        <rect x="18" y="36" width="234" height="54" rx="5" fill="#e2e8f0" stroke="#111111" stroke-width="1.4"/>
-                        <line x1="19" y1="74" x2="251" y2="74" stroke="#0055a4" stroke-width="2.4"/>
+                        <text x="16" y="16" fill="var(--dim-ink, #0f172a)" font-size="9.5" font-weight="700">VARIANTE A · SERIE M-900 (CAJA METÁLICA + BANDA CONTINUA)</text>
+                        <rect x="18" y="36" width="234" height="54" rx="5" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <line x1="19" y1="74" x2="251" y2="74" stroke="var(--accent-primary, #0055a4)" stroke-width="2.4"/>
                         <!-- Banda horizontal continua de ventanas -->
-                        <rect x="20" y="48" width="230" height="20" rx="2" fill="#1e293b"/>
+                        <rect x="20" y="48" width="230" height="20" rx="2" fill="var(--dim-glass-fill, #1e293b)"/>
                         ${[50, 108, 166, 214].map(dx => `
-                            <rect x="${dx}" y="46" width="22" height="42" fill="none" stroke="#334155" stroke-width="1"/>
-                            <line x1="${dx + 11}" y1="46" x2="${dx + 11}" y2="88" stroke="#0f172a" stroke-width="0.8"/>
+                            <rect x="${dx}" y="46" width="22" height="42" fill="none" stroke="var(--dim-muted, #334155)" stroke-width="1"/>
+                            <line x1="${dx + 11}" y1="46" x2="${dx + 11}" y2="88" stroke="var(--dim-ink, #0f172a)" stroke-width="0.8"/>
                         `).join("")}
-                        <circle cx="58" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
-                        <circle cx="76" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
-                        <circle cx="194" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
-                        <circle cx="212" cy="96" r="6" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
-                        <line x1="12" y1="103" x2="322" y2="103" stroke="#111111" stroke-width="1.4"/>
+                        <circle cx="58" cy="96" r="6" fill="var(--dim-wheel-fill, #94a3b8)" stroke="var(--dim-ink, #111111)" stroke-width="1.1"/>
+                        <circle cx="76" cy="96" r="6" fill="var(--dim-wheel-fill, #94a3b8)" stroke="var(--dim-ink, #111111)" stroke-width="1.1"/>
+                        <circle cx="194" cy="96" r="6" fill="var(--dim-wheel-fill, #94a3b8)" stroke="var(--dim-ink, #111111)" stroke-width="1.1"/>
+                        <circle cx="212" cy="96" r="6" fill="var(--dim-wheel-fill, #94a3b8)" stroke="var(--dim-ink, #111111)" stroke-width="1.1"/>
+                        <line x1="12" y1="103" x2="322" y2="103" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
                         <!-- Perfil frontal M-900 -->
-                        <rect x="266" y="36" width="48" height="54" rx="6" fill="#e2e8f0" stroke="#111111" stroke-width="1.4"/>
-                        <rect x="270" y="48" width="40" height="20" rx="2" fill="#1e293b"/>
-                        <line x1="268" y1="74" x2="312" y2="74" stroke="#0055a4" stroke-width="2.4"/>
+                        <rect x="266" y="36" width="48" height="54" rx="6" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <rect x="270" y="48" width="40" height="20" rx="2" fill="var(--dim-glass-fill, #1e293b)"/>
+                        <line x1="268" y1="74" x2="312" y2="74" stroke="var(--accent-primary, #0055a4)" stroke-width="2.4"/>
                         ${this._dimH(18, 252, 119, "L1 = 21 600 mm · Vmax 90 km/h")}
 
-                        <line x1="340" y1="10" x2="340" y2="200" stroke="#cbd5e1" stroke-width="1" stroke-dasharray="4 3"/>
+                        <line x1="340" y1="10" x2="340" y2="200" stroke="var(--dim-border, #cbd5e1)" stroke-width="1" stroke-dasharray="4 3"/>
 
                         <!-- VARIANTE B: ALTA VELOCIDAD / METRO LIGERO AL-450 -->
-                        <text x="356" y="16" fill="#0f172a" font-size="9.5" font-family="sans-serif" font-weight="700">VARIANTE B · SERIE AL-450 (PERFIL AERODINÁMICO)</text>
-                        <polyline points="486,38 498,27 482,22" fill="none" stroke="#111111" stroke-width="1.2"/>
-                        <line x1="474" y1="22" x2="492" y2="22" stroke="#111111" stroke-width="1.6"/>
-                        <polygon points="354,84 360,72 384,48 412,38 594,38 594,88 358,88" fill="#f1f5f9" stroke="#111111" stroke-width="1.4"/>
-                        <polygon points="368,66 388,48 416,48 416,68" fill="#0f172a"/>
-                        <rect x="418" y="48" width="172" height="18" rx="2" fill="#1e293b"/>
+                        <text x="356" y="16" fill="var(--dim-ink, #0f172a)" font-size="9.5" font-weight="700">VARIANTE B · SERIE AL-450 (PERFIL AERODINÁMICO)</text>
+                        <polyline points="486,38 498,27 482,22" fill="none" stroke="var(--dim-ink, #111111)" stroke-width="1.2"/>
+                        <line x1="474" y1="22" x2="492" y2="22" stroke="var(--dim-ink, #111111)" stroke-width="1.6"/>
+                        <polygon points="354,84 360,72 384,48 412,38 594,38 594,88 358,88" fill="var(--dim-body-fill, #f1f5f9)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <polygon points="368,66 388,48 416,48 416,68" fill="var(--dim-glass-fill, #0f172a)"/>
+                        <rect x="418" y="48" width="172" height="18" rx="2" fill="var(--dim-glass-fill, #1e293b)"/>
                         <polyline points="358,76 394,72 592,72" fill="none" stroke="#e11d48" stroke-width="2.4"/>
-                        <rect x="484" y="39" width="8" height="48" fill="#475569" stroke="#111111" stroke-width="0.9"/>
-                        <circle cx="404" cy="95" r="5.5" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
-                        <circle cx="488" cy="95" r="5.5" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
-                        <circle cx="564" cy="95" r="5.5" fill="#94a3b8" stroke="#111111" stroke-width="1.1"/>
-                        <line x1="350" y1="103" x2="668" y2="103" stroke="#111111" stroke-width="1.4"/>
+                        <rect x="484" y="39" width="8" height="48" fill="var(--dim-muted, #475569)" stroke="var(--dim-ink, #111111)" stroke-width="0.9"/>
+                        <circle cx="404" cy="95" r="5.5" fill="var(--dim-wheel-fill, #94a3b8)" stroke="var(--dim-ink, #111111)" stroke-width="1.1"/>
+                        <circle cx="488" cy="95" r="5.5" fill="var(--dim-wheel-fill, #94a3b8)" stroke="var(--dim-ink, #111111)" stroke-width="1.1"/>
+                        <circle cx="564" cy="95" r="5.5" fill="var(--dim-wheel-fill, #94a3b8)" stroke="var(--dim-ink, #111111)" stroke-width="1.1"/>
+                        <line x1="350" y1="103" x2="668" y2="103" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
                         <!-- Perfil frontal AL-450 -->
-                        <polygon points="614,88 608,64 618,42 628,38 644,38 654,42 664,64 658,88" fill="#f1f5f9" stroke="#111111" stroke-width="1.4"/>
-                        <polygon points="618,48 654,48 658,64 636,68 614,64" fill="#0f172a"/>
+                        <polygon points="614,88 608,64 618,42 628,38 644,38 654,42 664,64 658,88" fill="var(--dim-body-fill, #f1f5f9)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <polygon points="618,48 654,48 658,64 636,68 614,64" fill="var(--dim-glass-fill, #0f172a)"/>
                         ${this._dimH(354, 594, 119, "L2 = 24 800 mm · θn 24° · Vmax 130 km/h")}
 
                         <!-- Tabla comparativa inferior -->
-                        <rect x="16" y="136" width="308" height="68" rx="3" fill="#f8fafc" stroke="#cbd5e1"/>
-                        <text x="26" y="152" fill="#111111" font-size="8.2" font-family="monospace" font-weight="700">M-900 · METRO PESADO METÁLICO</text>
-                        <text x="26" y="168" fill="#475569" font-size="8" font-family="sans-serif">• Caja metálica cepillada + banda continua rasante</text>
-                        <text x="26" y="182" fill="#475569" font-size="8" font-family="sans-serif">• 4 puertas (Dw = 1400 mm) · CBTC GoA4 · 1480 pax</text>
-                        <text x="26" y="196" fill="#475569" font-size="8" font-family="sans-serif">• Alimentación 1500 V CC · Piso alto Hf = 1120 mm</text>
+                        <rect x="16" y="136" width="308" height="68" rx="4" fill="var(--dim-panel, #f8fafc)" stroke="var(--dim-border, #cbd5e1)"/>
+                        <text class="svg-mono" x="26" y="152" fill="var(--dim-ink, #111111)" font-size="8.2" font-weight="700">M-900 · METRO PESADO METÁLICO</text>
+                        <text x="26" y="168" fill="var(--dim-muted, #475569)" font-size="8">• Caja metálica cepillada + banda continua rasante</text>
+                        <text x="26" y="182" fill="var(--dim-muted, #475569)" font-size="8">• 4 puertas (Dw = 1400 mm) · CBTC GoA4 · 1480 pax</text>
+                        <text x="26" y="196" fill="var(--dim-muted, #475569)" font-size="8">• Alimentación 1500 V CC · Piso alto Hf = 1120 mm</text>
 
-                        <rect x="356" y="136" width="308" height="68" rx="3" fill="#f8fafc" stroke="#cbd5e1"/>
-                        <text x="366" y="152" fill="#111111" font-size="8.2" font-family="monospace" font-weight="700">AL-450 · ALTA VELOCIDAD / METRO LIGERO</text>
-                        <text x="366" y="168" fill="#475569" font-size="8" font-family="sans-serif">• Morro parabólico Cx = 0.28 + carenado de bogies</text>
-                        <text x="366" y="182" fill="#475569" font-size="8" font-family="sans-serif">• Articulación Jacobs + pantógrafo monobrazo</text>
-                        <text x="366" y="196" fill="#475569" font-size="8" font-family="sans-serif">• Bitensión 25 kV / 1500 V · Expreso Aeropuerto</text>
+                        <rect x="356" y="136" width="308" height="68" rx="4" fill="var(--dim-panel, #f8fafc)" stroke="var(--dim-border, #cbd5e1)"/>
+                        <text class="svg-mono" x="366" y="152" fill="var(--dim-ink, #111111)" font-size="8.2" font-weight="700">AL-450 · ALTA VELOCIDAD / METRO LIGERO</text>
+                        <text x="366" y="168" fill="var(--dim-muted, #475569)" font-size="8">• Morro parabólico Cx = 0.28 + carenado de bogies</text>
+                        <text x="366" y="182" fill="var(--dim-muted, #475569)" font-size="8">• Articulación Jacobs + pantógrafo monobrazo</text>
+                        <text x="366" y="196" fill="var(--dim-muted, #475569)" font-size="8">• Bitensión 25 kV / 1500 V · Expreso Aeropuerto</text>
+                    </svg>
+                </div>
+            `;
+        },
+
+        renderBrtPrototypesComparisonSvg(accentColor = "#10B981") {
+            const brtColor = escapeHtml(accentColor || "#10B981");
+            return `
+                <div class="dim-drawing-sheet">
+                    <div class="dim-sheet-header">
+                        <strong>MAT-BRT-01 / 02 · PROTOTIPOS DE SISTEMA BRT (AUTOBUSES ARTICULADOS ELÉCTRICOS)</strong>
+                        <span class="dim-sheet-meta">BRT-18E vs BRT-27E</span>
+                    </div>
+                    <svg viewBox="0 0 680 228" width="100%" aria-label="Prototipos de autobuses articulados y biarticulados BRT" style="display:block; background:var(--dim-bg, #ffffff);">
+                        <!-- PROTOTIPO A: BRT-18E ARTICULADO ELÉCTRICO (RAMALES) -->
+                        <text x="16" y="16" fill="var(--dim-ink, #0f172a)" font-size="9.5" font-weight="700">PROTOTIPO A · BRT-18E ARTICULADO ELÉCTRICO (18.5 m · RAMALES)</text>
+                        <!-- Carenado superior de baterías LFP + HVAC + pantógrafo rápido -->
+                        <rect x="44" y="29" width="76" height="7" rx="2.5" fill="var(--dim-muted, #64748b)" opacity="0.65"/>
+                        <rect x="150" y="29" width="66" height="7" rx="2.5" fill="var(--dim-muted, #64748b)" opacity="0.65"/>
+                        <polyline points="200,29 208,21 196,17" fill="none" stroke="var(--dim-ink, #111111)" stroke-width="1.2"/>
+                        <line x1="190" y1="17" x2="205" y2="17" stroke="var(--dim-ink, #111111)" stroke-width="1.6"/>
+                        <!-- Módulo delantero + fuelle central + módulo trasero -->
+                        <path d="M 18 82 L 24 44 Q 27 36 37 36 L 138 36 L 138 86 L 20 86 Z" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <rect x="138" y="38" width="12" height="47" fill="#334155" stroke="var(--dim-ink, #111111)" stroke-width="1"/>
+                        ${[44, 52, 60, 68, 76].map(y => `<line x1="139" y1="${y}" x2="149" y2="${y}" stroke="#94a3b8" stroke-width="0.7"/>`).join("")}
+                        <rect x="150" y="36" width="98" height="50" rx="3.5" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <!-- Banda acristalada rasante + letrero LED + franja de librea BRT -->
+                        <polygon points="22,68 27,43 44,43 44,68" fill="var(--dim-glass-fill, #0f172a)"/>
+                        <rect x="46" y="45" width="90" height="21" rx="1.5" fill="var(--dim-glass-fill, #1e293b)"/>
+                        <rect x="152" y="45" width="92" height="21" rx="1.5" fill="var(--dim-glass-fill, #1e293b)"/>
+                        <rect x="27" y="38" width="16" height="4" rx="1" fill="#FACC15"/>
+                        <line x1="20" y1="73" x2="246" y2="73" stroke="${brtColor}" stroke-width="2.8"/>
+                        <!-- 3 Puertas dobles piso bajo -->
+                        ${[58, 102, 184].map(dx => `
+                            <rect x="${dx}" y="46" width="20" height="39" fill="none" stroke="var(--dim-muted, #475569)" stroke-width="1"/>
+                            <line x1="${dx + 10}" y1="46" x2="${dx + 10}" y2="85" stroke="var(--dim-ink, #111111)" stroke-width="0.8"/>
+                        `).join("")}
+                        <!-- Ejes y llantas (3 ejes) -->
+                        ${[50, 120, 214].map(cx => `
+                            <circle cx="${cx}" cy="88" r="7.2" fill="var(--dim-wheel-fill, #475569)" stroke="var(--dim-ink, #111111)" stroke-width="1.2"/>
+                            <circle cx="${cx}" cy="88" r="3.1" fill="var(--dim-bg, #ffffff)"/>
+                        `).join("")}
+                        <line x1="12" y1="97" x2="322" y2="97" stroke="var(--dim-ink, #111111)" stroke-width="1.3"/>
+                        <!-- Vista frontal BRT-18E -->
+                        <rect x="266" y="36" width="46" height="54" rx="7" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <rect x="272" y="40" width="34" height="5" rx="1.2" fill="#0F172A"/>
+                        <text class="svg-mono" x="289" y="44" fill="#FACC15" font-size="4.4" font-weight="700" text-anchor="middle">S1 · RAMAL</text>
+                        <rect x="271" y="47" width="36" height="22" rx="2.5" fill="var(--dim-glass-fill, #0f172a)"/>
+                        <line x1="268" y1="74" x2="310" y2="74" stroke="${brtColor}" stroke-width="2.8"/>
+                        <circle cx="275" cy="82" r="2.1" fill="#FEF9C3" stroke="var(--dim-ink, #111111)" stroke-width="0.6"/>
+                        <circle cx="303" cy="82" r="2.1" fill="#FEF9C3" stroke="var(--dim-ink, #111111)" stroke-width="0.6"/>
+                        ${this._dimH(18, 248, 114, "L1 = 18 500 mm · Rmin 12 m · 165 pax")}
+
+                        <line x1="338" y1="10" x2="338" y2="212" stroke="var(--dim-border, #cbd5e1)" stroke-width="1" stroke-dasharray="4 3"/>
+
+                        <!-- PROTOTIPO B: BRT-27E BIARTICULADO TRONCAL (3 MÓDULOS + 2 FUELLES) -->
+                        <text x="352" y="16" fill="var(--dim-ink, #0f172a)" font-size="9.5" font-weight="700">PROTOTIPO B · BRT-27E BIARTICULADO TRONCAL (27.0 m)</text>
+                        <rect x="372" y="29" width="54" height="6.5" rx="2.2" fill="var(--dim-muted, #64748b)" opacity="0.65"/>
+                        <rect x="448" y="29" width="52" height="6.5" rx="2.2" fill="var(--dim-muted, #64748b)" opacity="0.65"/>
+                        <rect x="522" y="29" width="60" height="6.5" rx="2.2" fill="var(--dim-muted, #64748b)" opacity="0.65"/>
+                        <!-- Módulo 1 (Cabina aerodinámica tram-bus Cx 0.34) -->
+                        <path d="M 350 82 L 357 42 Q 361 36 371 36 L 434 36 L 434 86 L 352 86 Z" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <!-- Fuelle 1 -->
+                        <rect x="434" y="38" width="10" height="47" fill="#334155" stroke="var(--dim-ink, #111111)" stroke-width="1"/>
+                        <!-- Módulo 2 central -->
+                        <rect x="444" y="36" width="64" height="50" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <!-- Fuelle 2 -->
+                        <rect x="508" y="38" width="10" height="47" fill="#334155" stroke="var(--dim-ink, #111111)" stroke-width="1"/>
+                        <!-- Módulo 3 trasero -->
+                        <rect x="518" y="36" width="76" height="50" rx="3" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <!-- Acristalamiento continuo y franja de corredor troncal -->
+                        <polygon points="354,67 360,43 374,43 374,67" fill="var(--dim-glass-fill, #0f172a)"/>
+                        <rect x="376" y="45" width="56" height="20" rx="1.5" fill="var(--dim-glass-fill, #1e293b)"/>
+                        <rect x="446" y="45" width="60" height="20" rx="1.5" fill="var(--dim-glass-fill, #1e293b)"/>
+                        <rect x="520" y="45" width="70" height="20" rx="1.5" fill="var(--dim-glass-fill, #1e293b)"/>
+                        <line x1="352" y1="73" x2="592" y2="73" stroke="${brtColor}" stroke-width="2.8"/>
+                        <!-- 5 Puertas rápidas nivel andén 920mm / piso bajo -->
+                        ${[392, 456, 484, 534, 566].map(dx => `
+                            <rect x="${dx}" y="46" width="14" height="39" fill="none" stroke="var(--dim-muted, #475569)" stroke-width="0.9"/>
+                            <line x1="${dx + 7}" y1="46" x2="${dx + 7}" y2="85" stroke="var(--dim-ink, #111111)" stroke-width="0.7"/>
+                        `).join("")}
+                        <!-- 4 Ejes con cubiertas aerodinámicas -->
+                        ${[376, 420, 488, 562].map(cx => `
+                            <circle cx="${cx}" cy="88" r="6.8" fill="var(--dim-wheel-fill, #475569)" stroke="var(--dim-ink, #111111)" stroke-width="1.2"/>
+                            <circle cx="${cx}" cy="88" r="2.8" fill="var(--dim-bg, #ffffff)"/>
+                        `).join("")}
+                        <line x1="346" y1="97" x2="668" y2="97" stroke="var(--dim-ink, #111111)" stroke-width="1.3"/>
+                        <!-- Vista frontal BRT-27E Tram-Bus -->
+                        <path d="M 616 89 L 610 56 Q 613 38 625 36 L 649 36 Q 661 38 664 56 L 658 89 Z" fill="var(--dim-body-fill, #e2e8f0)" stroke="var(--dim-ink, #111111)" stroke-width="1.4"/>
+                        <rect x="620" y="40" width="34" height="4.8" rx="1.2" fill="#0F172A"/>
+                        <text class="svg-mono" x="637" y="44" fill="#FACC15" font-size="4.4" font-weight="700" text-anchor="middle">BRT · 27E</text>
+                        <polygon points="617,47 657,47 660,67 614,67" fill="var(--dim-glass-fill, #0f172a)"/>
+                        <line x1="614" y1="74" x2="660" y2="74" stroke="${brtColor}" stroke-width="2.8"/>
+                        <line x1="617" y1="81" x2="626" y2="81" stroke="#FEF9C3" stroke-width="2.4" stroke-linecap="round"/>
+                        <line x1="648" y1="81" x2="657" y2="81" stroke="#FEF9C3" stroke-width="2.4" stroke-linecap="round"/>
+                        ${this._dimH(350, 594, 114, "L2 = 27 000 mm · 260 pax · 0 Emisiones")}
+
+                        <!-- Cuadros técnicos inferiores -->
+                        <rect x="16" y="132" width="308" height="84" rx="5" fill="var(--dim-panel, #f8fafc)" stroke="var(--dim-border, #cbd5e1)"/>
+                        <text class="svg-mono" x="26" y="148" fill="var(--dim-ink, #111111)" font-size="8.2" font-weight="700">BRT-18E · ARTICULADO DE RAMALES Y ALIMENTACIÓN</text>
+                        <text x="26" y="164" fill="var(--dim-muted, #475569)" font-size="8">• Eje trasero direccional · Radio de giro mínimo R = 12.0 m</text>
+                        <text x="26" y="178" fill="var(--dim-muted, #475569)" font-size="8">• Ideal para ramales Norte/Oriente/Sur desde Terminal Ramal</text>
+                        <text x="26" y="192" fill="var(--dim-muted, #475569)" font-size="8">• Baterías LFP 420 kWh + carga pantógrafo 450 kW (6 min)</text>
+                        <text x="26" y="206" fill="var(--dim-muted, #475569)" font-size="8">• Frenado regenerativo ADAS adaptado a lluvia EdoMex</text>
+
+                        <rect x="352" y="132" width="312" height="84" rx="5" fill="var(--dim-panel, #f8fafc)" stroke="var(--dim-border, #cbd5e1)"/>
+                        <text class="svg-mono" x="362" y="148" fill="var(--dim-ink, #111111)" font-size="8.2" font-weight="700">BRT-27E · BIARTICULADO TRONCAL DE ALTA CAPACIDAD</text>
+                        <text x="362" y="164" fill="var(--dim-muted, #475569)" font-size="8">• Diseño tipo Tranvía sobre llantas · 2 fuelles herméticos</text>
+                        <text x="362" y="178" fill="var(--dim-muted, #475569)" font-size="8">• Doble puerta por costado + nivelación neumática ±40 mm</text>
+                        <text x="362" y="192" fill="var(--dim-muted, #475569)" font-size="8">• Control electrónico ESP/ABS articulado + clima en vivo</text>
+                        <text x="362" y="206" fill="var(--dim-muted, #475569)" font-size="8">• Autonomía 320 km · Telemetría V2X con semáforos PCCO</text>
                     </svg>
                 </div>
             `;
@@ -6773,6 +6978,17 @@
                     </div>
                     <div class="tb-panel-body">
                         ${BlueprintRenderer.renderRedesignedTrainsComparisonSvg()}
+                    </div>
+                </article>
+
+                <article class="tb-panel tb-full">
+                    <div class="tb-panel-head">
+                        <span class="tb-panel-code">PANEL 01B</span>
+                        <h3 class="tb-panel-title">Prototipos BRT · Autobuses Articulados y Biarticulados Eléctricos</h3>
+                        <span class="tabular" style="font-size:10px; color:var(--text-muted);">BRT-18E / BRT-27E</span>
+                    </div>
+                    <div class="tb-panel-body">
+                        ${BlueprintRenderer.renderBrtPrototypesComparisonSvg("#10B981")}
                     </div>
                 </article>
 
@@ -7056,6 +7272,17 @@
                     : `<span class="line-badge-sm" style="background:#0284C7; color:#fff;">CLIMA</span>`;
                 const ageText = RealtimeAlertEngine.formatAgeText(a);
                 const phaseText = RealtimeAlertEngine.getPhaseLabel(a);
+                const remainingSec = RealtimeAlertEngine.getRemainingSec(a);
+                let countdownHtml = "";
+                let ttlBarHtml = "";
+                if (remainingSec !== null && a.ttlSec > 0) {
+                    const remStr = remainingSec >= 60
+                        ? `${Math.floor(remainingSec / 60)}m ${remainingSec % 60}s`
+                        : `${remainingSec}s`;
+                    const elapsedPct = Math.min(100, Math.max(4, Math.round(((a.ttlSec - remainingSec) / a.ttlSec) * 100)));
+                    countdownHtml = `<span class="alert-countdown-pill" title="Resolución automática programada">⏱ ${remStr}</span>`;
+                    ttlBarHtml = `<div class="alert-ttl-bar"><div class="alert-ttl-fill" style="width:${elapsedPct}%"></div></div>`;
+                }
                 const stationAttr = a.station_id ? `data-focus-station-id="${a.station_id}"` : "";
                 const clickableCls = a.station_id ? "clickable" : "";
                 html += `
@@ -7071,9 +7298,10 @@
                         </div>
                         <p class="alert-card-desc">${escapeHtml(a.description)}</p>
                         <div class="alert-card-foot tabular">
-                            <span>${escapeHtml(a.category_label)} · Vel: ${Math.round((a.speed_factor ?? 1) * 100)}% <em class="alert-phase-pill">${escapeHtml(phaseText)}</em></span>
+                            <span>${escapeHtml(a.category_label)} · Vel: ${Math.round((a.speed_factor ?? 1) * 100)}% <em class="alert-phase-pill">${escapeHtml(phaseText)}</em>${countdownHtml}</span>
                             <span>${escapeHtml(a.created_at || "")}${ageText ? " · " + escapeHtml(ageText) : ""}</span>
                         </div>
+                        ${ttlBarHtml}
                     </article>
                 `;
             }
@@ -7583,7 +7811,7 @@
                             <strong>${tr.currentSpeedKmh} km/h · PK ${chainageKm} km</strong>
                         </div>
                         <div class="spec-item">
-                            <span>Clima EdoMex y Frenado</span>
+                            <span>Clima Cd. Ámbaro y Frenado</span>
                             <strong>${WeatherEngine.current?.condition_label || "Nominal"} · Vel ${Math.round((tr.weatherFactor ?? 1) * 100)}% · Freno ${Math.round((tr.brakingMultiplier ?? 1) * 100)}%</strong>
                         </div>
                         <div class="spec-item">
@@ -7597,12 +7825,16 @@
                     </div>
 
                     <div class="spec-item tabular">
-                        <span>Geometría del Tramo Actual</span>
-                        <strong>Radio R = ${currStop?.curve_radius_m || 1800} m · Sobreelevación = ${currStop?.superelevation_deg || 0}° · Tangente = ${currStop?.tangent_length_m || 450} m</strong>
+                        <span>${tr.networkType === 'bus_articulado' ? 'Configuración de Prototipo BRT' : 'Geometría del Tramo Actual'}</span>
+                        <strong>${tr.networkType === 'bus_articulado'
+                            ? 'BRT-27E Biarticulado (Troncal) / BRT-18E (Ramales) · Rmin 12 m · Carga rápida pantógrafo'
+                            : `Radio R = ${currStop?.curve_radius_m || 1800} m · Sobreelevación = ${currStop?.superelevation_deg || 0}° · Tangente = ${currStop?.tangent_length_m || 450} m`}</strong>
                     </div>
 
                     <div class="blueprint-box" style="margin-top:8px;">
-                        ${BlueprintRenderer.renderRedesignedTrainsComparisonSvg()}
+                        ${tr.networkType === 'bus_articulado'
+                            ? BlueprintRenderer.renderBrtPrototypesComparisonSvg(tr.color)
+                            : BlueprintRenderer.renderRedesignedTrainsComparisonSvg()}
                     </div>
                 </div>
             `;
@@ -8334,11 +8566,9 @@
                 });
             });
 
-            // Tema visual Oscuro / Claro
+            // Tema visual Oscuro / Claro persistente con transición suave y sincronización geográfica
             document.getElementById("btnThemeToggle")?.addEventListener("click", () => {
-                const html = document.documentElement;
-                const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
-                html.setAttribute("data-theme", next);
+                ThemeManager.toggle();
             });
 
             // Filtro por Tipología de Red (Todos / Metro / Red de Autobuses Articulados)
@@ -8591,6 +8821,12 @@
                     } else {
                         await ApiClient.post(`/api/alerts/${alertId}/toggle/`, {});
                         await refreshNetworkDataAndRender();
+                        const reloaded = NetworkStore.alerts.find(a => String(a.id) === String(alertId));
+                        if (reloaded && reloaded.is_active) {
+                            reloaded.createdAtMs = Date.now();
+                            reloaded.ttlSec = RealtimeAlertEngine.getDefaultTtlSeconds(reloaded);
+                            ControlCenterUI.renderAlertsPanel();
+                        }
                         RealtimeAlertEngine.recomputeLineSpeedFactors();
                         RealtimeAlertEngine.renderMapBeacons();
                     }
@@ -10346,13 +10582,39 @@
             crowding: "Saturación de Andén / Despacho en Vacío"
         },
 
+        getDefaultTtlSeconds(alert) {
+            if (!alert || alert.category === "weather") return null;
+            const explicit = Number(alert.auto_resolve_seconds);
+            if (Number.isFinite(explicit) && explicit > 0) return explicit;
+            const sev = String(alert.severity || "warning").toLowerCase();
+            if (sev === "critical") return 90;
+            if (sev === "info") return 45;
+            return 65;
+        },
+
+        ensureAllAlertsHaveTtl(staggerInitial = false) {
+            const nowMs = Date.now();
+            let activeNonWeatherIdx = 0;
+            for (const a of (NetworkStore.alerts || [])) {
+                if (!a.originalSeverity) a.originalSeverity = a.severity;
+                if (!a.createdAtMs) a.createdAtMs = nowMs;
+                if (a.is_active && a.category !== "weather" && !(Number.isFinite(Number(a.ttlSec)) && Number(a.ttlSec) > 0)) {
+                    const baseTtl = this.getDefaultTtlSeconds(a) || 65;
+                    a.ttlSec = staggerInitial ? (baseTtl + activeNonWeatherIdx * 10) : baseTtl;
+                    activeNonWeatherIdx++;
+                }
+            }
+        },
+
+        getRemainingSec(alert) {
+            if (!alert || !alert.is_active || !alert.ttlSec || !alert.createdAtMs) return null;
+            return Math.max(0, Math.ceil(alert.ttlSec - (Date.now() - alert.createdAtMs) / 1000));
+        },
+
         start() {
             const mx = NetworkStore.getMexicoNowParts();
             NetworkStore.operationalTimeSec = mx.totalSec;
-            for (const a of NetworkStore.alerts) {
-                if (!a.createdAtMs) a.createdAtMs = Date.now();
-                if (!a.originalSeverity) a.originalSeverity = a.severity;
-            }
+            this.ensureAllAlertsHaveTtl(true);
             this.recomputeLineSpeedFactors();
             this.scheduleNextRandomEvent();
             if (this.lifecycleTimer) clearInterval(this.lifecycleTimer);
@@ -10556,6 +10818,7 @@
         },
 
         tickLifecycle() {
+            this.ensureAllAlertsHaveTtl(false);
             let changed = false;
             const nowMs = Date.now();
             for (const a of NetworkStore.alerts) {
@@ -10564,12 +10827,17 @@
                     if (elapsedSec >= a.ttlSec) {
                         a.is_active = false;
                         a.severity = "resolved";
+                        a.resolvedAtMs = nowMs;
                         changed = true;
                         ControlCenterUI.appendTickerEvent(
                             a.line_code || "PCCO",
                             "#30D158",
-                            `✓ Incidencia superada: ${a.title}`
+                            `✓ Resuelta automáticamente: ${a.title}`
                         );
+                        showToast(`✓ Incidencia resuelta automáticamente: ${a.title}`);
+                        if (/^\d+$/.test(String(a.id))) {
+                            ApiClient.post(`/api/alerts/${encodeURIComponent(a.id)}/toggle/`, { force_resolve: true }).catch(() => {});
+                        }
                     }
                 }
             }
@@ -10714,8 +10982,88 @@
             .replace(/"/g, "&quot;");
     }
 
+    const ThemeManager = {
+        STORAGE_KEY: "simma_theme_v1",
+
+        getCurrentTheme() {
+            const attr = document.documentElement.getAttribute("data-theme");
+            return attr === "dark" ? "dark" : "light";
+        },
+
+        syncToggleButton(theme) {
+            const btn = document.getElementById("btnThemeToggle");
+            const iconEl = document.getElementById("themeToggleIcon");
+            const labelEl = document.getElementById("themeToggleLabel");
+            const metaTheme = document.getElementById("metaThemeColor");
+            const isDark = theme === "dark";
+            if (btn) {
+                btn.setAttribute("aria-pressed", String(isDark));
+                btn.title = isDark ? "Modo Oscuro activo (clic para cambiar a Claro)" : "Modo Claro activo (clic para cambiar a Oscuro)";
+            }
+            if (labelEl) {
+                labelEl.textContent = isDark ? "Oscuro" : "Claro";
+            }
+            if (iconEl) {
+                iconEl.innerHTML = isDark
+                    ? `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>`
+                    : `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
+            }
+            if (metaTheme) {
+                metaTheme.setAttribute("content", isDark ? "#0B0D12" : "#F2F2F7");
+            }
+        },
+
+        applyTheme(theme, { persist = true, animate = true } = {}) {
+            const nextTheme = theme === "dark" ? "dark" : "light";
+            const html = document.documentElement;
+            if (animate) {
+                html.classList.add("theme-transitioning");
+                clearTimeout(this._transitionTimer);
+                this._transitionTimer = setTimeout(() => {
+                    html.classList.remove("theme-transitioning");
+                }, 260);
+            }
+            html.setAttribute("data-theme", nextTheme);
+            if (persist) {
+                try {
+                    localStorage.setItem(this.STORAGE_KEY, nextTheme);
+                } catch (e) {}
+            }
+            this.syncToggleButton(nextTheme);
+            if (typeof GeoMapEngine !== "undefined" && typeof GeoMapEngine.syncThemeTiles === "function") {
+                GeoMapEngine.syncThemeTiles(nextTheme);
+            }
+            if (NetworkStore.viewMode === "techboard" && typeof TechBoardController !== "undefined") {
+                TechBoardController.render();
+            }
+        },
+
+        toggle() {
+            const next = this.getCurrentTheme() === "dark" ? "light" : "dark";
+            this.applyTheme(next, { persist: true, animate: true });
+        },
+
+        init() {
+            this.syncToggleButton(this.getCurrentTheme());
+            if (window.matchMedia) {
+                const mq = window.matchMedia("(prefers-color-scheme: dark)");
+                const onSystemChange = (e) => {
+                    try {
+                        if (!localStorage.getItem(this.STORAGE_KEY)) {
+                            this.applyTheme(e.matches ? "dark" : "light", { persist: false, animate: true });
+                        }
+                    } catch (err) {}
+                };
+                if (typeof mq.addEventListener === "function") {
+                    mq.addEventListener("change", onSystemChange);
+                }
+            }
+        }
+    };
+
     async function bootstrap() {
         try {
+            ThemeManager.init();
             updateClockUI();
             setInterval(updateClockUI, 250);
             await NetworkStore.fetchAll();

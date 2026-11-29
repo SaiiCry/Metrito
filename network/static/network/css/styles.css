@@ -6,63 +6,114 @@
 
 :root,
 [data-theme="dark"] {
-    --bg-canvas: #0c1017;
-    --bg-surface: #131924;
-    --bg-elevated: #1a2232;
-    --bg-subtle: #212b3d;
-    --bg-glass: rgba(19, 25, 36, 0.92);
+    color-scheme: dark;
+    --bg-canvas: #0B0D12;
+    --bg-surface: #1C1C1E;
+    --bg-elevated: #2C2C2E;
+    --bg-subtle: #3A3A3C;
+    --bg-glass: rgba(28, 28, 30, 0.78);
+    --bg-glass-heavy: rgba(22, 22, 24, 0.88);
 
-    --border-hairline: rgba(255, 255, 255, 0.08);
-    --border-strong: rgba(255, 255, 255, 0.16);
+    --border-hairline: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.18);
+    --glass-specular: rgba(255, 255, 255, 0.14);
 
-    --text-primary: #f1f5f9;
-    --text-secondary: #94a3b8;
-    --text-muted: #64748b;
+    --text-primary: #F2F2F7;
+    --text-secondary: #AEAEB2;
+    --text-muted: #8E8E93;
 
-    --accent-primary: #0a84ff;
-    --accent-hover: #0070e0;
-    --status-ok: #30d158;
-    --status-warn: #ff9f0a;
-    --status-crit: #ff453a;
-    --status-info: #64d2ff;
+    --accent-primary: #0A84FF;
+    --accent-hover: #409CFF;
+    --status-ok: #30D158;
+    --status-warn: #FF9F0A;
+    --status-crit: #FF453A;
+    --status-info: #64D2FF;
 
-    --grid-stroke: rgba(148, 163, 184, 0.05);
-    --station-fill: #ffffff;
-    --station-stroke: #0f172a;
+    --grid-stroke: rgba(148, 163, 184, 0.06);
+    --station-fill: #FFFFFF;
+    --station-stroke: #0F172A;
+    --water-fill: #132A43;
+    --water-stroke: #1E446B;
 
-    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    --font-mono: "SF Mono", ui-monospace, "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+    --shadow-elevated: 0 8px 28px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.36);
+    --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.58);
 
-    --radius-sm: 6px;
-    --radius-md: 10px;
-    --radius-lg: 14px;
+    --board-bg: #12151C;
+    --board-text: #F2F2F7;
+    --board-divider: rgba(255, 255, 255, 0.08);
+    --blueprint-bg: #0D1626;
+    --blueprint-border: rgba(100, 210, 255, 0.28);
+    --blueprint-text: #E0F2FE;
+    --blueprint-accent: #64D2FF;
+
+    --dim-bg: #161A23;
+    --dim-panel: #1E2430;
+    --dim-ink: #F2F2F7;
+    --dim-muted: #98A2B3;
+    --dim-border: rgba(255, 255, 255, 0.14);
+    --dim-body-fill: #2B3344;
+    --dim-glass-fill: #0B1220;
+    --dim-wheel-fill: #475569;
+
+    --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Helvetica Neue", system-ui, sans-serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+
+    --radius-sm: 8px;
+    --radius-md: 11px;
+    --radius-lg: 15px;
     --ease-out-quart: cubic-bezier(0.165, 0.84, 0.44, 1);
 }
 
 [data-theme="light"] {
-    --bg-canvas: #F8F9FA;
+    color-scheme: light;
+    --bg-canvas: #F2F2F7;
     --bg-surface: #FFFFFF;
-    --bg-elevated: #F1F3F5;
-    --bg-subtle: #E9ECEF;
-    --bg-glass: rgba(255, 255, 255, 0.95);
+    --bg-elevated: #F5F5F7;
+    --bg-subtle: #E5E5EA;
+    --bg-glass: rgba(255, 255, 255, 0.78);
+    --bg-glass-heavy: rgba(255, 255, 255, 0.90);
 
-    --border-hairline: rgba(30, 41, 59, 0.08);
-    --border-strong: rgba(30, 41, 59, 0.16);
+    --border-hairline: rgba(60, 60, 67, 0.10);
+    --border-strong: rgba(60, 60, 67, 0.19);
+    --glass-specular: rgba(255, 255, 255, 0.72);
 
-    --text-primary: #0F172A;
-    --text-secondary: #475569;
-    --text-muted: #64748B;
+    --text-primary: #1C1C1E;
+    --text-secondary: #48484A;
+    --text-muted: #8E8E93;
 
-    --accent-primary: #0055A4;
-    --accent-hover: #003F7D;
-    --status-ok: #2E7D32;
-    --status-warn: #C87D16;
-    --status-crit: #C0392B;
-    --status-info: #0098D4;
+    --accent-primary: #007AFF;
+    --accent-hover: #0062CC;
+    --status-ok: #34C759;
+    --status-warn: #FF9500;
+    --status-crit: #FF3B30;
+    --status-info: #32ADE6;
 
-    --grid-stroke: rgba(148, 163, 184, 0.05);
+    --grid-stroke: rgba(60, 60, 67, 0.055);
     --station-fill: #FFFFFF;
     --station-stroke: #182026;
+    --water-fill: #DCEEFA;
+    --water-stroke: #BAE6FD;
+
+    --shadow-elevated: 0 6px 22px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.06);
+    --shadow-popover: 0 12px 32px rgba(15, 23, 42, 0.16);
+
+    --board-bg: #F8F9FC;
+    --board-text: #1C1C1E;
+    --board-divider: rgba(60, 60, 67, 0.10);
+    --blueprint-bg: #F4F7FB;
+    --blueprint-border: rgba(0, 122, 255, 0.22);
+    --blueprint-text: #1C1C1E;
+    --blueprint-accent: #007AFF;
+
+    --dim-bg: #FFFFFF;
+    --dim-panel: #F5F5F7;
+    --dim-ink: #1C1C1E;
+    --dim-muted: #636366;
+    --dim-border: #D1D1D6;
+    --dim-body-fill: #E5E5EA;
+    --dim-glass-fill: #1C1C1E;
+    --dim-wheel-fill: #8E8E93;
 }
 
 *, *::before, *::after {
@@ -79,9 +130,41 @@ html, body {
     color: var(--text-primary);
     font-family: var(--font-sans);
     font-size: 13px;
-    line-height: 1.45;
+    line-height: 1.44;
+    letter-spacing: -0.011em;
+    font-optical-sizing: auto;
+    text-rendering: optimizeLegibility;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+}
+
+h1, h2, h3,
+.brand-acronym,
+.brand-name,
+.inspector-title,
+.inspector-inline-name-input,
+.techboard-title-group h2,
+.modal-header h3 {
+    font-family: var(--font-display);
+    letter-spacing: -0.022em;
+    line-height: 1.18;
+}
+
+svg text {
+    font-family: var(--font-sans);
+    font-optical-sizing: auto;
+}
+
+svg text.svg-mono {
+    font-family: var(--font-mono);
+}
+
+html.theme-transitioning,
+html.theme-transitioning *,
+html.theme-transitioning *::before,
+html.theme-transitioning *::after {
+    transition: background-color 220ms ease, color 220ms ease, border-color 220ms ease, fill 220ms ease, stroke 220ms ease !important;
 }
 
 .tabular {
@@ -95,6 +178,7 @@ html, body {
 
 button, input, select, textarea {
     font: inherit;
+    letter-spacing: inherit;
     color: inherit;
 }
 
@@ -120,8 +204,11 @@ textarea:focus-visible,
    ========================================================================== */
 .topbar {
     height: 58px;
-    background-color: var(--bg-surface);
+    background-color: var(--bg-glass-heavy);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
     border-bottom: 1px solid var(--border-hairline);
+    box-shadow: inset 0 -1px 0 var(--glass-specular);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -731,11 +818,12 @@ textarea:focus-visible,
     align-items: center;
     gap: 5px;
     background-color: var(--bg-glass);
-    backdrop-filter: blur(10px);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
     padding: 5px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+    box-shadow: var(--shadow-elevated);
 }
 
 .map-tool-btn {
@@ -750,7 +838,11 @@ textarea:focus-visible,
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background-color 120ms ease;
+    transition: background-color 120ms ease, transform 90ms ease;
+}
+
+.map-tool-btn:active {
+    transform: scale(0.96);
 }
 
 .map-tool-btn:hover {
@@ -767,11 +859,13 @@ textarea:focus-visible,
     top: 56px;
     left: 12px;
     z-index: 25;
-    background-color: var(--bg-glass);
-    backdrop-filter: blur(10px);
+    background-color: var(--bg-glass-heavy);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
     padding: 7px 12px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-elevated);
     display: flex;
     align-items: center;
     gap: 10px;
@@ -785,7 +879,8 @@ textarea:focus-visible,
     right: 12px;
     z-index: 26;
     background-color: rgba(10, 132, 255, 0.16);
-    backdrop-filter: blur(10px);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
     border: 1px solid var(--accent-primary);
     border-radius: var(--radius-md);
     padding: 8px 14px;
@@ -822,9 +917,11 @@ textarea:focus-visible,
     bottom: 34px;
     left: 12px;
     z-index: 24;
-    background-color: var(--bg-glass);
-    backdrop-filter: blur(10px);
+    background-color: var(--bg-glass-heavy);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
     border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-elevated);
     border-radius: var(--radius-md);
     width: 470px;
     max-width: calc(100% - 24px);
@@ -1587,11 +1684,11 @@ textarea:focus-visible,
 
 /* Tabla de próximos trenes en estación */
 .arrivals-board {
-    background-color: #090d14;
+    background-color: var(--board-bg);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-sm);
     padding: 8px 10px;
-    color: #f8fafc;
+    color: var(--board-text);
 }
 
 .arrival-row {
@@ -1599,7 +1696,7 @@ textarea:focus-visible,
     align-items: center;
     justify-content: space-between;
     padding: 5px 0;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-bottom: 1px solid var(--board-divider);
     font-size: 11.5px;
 }
 
@@ -1623,29 +1720,35 @@ textarea:focus-visible,
 }
 
 .service-tag.premium {
+    background-color: rgba(245, 158, 11, 0.16);
+    color: #d97706;
+    border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+[data-theme="dark"] .service-tag.premium {
     background-color: rgba(250, 204, 21, 0.2);
     color: #facc15;
-    border: 1px solid rgba(250, 204, 21, 0.45);
+    border-color: rgba(250, 204, 21, 0.45);
 }
 
 .service-tag.ordinario {
-    background-color: rgba(148, 163, 184, 0.16);
-    color: #cbd5e1;
+    background-color: var(--bg-subtle);
+    color: var(--text-secondary);
 }
 
 .arrival-eta {
     font-family: var(--font-mono);
     font-weight: 700;
-    color: #30d158;
+    color: var(--status-ok);
 }
 
 /* Plano Técnico de Ingeniería Civil y Arquitectura (Blueprint SVG) */
 .blueprint-box {
-    background-color: #0b1528;
-    border: 1px solid rgba(56, 189, 248, 0.3);
+    background-color: var(--blueprint-bg);
+    border: 1px solid var(--blueprint-border);
     border-radius: var(--radius-sm);
     padding: 9px;
-    color: #e0f2fe;
+    color: var(--blueprint-text);
 }
 
 .blueprint-title-row {
@@ -1654,7 +1757,7 @@ textarea:focus-visible,
     justify-content: space-between;
     font-size: 10px;
     font-family: var(--font-mono);
-    color: #7dd3fc;
+    color: var(--blueprint-accent);
     margin-bottom: 6px;
 }
 
@@ -2145,8 +2248,8 @@ body.tool-active-add_correspondence #metroSchematicSvg {
 
 /* Estilo para masas de agua y zonas estilo Seoul Metro (Río Han) */
 .city-zone-water polygon {
-    fill: #DCEEFA !important;
-    stroke: #BAE6FD !important;
+    fill: var(--water-fill) !important;
+    stroke: var(--water-stroke) !important;
     stroke-width: 2.2px !important;
     stroke-dasharray: none !important;
 }
@@ -2176,21 +2279,23 @@ body.tool-active-add_correspondence #metroSchematicSvg {
     margin-left: 3px;
 }
 
-/* Menú Contextual (Click Derecho) en el Mapa */
+/* Menú Contextual (Click Derecho) en el Mapa - Cristal translúcido estilo iOS/macOS */
 .metro-context-menu {
     position: fixed;
     z-index: 9999;
     min-width: 220px;
     max-width: 290px;
-    background: #ffffff;
-    border: 1px solid #cbd5e1;
-    border-radius: 8px;
-    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.18), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
-    padding: 5px 0;
+    background: var(--bg-glass-heavy);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-popover);
+    padding: 5px;
     font-size: 12px;
-    color: #1e293b;
+    color: var(--text-primary);
     user-select: none;
-    animation: contextMenuFadeIn 0.12s ease-out;
+    animation: contextMenuFadeIn 0.14s var(--ease-out-quart);
 }
 
 @keyframes contextMenuFadeIn {
@@ -2199,13 +2304,13 @@ body.tool-active-add_correspondence #metroSchematicSvg {
 }
 
 .context-menu-header {
-    padding: 7px 12px 6px;
+    padding: 6px 10px 6px;
     font-size: 10.5px;
     font-weight: 700;
-    letter-spacing: 0.05em;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
-    color: #64748b;
-    border-bottom: 1px solid #e2e8f0;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border-hairline);
     margin-bottom: 3px;
     white-space: nowrap;
     overflow: hidden;
@@ -2217,35 +2322,40 @@ body.tool-active-add_correspondence #metroSchematicSvg {
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 7px 12px;
+    padding: 6px 10px;
     background: none;
     border: none;
+    border-radius: 7px;
     text-align: left;
     font-size: 12px;
     font-weight: 500;
-    color: #1e293b;
+    color: var(--text-primary);
     cursor: pointer;
-    transition: background-color 0.1s ease, color 0.1s ease;
+    transition: background-color 110ms ease, color 110ms ease, transform 80ms ease;
 }
 
 .ctx-item:hover {
-    background-color: #f1f5f9;
-    color: #0f172a;
+    background-color: var(--bg-subtle);
+    color: var(--text-primary);
+}
+
+.ctx-item:active {
+    transform: scale(0.985);
 }
 
 .ctx-item.danger {
-    color: #dc2626;
+    color: var(--status-crit);
 }
 
 .ctx-item.danger:hover {
-    background-color: #fef2f2;
-    color: #b91c1c;
+    background-color: rgba(255, 59, 48, 0.12);
+    color: var(--status-crit);
 }
 
 .ctx-divider {
     height: 1px;
-    background-color: #e2e8f0;
-    margin: 4px 0;
+    background-color: var(--border-hairline);
+    margin: 4px 6px;
 }
 
 .ctx-line-badge {
@@ -2253,7 +2363,7 @@ body.tool-active-add_correspondence #metroSchematicSvg {
     align-items: center;
     justify-content: center;
     padding: 1px 5px;
-    border-radius: 3px;
+    border-radius: 4px;
     font-size: 10px;
     font-weight: 700;
     color: #ffffff;
@@ -2264,6 +2374,12 @@ body.tool-active-add_correspondence #metroSchematicSvg {
     *, *::before, *::after {
         animation-duration: 0.01ms !important;
         transition-duration: 0.01ms !important;
+    }
+    html.theme-transitioning,
+    html.theme-transitioning *,
+    html.theme-transitioning *::before,
+    html.theme-transitioning *::after {
+        transition: none !important;
     }
 }
 
@@ -2638,8 +2754,8 @@ body.tool-active-add_corridor #schematicViewport {
     font-size: 10.5px;
     font-weight: 700;
     padding: 5px 9px;
-    border-radius: 4px;
-    background: #111111;
+    border-radius: 6px;
+    background: var(--accent-primary);
     color: #ffffff;
     letter-spacing: 0.04em;
     flex-shrink: 0;
@@ -2691,10 +2807,10 @@ body.tool-active-add_corridor #schematicViewport {
     font-family: var(--font-mono);
     font-size: 10px;
     font-weight: 700;
-    background: #111111;
+    background: var(--accent-primary);
     color: #ffffff;
     padding: 2px 7px;
-    border-radius: 3px;
+    border-radius: 5px;
 }
 
 .tb-panel-title {
@@ -2720,7 +2836,7 @@ body.tool-active-add_corridor #schematicViewport {
     background: var(--bg-elevated);
     color: var(--text-secondary);
     padding: 4px 9px;
-    border-radius: 4px;
+    border-radius: 6px;
     font-family: var(--font-mono);
     font-size: 10.5px;
     font-weight: 600;
@@ -2728,16 +2844,32 @@ body.tool-active-add_corridor #schematicViewport {
 }
 
 .dim-arch-btn.active {
-    background: #111111;
+    background: var(--accent-primary);
     color: #ffffff;
-    border-color: #111111;
+    border-color: var(--accent-primary);
 }
 
 .dim-drawing-sheet {
-    background: #ffffff;
-    border: 1px solid #cbd5e1;
-    border-radius: 6px;
+    background: var(--dim-bg);
+    border: 1px solid var(--dim-border);
+    border-radius: 8px;
     padding: 8px;
+}
+
+.dim-sheet-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 2px 4px 6px;
+    border-bottom: 1px solid var(--dim-border);
+    margin-bottom: 6px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--dim-ink);
+}
+
+.dim-sheet-meta {
+    color: var(--dim-muted);
 }
 
 .dim-var-table {
@@ -2746,20 +2878,20 @@ body.tool-active-add_corridor #schematicViewport {
     margin-top: 8px;
     font-family: var(--font-mono);
     font-size: 10.5px;
-    color: #111111;
-    background: #fafafa;
-    border: 1px solid #d4d4d8;
+    color: var(--dim-ink);
+    background: var(--dim-panel);
+    border: 1px solid var(--dim-border);
 }
 
 .dim-var-table th,
 .dim-var-table td {
     padding: 4px 8px;
-    border: 1px solid #e4e4e7;
+    border: 1px solid var(--dim-border);
     text-align: left;
 }
 
 .dim-var-table th {
-    background: #f4f4f5;
+    background: var(--bg-subtle);
     font-weight: 700;
 }
 
@@ -3200,6 +3332,126 @@ body.tool-active-add_corridor #schematicViewport {
         transform: scale(2.1);
         opacity: 0;
     }
+}
+
+/* ==========================================================================
+   Botón de Tema Claro/Oscuro estilo iPhone / macOS, Marcador BRT Geo y Accesibilidad
+   ========================================================================== */
+.theme-toggle-btn {
+    height: 38px;
+    padding: 0 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+    background-color: var(--bg-elevated);
+    color: var(--text-primary);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 140ms var(--ease-out-quart), border-color 140ms ease, transform 90ms ease;
+}
+
+.theme-toggle-btn:hover {
+    background-color: var(--bg-subtle);
+    border-color: var(--border-strong);
+}
+
+.theme-toggle-btn:active {
+    transform: scale(0.96);
+}
+
+.theme-toggle-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent-primary);
+}
+
+.seg-btn:active,
+.topbar-weather-pill:active,
+.btn-primary:active,
+.btn-secondary:active {
+    transform: scale(0.97);
+}
+
+.geo-brt-marker-wrap {
+    background: transparent;
+    border: none;
+}
+
+.geo-brt-pill {
+    width: 24px;
+    height: 13px;
+    border-radius: 4px;
+    border: 1.8px solid #ffffff;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-sans);
+    font-size: 7.5px;
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.02em;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    .topbar,
+    .map-floating-toolbar,
+    .png-overlay-controls,
+    .map-legend,
+    .metro-context-menu {
+        backdrop-filter: none !important;
+        -webkit-backdrop-filter: none !important;
+        background-color: var(--bg-surface) !important;
+    }
+}
+
+@media (prefers-contrast: more) {
+    [data-theme="light"] {
+        --border-hairline: rgba(15, 23, 42, 0.24);
+        --border-strong: rgba(15, 23, 42, 0.42);
+        --text-secondary: #1C1C1E;
+    }
+    [data-theme="dark"] {
+        --border-hairline: rgba(255, 255, 255, 0.24);
+        --border-strong: rgba(255, 255, 255, 0.42);
+        --text-secondary: #E5E5EA;
+    }
+}
+
+.alert-countdown-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(255, 159, 10, 0.14);
+    color: var(--status-warn);
+    border: 1px solid rgba(255, 159, 10, 0.3);
+    margin-left: 4px;
+}
+
+.alert-ttl-bar {
+    width: 100%;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    overflow: hidden;
+    margin-top: 6px;
+}
+
+.alert-ttl-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--accent-primary), var(--status-ok));
+    border-radius: 999px;
+    transition: width 350ms linear;
 }
 
 

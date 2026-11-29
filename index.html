@@ -4,7 +4,24 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" id="metaThemeColor" content="#F2F2F7">
     <title>SIMMA · Sistema Integrado de Metro y Movilidad · Ciudad de Ámbaro</title>
+    <script>
+        (function () {
+            try {
+                var saved = localStorage.getItem("simma_theme_v1");
+                var sysDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+                var theme = (saved === "dark" || saved === "light") ? saved : (sysDark ? "dark" : "light");
+                document.documentElement.setAttribute("data-theme", theme);
+                var meta = document.getElementById("metaThemeColor");
+                if (meta) meta.setAttribute("content", theme === "dark" ? "#0B0D12" : "#F2F2F7");
+            } catch (e) {}
+        })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:ital,opsz,wght@0,14..32,400..800;1,14..32,400..700&family=JetBrains+Mono:wght@400;500;600;700&display=swap">
     <!-- Leaflet CSS para la vista geográfica alternativa -->
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
     <link rel="stylesheet" href="static/network/css/styles.css">
@@ -96,8 +113,11 @@
                     </div>
                 </div>
             </div>
-            <button type="button" class="icon-btn" id="btnThemeToggle" title="Cambiar tema visual (Oscuro PCCO / Claro Editorial)" aria-label="Cambiar tema visual">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+            <button type="button" class="theme-toggle-btn" id="btnThemeToggle" aria-pressed="false" title="Cambiar entre Modo Claro y Modo Oscuro" aria-label="Cambiar tema visual">
+                <span class="theme-toggle-icon" id="themeToggleIcon" aria-hidden="true">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                </span>
+                <span class="theme-toggle-label" id="themeToggleLabel">Claro</span>
             </button>
         </div>
     </header>

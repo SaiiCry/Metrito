@@ -338,4 +338,75 @@ class TestStationUpdateEndpoint:
         assert data["ok"] is True
         assert data["alert"]["category"] != "weather"
         assert data["alert"]["line_code"] in {"1", "2"}
+        assert isinstance(data["alert"]["auto_resolve_seconds"], int)
+
+    def test_alert_force_resolve_and_auto_expire_on_network_fetch(self, api_client, minimal_network):
+        """
+        Verifica que force_resolve resuelva idempotente una alerta y que GET /api/network/
+        resuelva automáticamente alertas operativas vencidas manteniendo alertas climáticas activas.
+        """
+        from datetime import timedelta
+        from django.utils import timezone
+        from network.models import OperationalAlert
+
+        line_1 = minimal_network["line_1"]
+        op_alert = OperationalAlert.objects.create(
+            title="Falla señalización vencida",
+            description="Debe auto-resolverse al expirar.",
+            severity="warning",
+            category="signaling",
+            line=line_1,
+            speed_factor=0.7,
+            delay_seconds=45,
+            is_active=True,
+        )
+        # 1. force_resolve es idempotente
+        r1 = api_client.post(
+            f"/api/alerts/{op_alert.id}/toggle/",
+            data=json.dumps({"force_resolve": True}),
+            content_type="application/json",
+        )
+        assert r1.status_code == 200
+        assert r1.json()["is_active"] is False
+
+        r2 = api_client.post(
+            f"/api/alerts/{op_alert.id}/toggle/",
+            data=json.dumps({"force_resolve": True}),
+            content_type="application/json",
+        )
+        assert r2.status_code == 200
+        assert r2.json()["is_active"] is False
+
+        # 2. Alerta operativa antigua se auto-resuelve en /api/network/, clima NO
+        expired_alert = OperationalAlert.objects.create(
+            title="Retraso antiguo Línea 1",
+            description="Debe cerrarse automáticamente tras exceder TTL.",
+            severity="warning",
+            category="signaling",
+            line=line_1,
+            speed_factor=0.75,
+            delay_seconds=30,
+            is_active=True,
+        )
+        weather_alert = OperationalAlert.objects.create(
+            title="Lluvia persistente EdoMex",
+            description="Permanece activa mientras dure la condición climática.",
+            severity="warning",
+            category="weather",
+            line=line_1,
+            speed_factor=0.72,
+            delay_seconds=25,
+            is_active=True,
+        )
+        old_dt = timezone.now() - timedelta(minutes=5)
+        OperationalAlert.objects.filter(id__in=[expired_alert.id, weather_alert.id]).update(created_at=old_dt)
+
+        net_resp = api_client.get("/api/network/")
+        assert net_resp.status_code == 200
+
+        expired_alert.refresh_from_db()
+        weather_alert.refresh_from_db()
+        assert expired_alert.is_active is False
+        assert expired_alert.severity == "resolved"
+        assert weather_alert.is_active is True
 

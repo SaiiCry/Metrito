@@ -1349,4 +1349,104 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.ok(blockedRes.error.includes("10"));
         assert.equal(countLineInfraTransitions(ln1), 10);
     });
+
+    it("Trenes y BRT se detienen en estaciones, invierten marcha en ambas terminales a 60 FPS y nunca quedan bloqueados o amontonados", async () => {
+        const fs = await import("node:fs");
+        const vm = await import("node:vm");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const netData = JSON.parse(fs.readFileSync(new URL("../data/network.json", import.meta.url), "utf8"));
+
+        let domCb = null;
+        const errorsLogged = [];
+        const stubClassList = { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false };
+        const makeStubEl = () => ({
+            style: {}, dataset: {}, value: "", innerHTML: "", textContent: "", checked: false,
+            options: [], children: [], classList: stubClassList,
+            addEventListener: () => {}, removeEventListener: () => {},
+            appendChild: () => {}, prepend: () => {}, replaceChildren: () => {}, remove: () => {},
+            setAttribute: () => {}, getAttribute: () => null, removeAttribute: () => {},
+            querySelector: () => null, querySelectorAll: () => [],
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }),
+            closest: () => null
+        });
+        const hooks = {};
+        const ctx = {
+            console: { ...console, error: (...args) => errorsLogged.push(args.join(" ")), warn: () => {}, info: () => {}, log: () => {} },
+            Math, Number, String, Array, Object, Map, Set, JSON, Date, Intl, Error, RegExp, performance,
+            __SIMMA_TEST_HOOKS__: hooks,
+            setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+            requestAnimationFrame: () => 0,
+            encodeURIComponent, decodeURIComponent,
+            localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            fetch: async () => ({ ok: true, json: async () => JSON.parse(JSON.stringify(netData)) }),
+            document: {
+                documentElement: { getAttribute: () => "light", setAttribute: () => {}, classList: stubClassList },
+                body: { classList: stubClassList, appendChild: () => {} },
+                createElement: makeStubEl, createElementNS: makeStubEl,
+                addEventListener: (ev, fn) => { if (ev === "DOMContentLoaded") domCb = fn; },
+                getElementById: makeStubEl, querySelector: makeStubEl, querySelectorAll: () => []
+            },
+            window: {
+                location: { hostname: "saiicry.github.io", protocol: "https:", href: "https://saiicry.github.io/Metrito/" },
+                matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+                addEventListener: () => {}
+            }
+        };
+        ctx.globalThis = ctx;
+        vm.runInNewContext(appCode, ctx);
+        await domCb();
+        assert.equal(errorsLogged.length, 0);
+
+        const { TrainSimulationEngine, NetworkStore } = hooks;
+        const r1 = TrainSimulationEngine.routesByLine.get("1")[0];
+        const ln1 = NetworkStore.linesByCode.get("1");
+
+        // 1. Probar llegada e inversión exacta a 60 FPS en terminal final (L) y terminal inicial (0)
+        const termEndTrain = TrainSimulationEngine.createUnitOnRoute(r1, {
+            id: "TEST-TERM-END", line: ln1, branchName: "main", dir: 1, distancePx: r1.totalLengthPx - 12.0
+        });
+        const termStartTrain = TrainSimulationEngine.createUnitOnRoute(r1, {
+            id: "TEST-TERM-START", line: ln1, branchName: "main", dir: -1, distancePx: 12.0
+        });
+        const savedTrains = [...TrainSimulationEngine.trains];
+        TrainSimulationEngine.trains = [termEndTrain, termStartTrain];
+        let now = 1000;
+        TrainSimulationEngine.lastFrameTime = now;
+        for (let i = 0; i < 900; i++) {
+            now += 16.67; // 60 FPS exacto (15 s)
+            TrainSimulationEngine.step(now);
+        }
+        assert.equal(termEndTrain.direction, -1, "Tren llegando a terminal final debe invertir a -1");
+        assert.equal(termStartTrain.direction, 1, "Tren llegando a terminal inicial debe invertir a +1");
+        assert.ok(termEndTrain.distancePx < r1.totalLengthPx - 2.0, "Tren en terminal final debe alejarse de regreso");
+        assert.ok(termStartTrain.distancePx > 2.0, "Tren en terminal inicial debe alejarse de regreso");
+
+        // 2. Restaurar flota completa y simular 250 s para verificar parada en estaciones, inversión y cero bloqueos
+        TrainSimulationEngine.trains = savedTrains;
+        const initDir = new Map(savedTrains.map(t => [t.id, t.direction]));
+        const dwelled = new Set();
+        const reversed = new Set();
+        const prevDist = new Map(savedTrains.map(t => [t.id, t.distancePx]));
+        const stallFrames = new Map(savedTrains.map(t => [t.id, 0]));
+
+        TrainSimulationEngine.lastFrameTime = now;
+        for (let f = 0; f < 5000; f++) {
+            now += f < 600 ? 16.67 : 50; // 10s a 60 FPS + 220s a 20 FPS
+            TrainSimulationEngine.step(now);
+            for (const tr of TrainSimulationEngine.trains) {
+                if (tr.dwellRemainingSec > 0) dwelled.add(tr.id);
+                if (tr.direction !== initDir.get(tr.id)) reversed.add(tr.id);
+                const rt = TrainSimulationEngine.routesByKey.get(tr.routeKey);
+                const L = rt ? rt.totalLengthPx : 1000;
+                let dd = Math.abs(tr.distancePx - prevDist.get(tr.id));
+                if (rt?.isCircular && dd > L * 0.5) dd = L - dd;
+                prevDist.set(tr.id, tr.distancePx);
+                stallFrames.set(tr.id, (dd < 1e-4 && tr.dwellRemainingSec <= 0) ? (stallFrames.get(tr.id) + 1) : 0);
+            }
+        }
+        assert.equal(dwelled.size, savedTrains.length, "Todas las unidades deben detenerse en estaciones");
+        assert.ok(reversed.size >= 40, `Se esperaban múltiples inversiones en terminal, obtuvo ${reversed.size}`);
+        const stuck = [...stallFrames.entries()].filter(([, cnt]) => cnt > 20);
+        assert.equal(stuck.length, 0, `Unidades bloqueadas sin moverse: ${stuck.map(x => x[0]).join(", ")}`);
+    });
 });

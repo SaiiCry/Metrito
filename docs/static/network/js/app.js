@@ -5375,6 +5375,7 @@
                 isCircular: route.isCircular,
                 dwellRemainingSec: 0,
                 headwayHeldAtStop: false,
+                lastArrivedStopIdx: -1,
                 speedPxSec: cruiseKmh * this.PX_PER_KMH_SEC * 0.85,
                 status: status || (isReinforcement ? "Refuerzo en vía" : (isPremium ? "Servicio Expreso Premium" : "En tránsito")),
                 occupancyPct: occupancyPct ?? Math.min(98, Math.max(18, line.current_occupancy_pct || 60)),
@@ -5628,6 +5629,9 @@
 
                     const oldLen = tr.routeLengthPx || route.totalLengthPx || 1;
                     const ratio = oldLen > 0 ? Math.max(0, Math.min(1, (tr.distancePx || 0) / oldLen)) : 0;
+                    if (tr.routeKey !== route.key || Math.abs(oldLen - route.totalLengthPx) > 1.0) {
+                        tr.lastArrivedStopIdx = -1;
+                    }
                     tr.routeKey = route.key;
                     tr.distancePx = this.wrapDistance(route, ratio * route.totalLengthPx);
                     tr.color = line.color;
@@ -5774,9 +5778,20 @@
             const stops = route.stops;
             const stopDists = route.stopDistances;
             const n = stops.length;
+            if (n < 2) return null;
             const dir = train.direction >= 0 ? 1 : -1;
             const dNow = this.wrapDistance(route, train.distancePx);
             const requirePremium = Boolean(train.isPremium && route.hasPremiumStops);
+            const lastArrIdx = Number.isInteger(train.lastArrivedStopIdx) ? train.lastArrivedStopIdx : -1;
+
+            if (!route.isCircular) {
+                if (dir === 1 && dNow >= L - 0.08 && lastArrIdx !== n - 1) {
+                    return { stopIdx: n - 1, stop: stops[n - 1], stopDist: stopDists[n - 1], distToStopPx: Math.max(0, stopDists[n - 1] - dNow) };
+                }
+                if (dir === -1 && dNow <= 0.08 && lastArrIdx !== 0) {
+                    return { stopIdx: 0, stop: stops[0], stopDist: stopDists[0], distToStopPx: Math.max(0, dNow - stopDists[0]) };
+                }
+            }
 
             let best = null;
             for (let idx = 0; idx < n; idx++) {
@@ -5787,13 +5802,20 @@
                 const sDist = stopDists[idx];
                 let deltaD;
                 if (route.isCircular) {
-                    deltaD = dir === 1
+                    const rawDelta = dir === 1
                         ? ((sDist - dNow + L) % L)
                         : ((dNow - sDist + L) % L);
-                    if (deltaD <= this.MIN_AHEAD_DIST_PX || deltaD >= L - this.MIN_AHEAD_DIST_PX) continue;
+                    if (idx === lastArrIdx && (rawDelta <= 1.5 || rawDelta >= L - 1.5)) continue;
+                    if (rawDelta >= L - 0.05) {
+                        deltaD = 0;
+                    } else {
+                        deltaD = rawDelta;
+                    }
                 } else {
                     deltaD = (sDist - dNow) * dir;
-                    if (deltaD <= this.MIN_AHEAD_DIST_PX) continue;
+                    if (deltaD < -0.05) continue;
+                    if (idx === lastArrIdx && deltaD <= 1.5) continue;
+                    if (deltaD < 0) deltaD = 0;
                 }
 
                 if (!best || deltaD < best.distToStopPx) {
@@ -5801,12 +5823,12 @@
                 }
             }
 
-            if (!best && n >= 2) {
+            if (!best) {
                 const fallbackIdx = route.isCircular ? (dir === 1 ? 1 : n - 1) : (dir === 1 ? n - 1 : 0);
                 const fallbackDist = stopDists[fallbackIdx];
                 const deltaD = route.isCircular
-                    ? Math.max(1.0, dir === 1 ? ((fallbackDist - dNow + L) % L) : ((dNow - fallbackDist + L) % L))
-                    : Math.max(1.0, Math.abs(fallbackDist - dNow));
+                    ? Math.max(0, dir === 1 ? ((fallbackDist - dNow + L) % L) : ((dNow - fallbackDist + L) % L))
+                    : Math.max(0, (fallbackDist - dNow) * dir);
                 best = { stopIdx: fallbackIdx, stop: stops[fallbackIdx], stopDist: fallbackDist, distToStopPx: deltaD };
             }
             return best;
@@ -5891,7 +5913,15 @@
                 const L = route.totalLengthPx;
                 const dir = list[0].direction >= 0 ? 1 : -1;
 
-                list.sort((a, b) => (a.distancePx - b.distancePx) * dir);
+                list.sort((a, b) => {
+                    const diff = (a.distancePx - b.distancePx) * dir;
+                    if (Math.abs(diff) >= 0.5) return diff;
+                    const dwDiff = (b.dwellRemainingSec || 0) - (a.dwellRemainingSec || 0);
+                    if (Math.abs(dwDiff) >= 0.01) return dwDiff;
+                    return String(a.id).localeCompare(String(b.id));
+                });
+
+                const groupEntries = [];
                 for (let i = 0; i < count; i++) {
                     const tr = list[i];
                     let ahead = null;
@@ -5902,9 +5932,22 @@
                     } else if (route.isCircular) {
                         ahead = list[0];
                         gap = ((ahead.distancePx - tr.distancePx) * dir + L) % L;
-                        if (gap === 0 && count > 1) gap = 0;
                     }
-                    gapMap.set(tr.id, { gapAheadPx: Math.max(0, gap), aheadTrain: ahead, groupSize: count });
+                    const entry = { gapAheadPx: Math.max(0, gap), aheadTrain: ahead, groupSize: count };
+                    gapMap.set(tr.id, entry);
+                    groupEntries.push({ tr, entry });
+                }
+
+                // Romper eventual interbloqueo mutuo si todas las unidades en anillo quedaron pegadas
+                if (route.isCircular && groupEntries.length >= 2 && groupEntries.every(x => x.entry.gapAheadPx <= 36)) {
+                    let leader = groupEntries[0];
+                    for (const item of groupEntries) {
+                        if ((item.tr.dwellRemainingSec || 0) < (leader.tr.dwellRemainingSec || 0)) {
+                            leader = item;
+                        }
+                    }
+                    leader.entry.gapAheadPx = Infinity;
+                    leader.entry.aheadTrain = null;
                 }
             }
             return gapMap;
@@ -5979,8 +6022,8 @@
                 let vBrakePx = Infinity;
                 if (Number.isFinite(distToStopPx)) {
                     vBrakePx = Math.sqrt(Math.max(0, 2.0 * decelPx * distToStopPx));
-                    if (distToStopPx < 4.5 && vBrakePx < 0.45) {
-                        vBrakePx = 0.45;
+                    if (distToStopPx < 6.0 && vBrakePx < 0.65) {
+                        vBrakePx = 0.65;
                     }
                 }
 
@@ -6009,8 +6052,9 @@
                 train.speedPxSec = nextV;
 
                 const stepDist = nextV * dt;
-                if (nextStopTarget && stepDist >= distToStopPx && distToStopPx < Infinity) {
+                if (nextStopTarget && distToStopPx < Infinity && (distToStopPx <= 0.08 || stepDist >= distToStopPx)) {
                     train.distancePx = this.wrapDistance(route, nextStopTarget.stopDist);
+                    train.lastArrivedStopIdx = nextStopTarget.stopIdx;
                     train.speedPxSec = 0;
                     train.currentSpeedKmh = 0;
                     train.headwayHeldAtStop = false;
@@ -6044,6 +6088,19 @@
                 }
 
                 train.distancePx = this.wrapDistance(route, train.distancePx + train.direction * stepDist);
+                if (Number.isInteger(train.lastArrivedStopIdx) && train.lastArrivedStopIdx >= 0) {
+                    const lastDist = route.stopDistances[train.lastArrivedStopIdx];
+                    if (lastDist != null) {
+                        const awayPx = route.isCircular
+                            ? Math.min(Math.abs(train.distancePx - lastDist), route.totalLengthPx - Math.abs(train.distancePx - lastDist))
+                            : Math.abs(train.distancePx - lastDist);
+                        if (awayPx > 2.0) {
+                            train.lastArrivedStopIdx = -1;
+                        }
+                    } else {
+                        train.lastArrivedStopIdx = -1;
+                    }
+                }
                 train.currentSpeedKmh = Math.round(nextV / this.PX_PER_KMH_SEC);
 
                 const isApproachingStop = vBrakePx <= vCruisePx * 0.92 && Number.isFinite(distToStopPx);

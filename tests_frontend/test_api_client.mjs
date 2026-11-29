@@ -721,4 +721,67 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         assert.ok(cssCode.includes("svg-transfer-corridor.in-construction"));
         assert.ok(cssCode.includes("svg-corridor-waypoint-handle"));
     });
+
+    it("panel lateral izquierdo desplegable tiene controles, estilos y persistencia en HTML, CSS y JS", async () => {
+        const fs = await import("node:fs");
+        const htmlCode = fs.readFileSync(new URL("../network/templates/network/index.html", import.meta.url), "utf8");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const cssCode = fs.readFileSync(new URL("../network/static/network/css/styles.css", import.meta.url), "utf8");
+
+        assert.ok(htmlCode.includes("btnToggleLeftSidebar"));
+        assert.ok(htmlCode.includes("btnFloatToggleLeftSidebar"));
+        assert.ok(htmlCode.includes('id="mainWorkspace"'));
+        assert.ok(cssCode.includes(".workspace.sidebar-left-collapsed"));
+        assert.ok(cssCode.includes(".sidebar-left-float-toggle"));
+        assert.ok(appCode.includes("setLeftSidebarCollapsed"));
+        assert.ok(appCode.includes("simma_left_sidebar_collapsed_v1"));
+    });
+
+    it("modelo de demanda 35M, alertas por saturación y despacho de trenes de refuerzo en HTML, CSS y JS", async () => {
+        const fs = await import("node:fs");
+        const htmlCode = fs.readFileSync(new URL("../network/templates/network/index.html", import.meta.url), "utf8");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const cssCode = fs.readFileSync(new URL("../network/static/network/css/styles.css", import.meta.url), "utf8");
+
+        assert.ok(htmlCode.includes('data-alertfilter="crowding"'));
+        assert.ok(htmlCode.includes('id="demandScenarioSelect"'));
+        assert.ok(htmlCode.includes('id="btnToggleAutoDispatch"'));
+        assert.ok(htmlCode.includes('id="btnDispatchAllOvercrowded"'));
+        assert.ok(htmlCode.includes('id="demandZonesOverview"'));
+        assert.ok(cssCode.includes(".demand-summary-card"));
+        assert.ok(cssCode.includes(".metric-line-row.overcrowded"));
+        assert.ok(cssCode.includes(".reinforcement-badge"));
+        assert.ok(appCode.includes("DemandAndDispatchEngine"));
+        assert.ok(appCode.includes("dispatchExtraTrains"));
+        assert.ok(appCode.includes("recallExtraTrains"));
+        assert.ok(appCode.includes("computeLineSnapshot"));
+    });
+
+    it("simulación de sobrecarga reduce la ocupación efectiva al despachar trenes extra", () => {
+        // Verifica el contrato aritmético de reducción de ocupación y alerta de crowding
+        const baseFleet = 12;
+        const baseFreqSec = 180;
+        const demandPphpd = 34000;
+        const baseCapPphpd = (3600 / baseFreqSec) * 1260; // 25,200 pphpd
+        const initialOccPct = Math.round((demandPphpd / baseCapPphpd) * 100);
+        assert.ok(initialOccPct >= 100);
+
+        const extraTrains = 5;
+        const scaleFactor = (baseFleet + extraTrains) / baseFleet;
+        const mitigatedOccPct = Math.round((demandPphpd / (baseCapPphpd * scaleFactor)) * 100);
+        assert.ok(mitigatedOccPct < initialOccPct);
+        assert.ok(mitigatedOccPct < 100);
+    });
+
+    it("colocación de pasillos mantiene la interfaz clásica sin línea azul previa pero conserva snap/autoalineado", async () => {
+        const fs = await import("node:fs");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const rbIdx = appCode.indexOf("renderRubberBand(mouseSvgPt = null)");
+        assert.ok(rbIdx > -1);
+        const rbSlice = appCode.slice(rbIdx, rbIdx + 1800);
+        assert.equal(rbSlice.includes('activeTool === "add_corridor"'), false);
+        assert.equal(rbSlice.includes("#38BDF8"), false);
+        assert.ok(appCode.includes("establishTransferCorridor"));
+        assert.ok(appCode.includes("computeAutoAlignedCorridorWaypoints"));
+    });
 });

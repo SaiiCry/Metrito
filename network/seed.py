@@ -14,6 +14,7 @@ from django.conf import settings
 from django.db import transaction
 
 from .models import CityOutline, LineStation, OperationalAlert, Station, TransitLine, UserNetworkEditLayer
+from .ridership import calibrate_network_ridership
 
 
 RUTA_CARTOGRAFIA_DIR = Path(settings.BASE_DIR) / "cartografia"
@@ -442,6 +443,10 @@ def seed_database(force_reset: bool = False) -> Dict[str, Any]:
                 acum_km += float(trs[seq_idx]["longitud_km"])
 
     LineStation.objects.bulk_create(lista_linestations_bulk)
+
+    # Calibrar afluencias y ocupaciones realistas para Ciudad de Ámbaro (35M hab.)
+    calibrated_lines = list(TransitLine.objects.prefetch_related("line_stations__station").all())
+    calibrate_network_ridership(calibrated_lines, persist=True)
 
     # 4. Alertas operativas iniciales coherentes con red_metro.json
     OperationalAlert.objects.bulk_create(

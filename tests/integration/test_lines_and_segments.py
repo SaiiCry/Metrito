@@ -767,3 +767,85 @@ class TestLineSegmentsAndWaypointsEndpoints:
             content_type="application/json",
         )
         assert resp_bad.status_code == 400
+
+    def test_dispatch_reinforcement_and_auto_demand_endpoints(self, api_client, minimal_network):
+        """Verifica despacho de trenes de refuerzo y evaluación automática de sobrecarga 35M."""
+        from network.models import OperationalAlert
+
+        line_1 = minimal_network["line_1"]
+        st_1 = minimal_network["st_alfa"]
+
+        # Alerta previa de exceso de pasajeros que deberá resolverse al despachar
+        prior_alert = OperationalAlert.objects.create(
+            title="Línea 1: Exceso de pasajeros (112%)",
+            description="Andén saturado",
+            severity="critical",
+            category="crowding",
+            line=line_1,
+            station=st_1,
+            speed_factor=0.78,
+            delay_seconds=35,
+            is_active=True,
+        )
+
+        # 1. Despacho manual válido de +3 trenes de refuerzo
+        resp = api_client.post(
+            f"/api/lines/{line_1.code}/dispatch/",
+            data=json.dumps({"extra_trains": 3, "resolve_crowding": True}),
+            content_type="application/json",
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["extra_trains"] == 3
+        assert body["effective_frequency_seconds"] < line_1.frequency_seconds
+        assert body["resolved_alerts_count"] == 1
+        prior_alert.refresh_from_db()
+        assert prior_alert.is_active is False
+
+        # 2. Línea suspendida debe devolver 400 al intentar despachar
+        line_1.status = "suspended"
+        line_1.save(update_fields=["status"])
+        resp_susp = api_client.post(
+            f"/api/lines/{line_1.code}/dispatch/",
+            data=json.dumps({"extra_trains": 2}),
+            content_type="application/json",
+        )
+        assert resp_susp.status_code == 400
+        line_1.status = "operational"
+        line_1.save(update_fields=["status"])
+
+        # 3. Evaluación automática de demanda pico (sin despacho -> genera alerta crowding si aplica; con despacho -> ok)
+        line_1.annual_ridership_millions = 420.0
+        line_1.frequency_seconds = 240
+        line_1.save(update_fields=["annual_ridership_millions", "frequency_seconds"])
+
+        resp_eval = api_client.post(
+            "/api/demand/auto-dispatch/",
+            data=json.dumps({"scenario": "surge", "dispatch": False}),
+            content_type="application/json",
+        )
+        assert resp_eval.status_code == 200
+        eval_data = resp_eval.json()
+        assert eval_data["ok"] is True
+        assert eval_data["overcrowded_count"] >= 1
+        assert len(eval_data["alerts_created"]) >= 1
+
+        resp_disp = api_client.post(
+            "/api/demand/auto-dispatch/",
+            data=json.dumps({"scenario": "morning_peak", "dispatch": True}),
+            content_type="application/json",
+        )
+        assert resp_disp.status_code == 200
+        disp_data = resp_disp.json()
+        assert disp_data["ok"] is True
+        assert isinstance(disp_data["dispatches"], list)
+
+        # 4. Escenario inválido devuelve 400
+        resp_bad = api_client.post(
+            "/api/demand/auto-dispatch/",
+            data=json.dumps({"scenario": "inexistente"}),
+            content_type="application/json",
+        )
+        assert resp_bad.status_code == 400
+

@@ -341,6 +341,16 @@ def api_network_data(request):
                 "real_vs_projected_ratio_35m": ridership_summary["by_line"].get(line.code, {}).get("real_vs_projected_ratio"),
                 "daily_passengers_weekday_35m": ridership_summary["by_line"].get(line.code, {}).get("daily_passengers_weekday"),
                 "passengers_per_km_annual": ridership_summary["by_line"].get(line.code, {}).get("passengers_per_km_millions"),
+                "zone_role": ridership_summary["by_line"].get(line.code, {}).get("zone_role"),
+                "trip_profile": ridership_summary["by_line"].get(line.code, {}).get("trip_profile"),
+                "spatial_counts": ridership_summary["by_line"].get(line.code, {}).get("spatial_counts"),
+                "unit_capacity": ridership_summary["by_line"].get(line.code, {}).get("unit_capacity"),
+                "peak_hour_pphpd": ridership_summary["by_line"].get(line.code, {}).get("peak_hour_pphpd"),
+                "hourly_capacity_pphpd": ridership_summary["by_line"].get(line.code, {}).get("hourly_capacity_pphpd"),
+                "peak_occupancy_pct": ridership_summary["by_line"].get(line.code, {}).get("peak_occupancy_pct"),
+                "recommended_extra_trains": ridership_summary["by_line"].get(line.code, {}).get("recommended_extra_trains"),
+                "dir_split": ridership_summary["by_line"].get(line.code, {}).get("dir_split"),
+                "latent_annual_ridership_millions": ridership_summary["by_line"].get(line.code, {}).get("latent_annual_ridership_millions"),
                 "current_occupancy_pct": line.current_occupancy_pct,
                 "min_curve_radius_m": line.min_curve_radius_m,
                 "superelevation_mm": line.superelevation_mm,
@@ -3031,4 +3041,185 @@ def api_manage_brt_branch(request):
         "branch": brt_branches[branch_code],
         "extension_station_id": ext_station.id if ext_station else None,
         "custom_geometry": line.custom_geometry,
+    })
+
+
+DEMAND_SCENARIO_MULTIPLIERS = {
+    "auto": 1.12,
+    "morning_peak": 1.24,
+    "midday": 0.78,
+    "evening_peak": 1.26,
+    "surge": 1.38,
+}
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def api_dispatch_reinforcement_trains(request, line_code):
+    """
+    Despacha trenes o unidades BRT de refuerzo en vacío hacia una línea para mitigar
+    exceso de pasajeros / saturación de andenes, ajustando frecuencia y resolviendo alertas de crowding.
+    """
+    line = get_object_or_404(TransitLine, code=line_code)
+    try:
+        payload = json.loads(request.body.decode("utf-8") or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    if line.status == "suspended" or line.operational_stations_count < 2:
+        return JsonResponse({
+            "error": f"La Línea {line.code} no está operativa para recibir trenes de refuerzo."
+        }, status=400)
+
+    try:
+        extra_trains = max(1, min(8, int(payload.get("extra_trains", 2))))
+    except (ValueError, TypeError):
+        return JsonResponse({"error": "extra_trains debe ser un entero entre 1 y 8."}, status=400)
+
+    lines_all = list(TransitLine.objects.prefetch_related("line_stations__station").all())
+    summary = get_network_ridership_summary(lines_all)
+    m = summary["by_line"].get(line.code, {})
+    base_freq = max(60, int(line.frequency_seconds or 180))
+    op_st = max(2, int(line.operational_stations_count or 20))
+    base_fleet = 24 if line.code == "A" else max(4, int(round((op_st * 42) / base_freq)))
+    scale_factor = (base_fleet + extra_trains) / float(base_fleet)
+    effective_freq = max(55, int(round(base_freq / scale_factor)))
+    base_peak_occ = int(m.get("peak_occupancy_pct") or line.current_occupancy_pct or 75)
+    projected_occ = max(35, min(110, int(round(base_peak_occ / scale_factor))))
+    unit_cap = int(m.get("unit_capacity") or (240 if line.network_type == "bus_articulado" else 1260))
+
+    resolve_crowding = bool(payload.get("resolve_crowding", True))
+    resolved_count = 0
+    if resolve_crowding:
+        crowding_qs = OperationalAlert.objects.filter(line=line, category="crowding", is_active=True)
+        resolved_count = crowding_qs.update(
+            is_active=False,
+            severity="resolved",
+            resolved_at=timezone.now(),
+        )
+
+    st_id = payload.get("station_id")
+    st_obj = Station.objects.filter(id=int(st_id)).first() if st_id else None
+    if not st_obj:
+        first_ls = line.line_stations.select_related("station").order_by("sequence").first()
+        st_obj = first_ls.station if first_ls else None
+
+    unit_word = "autobuses biarticulados" if line.network_type == "bus_articulado" else "trenes"
+    alert_record = OperationalAlert.objects.create(
+        title=f"Línea {line.code}: Despacho de +{extra_trains} {unit_word} de refuerzo",
+        description=(
+            f"Inyección de flota desde cocheras hacia {st_obj.name if st_obj else line.route_title}. "
+            f"Intervalo ajustado de {base_freq}s a {effective_freq}s · Ocupación proyectada {projected_occ}%."
+        ),
+        severity="info",
+        category="crowding",
+        line=line,
+        station=st_obj,
+        speed_factor=1.0,
+        delay_seconds=0,
+        is_active=True,
+    )
+
+    return JsonResponse({
+        "ok": True,
+        "line_code": line.code,
+        "extra_trains": extra_trains,
+        "base_frequency_seconds": base_freq,
+        "effective_frequency_seconds": effective_freq,
+        "projected_occupancy_pct": projected_occ,
+        "unit_capacity": unit_cap,
+        "resolved_alerts_count": resolved_count,
+        "alert_id": alert_record.id,
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def api_auto_dispatch_demand(request):
+    """
+    Evalúa la demanda por escenario horario sobre las 34 líneas, genera alertas por
+    exceso de pasajeros (>= 95% ocupación) y calcula/envía refuerzos necesarios.
+    """
+    try:
+        payload = json.loads(request.body.decode("utf-8") or "{}")
+    except json.JSONDecodeError:
+        return JsonResponse({"error": "JSON inválido"}, status=400)
+
+    scenario = str(payload.get("scenario") or "auto").strip().lower()
+    if scenario not in DEMAND_SCENARIO_MULTIPLIERS:
+        return JsonResponse({"error": f"Escenario de demanda inválido: {scenario}"}, status=400)
+
+    mult = DEMAND_SCENARIO_MULTIPLIERS[scenario]
+    should_dispatch = bool(payload.get("dispatch", True))
+
+    lines_all = list(TransitLine.objects.prefetch_related("line_stations__station").all())
+    summary = get_network_ridership_summary(lines_all)
+
+    dispatches = []
+    alerts_created = []
+    overcrowded_count = 0
+
+    for ln in lines_all:
+        if ln.status in ("construction", "suspended") or ln.operational_stations_count < 2:
+            continue
+        m = summary["by_line"].get(ln.code, {})
+        base_pphpd = int(m.get("peak_hour_pphpd") or 0)
+        cap_pphpd = max(1, int(m.get("hourly_capacity_pphpd") or 1))
+        demand_pphpd = int(round(base_pphpd * mult))
+        occ_pct = int(round((demand_pphpd / cap_pphpd) * 100.0))
+
+        if occ_pct >= 95:
+            overcrowded_count += 1
+            op_st = max(2, int(ln.operational_stations_count or 20))
+            base_freq = max(60, int(ln.frequency_seconds or 180))
+            base_fleet = 24 if ln.code == "A" else max(4, int(round((op_st * 42) / base_freq)))
+            needed_ratio = max(0.0, (demand_pphpd / (cap_pphpd * 0.85)) - 1.0)
+            extra_trains = max(1, min(8, int(math.ceil(base_fleet * needed_ratio))))
+
+            # Nodo de transbordo principal en la línea para localizar la alerta
+            hotspot_ls = (
+                ln.line_stations.select_related("station")
+                .filter(segment_status="operational")
+                .order_by("-station__is_transfer", "sequence")
+                .first()
+            )
+            hotspot_st = hotspot_ls.station if hotspot_ls else None
+
+            if not should_dispatch:
+                al = OperationalAlert.objects.create(
+                    title=f"Línea {ln.code} ({hotspot_st.name if hotspot_st else ln.name}): Exceso de pasajeros ({occ_pct}%)",
+                    description=(
+                        f"Demanda de {demand_pphpd:,} pax/h-sentido supera capacidad ({cap_pphpd:,}). "
+                        f"Se recomienda enviar +{extra_trains} unidades de refuerzo."
+                    ),
+                    severity="critical" if occ_pct >= 106 else "warning",
+                    category="crowding",
+                    line=ln,
+                    station=hotspot_st,
+                    speed_factor=0.78 if occ_pct >= 106 else 0.88,
+                    delay_seconds=35 if occ_pct >= 106 else 18,
+                    is_active=True,
+                )
+                alerts_created.append({"id": al.id, "line_code": ln.code, "occupancy_pct": occ_pct})
+            else:
+                scale_factor = (base_fleet + extra_trains) / float(base_fleet)
+                mitigated_occ = max(40, int(round(occ_pct / scale_factor)))
+                dispatches.append({
+                    "line_code": ln.code,
+                    "station_id": hotspot_st.id if hotspot_st else None,
+                    "station_name": hotspot_st.name if hotspot_st else ln.route_title,
+                    "demand_pphpd": demand_pphpd,
+                    "capacity_pphpd": cap_pphpd,
+                    "initial_occupancy_pct": occ_pct,
+                    "extra_trains": extra_trains,
+                    "mitigated_occupancy_pct": mitigated_occ,
+                })
+
+    return JsonResponse({
+        "ok": True,
+        "scenario": scenario,
+        "multiplier": mult,
+        "overcrowded_count": overcrowded_count,
+        "dispatches": dispatches,
+        "alerts_created": alerts_created,
     })

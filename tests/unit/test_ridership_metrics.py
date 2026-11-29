@@ -105,3 +105,128 @@ class TestRidershipMetrics:
         m_70m = calculate_line_ridership(line_data, metro_population=70_000_000)
 
         assert round(m_70m["projected_annual_ridership_millions"] / m_35m["projected_annual_ridership_millions"], 1) == 2.0
+
+    def test_spatial_zones_inside_ring_and_periphery(self):
+        """Verifica clasificación dentro del Circuito Periférico (65%) y periferia exterior (35%) para 35M."""
+        from network.ridership import classify_station_zone, ORIGIN_X, ORIGIN_Y, SVG_UNITS_PER_KM
+
+        assert classify_station_zone(ORIGIN_X, ORIGIN_Y) == "core_cbd"
+        assert classify_station_zone(ORIGIN_X + 12.0 * SVG_UNITS_PER_KM, ORIGIN_Y) == "inner_city"
+        assert classify_station_zone(ORIGIN_X + 20.0 * SVG_UNITS_PER_KM, ORIGIN_Y, is_on_ring=True) == "ring"
+        assert classify_station_zone(ORIGIN_X + 24.0 * SVG_UNITS_PER_KM, ORIGIN_Y) == "inner_periphery"
+        assert classify_station_zone(ORIGIN_X + 35.0 * SVG_UNITS_PER_KM, ORIGIN_Y) == "outer_periphery"
+
+        ring_stops = [
+            {"station_id": 100 + i, "x": ORIGIN_X + 200 * ((-1) ** i), "y": ORIGIN_Y + 180 * ((-1) ** (i // 2)), "segment_status": "operational"}
+            for i in range(4)
+        ]
+        sample_lines = [
+            {
+                "code": "A",
+                "name": "Línea A Circuito Periférico",
+                "network_type": "metro",
+                "line_subtype": "convencional",
+                "length_km": 68.0,
+                "operational_stations_count": 26,
+                "frequency_seconds": 120,
+                "annual_ridership_millions": 620.0,
+                "is_circular": True,
+                "stops": ring_stops,
+            },
+            {
+                "code": "2",
+                "name": "Línea 2 Metro",
+                "network_type": "metro",
+                "line_subtype": "convencional",
+                "length_km": 32.0,
+                "operational_stations_count": 26,
+                "frequency_seconds": 110,
+                "annual_ridership_millions": 215.0,
+                "is_circular": False,
+                "stops": [
+                    {"station_id": 1, "x": ORIGIN_X, "y": ORIGIN_Y, "segment_status": "operational", "is_transfer": True},
+                    {"station_id": 2, "x": ORIGIN_X + 25.0 * SVG_UNITS_PER_KM, "y": ORIGIN_Y, "segment_status": "operational", "is_transfer": False},
+                ],
+            },
+        ]
+        summary = get_network_ridership_summary(sample_lines, metro_population=35_000_000)
+        assert summary["inside_ring_population"] == 22_750_000
+        assert summary["periphery_population"] == 12_250_000
+        assert len(summary["zones_breakdown"]) == 4
+        assert len(summary["trip_patterns"]) == 4
+
+    def test_calibrate_network_ridership_differentiates_lines_and_overcrowding(self):
+        """Verifica calibración realista diferenciada, línea en obra en 0.0M y recomendación de refuerzos."""
+        from network.ridership import calibrate_network_ridership, ORIGIN_X, ORIGIN_Y, SVG_UNITS_PER_KM
+
+        lines = [
+            {
+                "code": "A",
+                "name": "Línea A Circuito Periférico",
+                "network_type": "metro",
+                "line_subtype": "convencional",
+                "length_km": 74.0,
+                "operational_stations_count": 26,
+                "frequency_seconds": 135,
+                "is_circular": True,
+                "status": "operational",
+                "stops": [
+                    {"station_id": 10, "x": ORIGIN_X + 220, "y": ORIGIN_Y, "segment_status": "operational", "is_transfer": True},
+                    {"station_id": 11, "x": ORIGIN_X, "y": ORIGIN_Y + 210, "segment_status": "operational", "is_transfer": True},
+                    {"station_id": 12, "x": ORIGIN_X - 220, "y": ORIGIN_Y, "segment_status": "operational", "is_transfer": True},
+                    {"station_id": 13, "x": ORIGIN_X, "y": ORIGIN_Y - 210, "segment_status": "operational", "is_transfer": True},
+                ],
+            },
+            {
+                "code": "2",
+                "name": "Línea 2 Metro",
+                "network_type": "metro",
+                "line_subtype": "convencional",
+                "length_km": 38.0,
+                "operational_stations_count": 30,
+                "frequency_seconds": 165,
+                "is_circular": False,
+                "status": "operational",
+                "stops": [
+                    {"station_id": 20, "x": ORIGIN_X, "y": ORIGIN_Y, "segment_status": "operational", "is_transfer": True},
+                    {"station_id": 21, "x": ORIGIN_X + 6.0 * SVG_UNITS_PER_KM, "y": ORIGIN_Y, "segment_status": "operational", "is_transfer": True},
+                    {"station_id": 22, "x": ORIGIN_X + 26.0 * SVG_UNITS_PER_KM, "y": ORIGIN_Y, "segment_status": "operational", "is_transfer": False},
+                ],
+            },
+            {
+                "code": "S1",
+                "name": "Sistema 1 BRT",
+                "network_type": "bus_articulado",
+                "line_subtype": "brt",
+                "length_km": 22.0,
+                "operational_stations_count": 28,
+                "frequency_seconds": 95,
+                "is_circular": False,
+                "status": "operational",
+                "stops": [
+                    {"station_id": 30, "x": ORIGIN_X + 12.0 * SVG_UNITS_PER_KM, "y": ORIGIN_Y + 40, "segment_status": "operational", "is_transfer": True},
+                    {"station_id": 31, "x": ORIGIN_X + 27.0 * SVG_UNITS_PER_KM, "y": ORIGIN_Y + 40, "segment_status": "operational", "is_transfer": False},
+                ],
+            },
+            {
+                "code": "S5",
+                "name": "Sistema 5 En Construcción",
+                "network_type": "bus_articulado",
+                "line_subtype": "brt",
+                "length_km": 19.0,
+                "operational_stations_count": 0,
+                "declared_stations_count": 24,
+                "frequency_seconds": 180,
+                "is_circular": False,
+                "status": "construction",
+                "stops": [],
+            },
+        ]
+
+        cal = calibrate_network_ridership(lines, metro_population=35_000_000, persist=False)
+        assert cal["A"]["annual_ridership_millions"] > cal["2"]["annual_ridership_millions"] > cal["S1"]["annual_ridership_millions"]
+        assert cal["S5"]["annual_ridership_millions"] == 0.0
+        assert cal["S5"]["current_occupancy_pct"] == 0
+        assert cal["S5"]["latent_annual_ridership_millions"] > 0.0
+        assert cal["A"]["capacity_and_load"]["recommended_extra_trains"] >= 1
+

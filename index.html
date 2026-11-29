@@ -30,6 +30,12 @@
     <!-- Barra Superior de Señalización y Mando Centralizado (PCCO) -->
     <header class="topbar" role="banner">
         <div class="topbar-brand">
+            <button type="button" class="sidebar-toggle-btn active" id="btnToggleLeftSidebar" aria-controls="sidebarLeft" aria-expanded="true" title="Ocultar / mostrar menú de líneas y filtros (tecla [)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="3" width="18" height="18" rx="2"/>
+                    <line x1="9" y1="3" x2="9" y2="21"/>
+                </svg>
+            </button>
             <div class="brand-emblem" aria-hidden="true">
                 <img src="cartografia/logo_metro.svg" alt="Logotipo SIMMA" width="36" height="36" style="display:block; width:36px; height:36px;">
             </div>
@@ -123,7 +129,7 @@
     </header>
 
     <!-- Contenedor Principal de Trabajo -->
-    <main class="workspace">
+    <main class="workspace" id="mainWorkspace">
         <!-- Panel Lateral Izquierdo: Catálogo de Red, Tipología y Filtros -->
         <aside class="sidebar-left" id="sidebarLeft" aria-label="Directorio de líneas y filtros de red">
             <div class="sidebar-search">
@@ -192,6 +198,12 @@
 
         <!-- Área Central: Lienzo Cartográfico Interactivo (SVG Esquemático + Leaflet Geo) -->
         <section class="map-stage" aria-label="Mapa interactivo de la red de transporte">
+            <!-- Pestaña flotante para mostrar/ocultar el menú lateral izquierdo -->
+            <button type="button" class="sidebar-left-float-toggle" id="btnFloatToggleLeftSidebar" aria-controls="sidebarLeft" aria-expanded="true" title="Ocultar menú de líneas y filtros (tecla [)">
+                <span class="float-toggle-chevron" aria-hidden="true">‹</span>
+                <span class="float-toggle-label">Menú</span>
+            </button>
+
             <!-- Barra flotante de navegación rápida y herramientas cartográficas -->
             <div class="map-floating-toolbar">
                 <button type="button" class="map-tool-btn" id="btnZoomIn" title="Acercar vista (+)" aria-label="Acercar">
@@ -613,6 +625,7 @@
                 <div class="alert-filter-row" id="alertFilterChips">
                     <button type="button" class="filter-chip active" data-alertfilter="all">Todas</button>
                     <button type="button" class="filter-chip" data-alertfilter="active">Activas</button>
+                    <button type="button" class="filter-chip" data-alertfilter="crowding">Saturación</button>
                     <button type="button" class="filter-chip" data-alertfilter="weather">Clima</button>
                     <button type="button" class="filter-chip" data-alertfilter="critical">Críticas</button>
                 </div>
@@ -659,10 +672,32 @@
                 </div>
             </div>
 
-            <!-- TAB 3: Indicadores de Ocupación, Frecuencias y Geometría por Línea -->
+            <!-- TAB 3: Demanda Metropolitana (35M hab.), Cobertura y Despacho de Flota -->
             <div class="rtab-panel hidden" id="panelMetrics" role="tabpanel">
                 <div class="section-header-row">
-                    <span class="section-eyebrow">INDICADORES OPERATIVOS Y GEOMÉTRICOS POR LÍNEA</span>
+                    <span class="section-eyebrow">DEMANDA METROPOLITANA (35M HAB.) Y DESPACHO DE FLOTA</span>
+                </div>
+                <div class="demand-summary-card" id="metropolitanDemandSummary">
+                    <div class="demand-controls-bar">
+                        <select id="demandScenarioSelect" class="form-control" title="Escenario horario de demanda metropolitana">
+                            <option value="auto">Automático · Hora Cd. Ámbaro</option>
+                            <option value="morning_peak">Hora Punta Mañana (07:45 · Periferia → Centro)</option>
+                            <option value="midday">Valle Mediodía (13:00 · Flujo Moderado)</option>
+                            <option value="evening_peak">Hora Punta Tarde (18:30 · Centro → Periferia)</option>
+                            <option value="surge">Evento Masivo / Sobredemanda (138%)</option>
+                        </select>
+                        <div class="demand-controls-actions">
+                            <button type="button" class="btn-secondary btn-xs active" id="btnToggleAutoDispatch" title="Enviar automáticamente trenes/unidades de refuerzo cuando una línea supere 95% de ocupación">
+                                🚆 Auto-Refuerzos: ON
+                            </button>
+                            <button type="button" class="btn-primary btn-xs" id="btnDispatchAllOvercrowded" title="Despachar de inmediato los trenes de refuerzo necesarios en todas las líneas saturadas">
+                                ⚡ Enviar Trenes Necesarios
+                            </button>
+                        </div>
+                    </div>
+                    <div id="demandZonesOverview">
+                        <!-- Poblado dinámicamente con cobertura interior Circuito Periférico (65%) + Periferia (35%) y viajes -->
+                    </div>
                 </div>
                 <div class="metrics-table-wrap" id="lineMetricsContainer">
                     <!-- Tabla/tarjetas de ocupación, frecuencia, longitud y criterios geométricos -->

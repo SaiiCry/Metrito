@@ -29,6 +29,7 @@
         sortedStations: [],
         alerts: [],
         kpis: {},
+        ridershipAnalytics: null,
 
         // Filtros y estado de interfaz
         viewMode: "schematic",       // 'schematic' | 'geo'
@@ -169,6 +170,7 @@
                 RealtimeAlertEngine.ensureAllAlertsHaveTtl(false);
             }
             this.kpis = data.kpis || {};
+            this.ridershipAnalytics = data.ridership_analytics_35m || null;
 
             this.linesByCode.clear();
             for (const ln of this.lines) {
@@ -2172,6 +2174,17 @@
                 }
             }
 
+            if (endpoint.includes("/lines/") && endpoint.includes("/dispatch/")) {
+                const match = endpoint.match(/\/lines\/([^\/]+)\/dispatch\//);
+                const lineCode = match ? decodeURIComponent(match[1]) : payload?.line_code;
+                const extraTrains = Math.max(1, Math.min(8, Number(payload?.extra_trains || 2)));
+                return { ok: true, server: false, line_code: lineCode, extra_trains: extraTrains };
+            }
+
+            if (endpoint.includes("/demand/auto-dispatch/")) {
+                return { ok: true, server: false, scenario: payload?.scenario || "auto" };
+            }
+
             return { ok: true, server: false };
         },
 
@@ -3645,8 +3658,110 @@
         trainsById: new Map(),
         svgTrainElements: new Map(),
         geoTrainMarkers: new Map(),
+        extraTrainsByLine: new Map(),
         lastFrameTime: performance.now(),
         eventCounter: 0,
+
+        getExtraTrainCount(lineCode) {
+            return Number(this.extraTrainsByLine.get(String(lineCode)) || 0);
+        },
+
+        dispatchExtraTrains(lineCode, count = 1, { rebuildDom = true } = {}) {
+            const code = String(lineCode);
+            const ln = NetworkStore.linesByCode.get(code);
+            if (!ln || ln.status === "suspended") return 0;
+            const activeStops = (ln.stops || []).filter(s => (s.branch || "main") === "main" && s.segment_status === "operational");
+            if (activeStops.length < 2) return 0;
+
+            const currentExtra = this.getExtraTrainCount(code);
+            const addAmt = Math.max(0, Math.min(8 - currentExtra, Math.round(Number(count) || 1)));
+            if (addAmt <= 0) return 0;
+
+            const unitPrefix = ln.network_type === "bus_articulado" ? "BRT-REF" : "REF";
+            let added = 0;
+            for (let k = 0; k < addAmt; k++) {
+                const idxSeq = currentExtra + k + 1;
+                const trainId = `${unitPrefix}-${code}-${300 + idxSeq}`;
+                if (this.trainsById.has(trainId)) continue;
+                const dir = (idxSeq % 2 === 0) ? 1 : -1;
+                const startIdx = Math.floor(((idxSeq * 0.618) % 1.0) * (activeStops.length - 1));
+                const startProgress = (idxSeq * 0.27) % 0.85;
+                const trainObj = {
+                    id: trainId,
+                    lineCode: ln.code,
+                    lineName: `${ln.name} (Refuerzo)`,
+                    networkType: ln.network_type,
+                    branch: "main",
+                    serviceType: "Refuerzo en Vacío (PCCO)",
+                    isPremium: false,
+                    isReinforcement: true,
+                    color: ln.color,
+                    textColor: ln.text_color,
+                    routeStops: activeStops,
+                    currentStopIndex: startIdx,
+                    segmentProgress: startProgress,
+                    direction: dir,
+                    isCircular: Boolean(ln.is_circular),
+                    dwellRemainingSec: 0,
+                    status: "Refuerzo en vía",
+                    occupancyPct: 24,
+                    x: activeStops[startIdx].x,
+                    y: activeStops[startIdx].y,
+                    lat: activeStops[startIdx].lat,
+                    lng: activeStops[startIdx].lng,
+                    angleDeg: 0,
+                    currentSpeedKmh: ln.max_speed_kmh
+                };
+                this.updateTrainPositionGeometry(trainObj);
+                this.trains.push(trainObj);
+                this.trainsById.set(trainObj.id, trainObj);
+                added++;
+            }
+            if (added > 0) {
+                this.extraTrainsByLine.set(code, currentExtra + added);
+                const kpiEl = document.getElementById("kpiActiveTrains");
+                if (kpiEl) kpiEl.textContent = String(this.trains.length);
+                if (rebuildDom && typeof SchematicMapEngine !== "undefined") {
+                    SchematicMapEngine.buildTrainNodes();
+                    if (NetworkStore.viewMode === "geo" && typeof GeoMapEngine !== "undefined") {
+                        GeoMapEngine.renderGeoNetwork();
+                    }
+                }
+            }
+            return added;
+        },
+
+        recallExtraTrains(lineCode, count = null, { rebuildDom = true } = {}) {
+            const code = String(lineCode);
+            const cur = this.getExtraTrainCount(code);
+            if (cur <= 0) return 0;
+            const toRemove = count === null ? cur : Math.min(cur, Math.max(0, Math.round(Number(count) || 0)));
+            if (toRemove <= 0) return 0;
+
+            let removed = 0;
+            for (let i = this.trains.length - 1; i >= 0 && removed < toRemove; i--) {
+                const tr = this.trains[i];
+                if (tr.lineCode === code && tr.isReinforcement) {
+                    this.trainsById.delete(tr.id);
+                    this.trains.splice(i, 1);
+                    removed++;
+                }
+            }
+            if (removed > 0) {
+                const remaining = Math.max(0, cur - removed);
+                if (remaining === 0) this.extraTrainsByLine.delete(code);
+                else this.extraTrainsByLine.set(code, remaining);
+                const kpiEl = document.getElementById("kpiActiveTrains");
+                if (kpiEl) kpiEl.textContent = String(this.trains.length);
+                if (rebuildDom && typeof SchematicMapEngine !== "undefined") {
+                    SchematicMapEngine.buildTrainNodes();
+                    if (NetworkStore.viewMode === "geo" && typeof GeoMapEngine !== "undefined") {
+                        GeoMapEngine.renderGeoNetwork();
+                    }
+                }
+            }
+            return removed;
+        },
 
         buildFleet() {
             this.trains = [];
@@ -3764,6 +3879,14 @@
 
             const kpiEl = document.getElementById("kpiActiveTrains");
             if (kpiEl) kpiEl.textContent = String(this.trains.length);
+
+            // Reaplicar convoyes de refuerzo activos tras reconstrucción de la flota base
+            for (const [lCode, extraCnt] of Array.from(this.extraTrainsByLine.entries())) {
+                if (extraCnt > 0) {
+                    this.extraTrainsByLine.set(lCode, 0);
+                    this.dispatchExtraTrains(lCode, extraCnt, { rebuildDom: false });
+                }
+            }
         },
 
         getNextStopIndex(train) {
@@ -5466,8 +5589,27 @@
             };
 
             for (const train of TrainSimulationEngine.trains) {
-                const g = mk("g", { class: "svg-train-group", "data-train-id": train.id });
+                const g = mk("g", {
+                    class: train.isReinforcement ? "svg-train-group reinforcement-train" : "svg-train-group",
+                    "data-train-id": train.id
+                });
                 const isBrt = train.networkType === "bus_articulado";
+
+                if (train.isReinforcement) {
+                    g.appendChild(mk("rect", {
+                        class: "train-reinforcement-halo",
+                        x: "-20.5",
+                        y: "-9.0",
+                        width: "41",
+                        height: "18",
+                        rx: "6.5",
+                        fill: "none",
+                        stroke: "#10B981",
+                        "stroke-width": "2.0",
+                        "stroke-dasharray": "4 2.5",
+                        opacity: "0.9"
+                    }));
+                }
 
                 // Halo de precaución por clima o alerta PCCO
                 const cautionRing = mk("rect", {
@@ -6064,46 +6206,6 @@
             const g = document.getElementById("svgLayerRubberBand");
             if (!g) return;
 
-            if (VisualEditorTools.activeTool === "add_corridor" && VisualEditorTools.corridorSourceStationId && mouseSvgPt) {
-                const st1 = NetworkStore.stationsById.get(VisualEditorTools.corridorSourceStationId);
-                if (!st1) {
-                    g.innerHTML = "";
-                    return;
-                }
-                const sp1 = this.logicalToSvgCoords(st1.x, st1.y);
-                let snapTarget = null;
-                let hoveredStId = null;
-                let closestDist = 28.0;
-
-                for (const st of NetworkStore.stations) {
-                    if (st.id === st1.id) continue;
-                    const sp = this.logicalToSvgCoords(st.x, st.y);
-                    const dist = Math.hypot(sp.x - mouseSvgPt.x, sp.y - mouseSvgPt.y);
-                    if (dist < closestDist) {
-                        closestDist = dist;
-                        snapTarget = [sp.x, sp.y];
-                        hoveredStId = st.id;
-                    }
-                }
-                document.querySelectorAll(".svg-station-node.connect-target-hover").forEach(el => el.classList.remove("connect-target-hover"));
-                if (hoveredStId) {
-                    const hoveredEl = document.querySelector(`.svg-station-node[data-station-id="${hoveredStId}"]`);
-                    if (hoveredEl) hoveredEl.classList.add("connect-target-hover");
-                }
-                if (!snapTarget) {
-                    snapTarget = this.snapPointOctilinear([sp1.x, sp1.y], [mouseSvgPt.x, mouseSvgPt.y]);
-                }
-                const midWps = this.computeAutoAlignedCorridorWaypoints([sp1.x, sp1.y], snapTarget, "octilinear");
-                const previewPts = [[sp1.x, sp1.y], ...midWps, snapTarget];
-                const previewStr = previewPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
-                g.innerHTML = `
-                    <polyline points="${previewStr}" fill="none" stroke="#38BDF8" stroke-width="9" opacity="0.28" stroke-linecap="round" stroke-linejoin="round" />
-                    <polyline class="svg-rubber-band-line" points="${previewStr}" fill="none" stroke="#0284C7" stroke-width="4.5" stroke-dasharray="6,5" stroke-linecap="round" stroke-linejoin="round" />
-                    <circle class="svg-rubber-band-point" cx="${snapTarget[0]}" cy="${snapTarget[1]}" r="6.5" fill="#0284C7" stroke="#FFFFFF" stroke-width="2.5" />
-                `;
-                return;
-            }
-
             if (VisualEditorTools.activeTool !== "connect_segment" || !VisualEditorTools.segmentSourceStationId || !mouseSvgPt) {
                 g.innerHTML = "";
                 document.querySelectorAll(".svg-station-node.connect-target-hover").forEach(el => el.classList.remove("connect-target-hover"));
@@ -6548,10 +6650,7 @@
                     statusEl.textContent = `Lienzo: X ${Math.round(svgPt.x)} · Y ${Math.round(svgPt.y)} (54 u/km) | Geo: ${lat}° N, ${lng}° O`;
                 }
 
-                if (
-                    (VisualEditorTools.activeTool === "connect_segment" && VisualEditorTools.segmentSourceStationId !== null) ||
-                    (VisualEditorTools.activeTool === "add_corridor" && VisualEditorTools.corridorSourceStationId !== null)
-                ) {
+                if (VisualEditorTools.activeTool === "connect_segment" && VisualEditorTools.segmentSourceStationId !== null) {
                     this.renderRubberBand(svgPt);
                 }
 
@@ -7777,6 +7876,8 @@
     // =========================================================================
     // 6. INTERFAZ DEL CENTRO DE CONTROL OPERATIVO (PCCO), INSPECTOR Y EDITOR
     // =========================================================================
+    const LEFT_SIDEBAR_STORAGE_KEY = "simma_left_sidebar_collapsed_v1";
+
     const ControlCenterUI = {
         init() {
             this.renderLegendTags();
@@ -7784,10 +7885,68 @@
             this.renderAlertsPanel();
             this.renderMetricsTab();
             this.populateEditorSelects();
+            this.initLeftSidebarToggle();
             this.bindUIEvents();
             this.seedInitialTicker();
             JourneyPlannerEngine.init();
             ContextMenuManager.init();
+        },
+
+        setLeftSidebarCollapsed(collapsed, { persist = true } = {}) {
+            const workspace = document.getElementById("mainWorkspace") || document.querySelector(".workspace");
+            const sidebar = document.getElementById("sidebarLeft");
+            const topBtn = document.getElementById("btnToggleLeftSidebar");
+            const floatBtn = document.getElementById("btnFloatToggleLeftSidebar");
+            const isCollapsed = Boolean(collapsed);
+
+            workspace?.classList.toggle("sidebar-left-collapsed", isCollapsed);
+            if (sidebar) {
+                sidebar.setAttribute("aria-hidden", String(isCollapsed));
+            }
+            if (topBtn) {
+                topBtn.setAttribute("aria-expanded", String(!isCollapsed));
+                topBtn.classList.toggle("active", !isCollapsed);
+                topBtn.title = isCollapsed
+                    ? "Mostrar menú de líneas y filtros (tecla [)"
+                    : "Ocultar menú de líneas y filtros (tecla [)";
+            }
+            if (floatBtn) {
+                floatBtn.setAttribute("aria-expanded", String(!isCollapsed));
+                floatBtn.title = isCollapsed
+                    ? "Mostrar directorio de líneas y filtros (tecla [)"
+                    : "Ocultar directorio de líneas y filtros (tecla [)";
+                const chevron = floatBtn.querySelector(".float-toggle-chevron");
+                if (chevron) chevron.textContent = isCollapsed ? "›" : "‹";
+            }
+            if (persist) {
+                try {
+                    localStorage.setItem(LEFT_SIDEBAR_STORAGE_KEY, isCollapsed ? "1" : "0");
+                } catch (e) {}
+            }
+            if (NetworkStore.viewMode === "geo" && typeof GeoMapEngine !== "undefined" && GeoMapEngine.map) {
+                setTimeout(() => GeoMapEngine.map?.invalidateSize(), 240);
+            }
+        },
+
+        toggleLeftSidebar() {
+            const workspace = document.getElementById("mainWorkspace") || document.querySelector(".workspace");
+            const currentlyCollapsed = Boolean(workspace?.classList.contains("sidebar-left-collapsed"));
+            this.setLeftSidebarCollapsed(!currentlyCollapsed);
+        },
+
+        initLeftSidebarToggle() {
+            let savedCollapsed = false;
+            try {
+                savedCollapsed = localStorage.getItem(LEFT_SIDEBAR_STORAGE_KEY) === "1";
+            } catch (e) {}
+            this.setLeftSidebarCollapsed(savedCollapsed, { persist: false });
+
+            document.getElementById("btnToggleLeftSidebar")?.addEventListener("click", () => {
+                this.toggleLeftSidebar();
+            });
+            document.getElementById("btnFloatToggleLeftSidebar")?.addEventListener("click", () => {
+                this.toggleLeftSidebar();
+            });
         },
 
         renderLegendTags() {
@@ -7980,6 +8139,7 @@
             const filter = NetworkStore.alertFilter || "all";
             const filtered = NetworkStore.alerts.filter(a => {
                 if (filter === "active") return a.is_active;
+                if (filter === "crowding") return a.category === "crowding";
                 if (filter === "weather") return a.category === "weather";
                 if (filter === "critical") return a.severity === "critical" && a.is_active;
                 return true;
@@ -8005,6 +8165,9 @@
                 }
                 const stationAttr = a.station_id ? `data-focus-station-id="${a.station_id}"` : "";
                 const clickableCls = a.station_id ? "clickable" : "";
+                const dispatchQuickBtn = (a.is_active && a.category === "crowding" && a.line_code)
+                    ? `<button type="button" class="btn-primary btn-xs js-dispatch-from-alert" data-line-code="${escapeHtml(a.line_code)}" data-extra-trains="${Number(a.recommended_extra_trains || 2)}" data-station-id="${a.station_id || ""}" title="Enviar trenes de refuerzo desde cocheras para desahogar andenes">🚆 Enviar +${Number(a.recommended_extra_trains || 2)}</button>`
+                    : "";
                 html += `
                     <article class="alert-card severity-${a.severity} ${clickableCls}" data-alert-id="${escapeHtml(String(a.id))}" ${stationAttr}>
                         <div class="alert-card-head">
@@ -8012,9 +8175,12 @@
                                 ${badgeHtml}
                                 <h4 class="alert-card-title">${escapeHtml(a.title)}</h4>
                             </div>
-                            <button type="button" class="btn-secondary btn-xs js-toggle-alert" data-alert-id="${escapeHtml(String(a.id))}">
-                                ${a.is_active ? "Resolver" : "Reactivar"}
-                            </button>
+                            <div style="display:flex; align-items:center; gap:4px; flex-shrink:0;">
+                                ${dispatchQuickBtn}
+                                <button type="button" class="btn-secondary btn-xs js-toggle-alert" data-alert-id="${escapeHtml(String(a.id))}">
+                                    ${a.is_active ? "Resolver" : "Reactivar"}
+                                </button>
+                            </div>
                         </div>
                         <p class="alert-card-desc">${escapeHtml(a.description)}</p>
                         <div class="alert-card-foot tabular">
@@ -8032,36 +8198,136 @@
             const container = document.getElementById("lineMetricsContainer");
             if (!container) return;
 
-            // Calcular ocupación media
+            const metricsMap = (typeof DemandAndDispatchEngine !== "undefined")
+                ? DemandAndDispatchEngine.latestMetricsByLine
+                : new Map();
+
+            // Calcular ocupación media ponderada de líneas operativas
+            const opLines = NetworkStore.lines.filter(l => l.status !== "construction" && l.status !== "suspended" && (l.operational_stations_count || 0) >= 2);
             const avgOcc = Math.round(
-                NetworkStore.lines.reduce((acc, l) => acc + l.current_occupancy_pct, 0) / Math.max(1, NetworkStore.lines.length)
+                opLines.reduce((acc, l) => {
+                    const live = metricsMap.get(l.code);
+                    return acc + (live ? live.liveOccupancyPct : (l.current_occupancy_pct || 0));
+                }, 0) / Math.max(1, opLines.length)
             );
             const occEl = document.getElementById("kpiAvgOccupancy");
             if (occEl) occEl.textContent = `${avgOcc}%`;
 
+            // Renderizar resumen metropolitano 35M (Circuito Periférico + Periferia + Viajes)
+            const zonesEl = document.getElementById("demandZonesOverview");
+            if (zonesEl) {
+                const analytics = NetworkStore.ridershipAnalytics || {};
+                const popTotalM = ((analytics.metropolitan_population || 35_000_000) / 1_000_000).toFixed(1);
+                const realAnnualM = analytics.total_annual_ridership_real_millions
+                    ?? NetworkStore.lines.reduce((s, l) => s + Number(l.annual_ridership_millions || 0), 0).toFixed(1);
+                const dailyTotal = analytics.system_daily_weekday_passengers
+                    ?? Math.round((Number(realAnnualM) * 1_000_000) / 300);
+                const covInside = analytics.coverage_inside_ring_pct ?? 90.0;
+                const covPeriph = analytics.coverage_periphery_pct ?? 88.0;
+                const covTotal = analytics.total_coverage_pct ?? 89.5;
+                const zones = Array.isArray(analytics.zones_breakdown) ? analytics.zones_breakdown : [];
+                const tripPatterns = Array.isArray(analytics.trip_patterns) ? analytics.trip_patterns : [];
+                const scenarioInfo = (typeof DemandAndDispatchEngine !== "undefined")
+                    ? DemandAndDispatchEngine.getActiveScenarioProfile()
+                    : { label: "Operación Estándar", mult: 1.0 };
+
+                const zonesHtml = zones.map(z => {
+                    const popM = (z.population / 1_000_000).toFixed(2);
+                    const isPeriph = z.group === "periphery";
+                    return `
+                        <div class="zone-coverage-row" title="${escapeHtml(z.trip_desc || "")}">
+                            <div class="zone-coverage-head">
+                                <span>${escapeHtml(z.label)}</span>
+                                <strong class="tabular">${popM}M hab. · Cob. ${z.coverage_pct}% (${z.operational_stations} est.)</strong>
+                            </div>
+                            <div class="zone-bar-track">
+                                <div class="zone-bar-fill ${isPeriph ? "periphery" : ""}" style="width:${Math.min(100, z.coverage_pct)}%"></div>
+                            </div>
+                        </div>
+                    `;
+                }).join("");
+
+                const tripsHtml = tripPatterns.map(tp =>
+                    `<span class="trip-pattern-chip tabular">${escapeHtml(tp.label)}: <strong>${tp.share_pct}%</strong></span>`
+                ).join("");
+
+                zonesEl.innerHTML = `
+                    <div class="demand-kpi-grid tabular">
+                        <div class="demand-kpi-box">
+                            <span>Demanda Red (${popTotalM}M hab.)</span>
+                            <strong>${Number(realAnnualM).toLocaleString("es-MX")}M/año</strong>
+                            <em>${Number(dailyTotal).toLocaleString("es-MX")} viajes/día laboral</em>
+                        </div>
+                        <div class="demand-kpi-box">
+                            <span>Cobertura Ciudad + Periferia</span>
+                            <strong>${covTotal}% (${escapeHtml(scenarioInfo.label)})</strong>
+                            <em>Interior Anillo A: ${covInside}% · Periferia: ${covPeriph}%</em>
+                        </div>
+                    </div>
+                    ${zonesHtml ? `<div class="zone-coverage-list">${zonesHtml}</div>` : ""}
+                    ${tripsHtml ? `<div class="trip-patterns-row">${tripsHtml}</div>` : ""}
+                `;
+            }
+
             let html = "";
             for (const ln of NetworkStore.lines) {
-                const occColor = ln.current_occupancy_pct > 85
+                const live = metricsMap.get(ln.code);
+                const occPct = live ? live.liveOccupancyPct : (ln.current_occupancy_pct || 0);
+                const extraCount = typeof TrainSimulationEngine !== "undefined" ? TrainSimulationEngine.getExtraTrainCount(ln.code) : 0;
+                const recExtra = live ? live.recommendedExtraTrains : (ln.recommended_extra_trains || 0);
+                const demandPphpd = live ? live.demandPphpd : (ln.peak_hour_pphpd || 0);
+                const effCap = live ? live.effectiveCapacityPphpd : (ln.hourly_capacity_pphpd || 0);
+                const effFreq = live ? live.effectiveFreqSec : (ln.frequency_seconds || 180);
+                const dailyPax = ln.daily_passengers_weekday_35m || Math.round(((ln.annual_ridership_millions || 0) * 1_000_000) / 300);
+                const isConst = ln.status === "construction" || (ln.operational_stations_count || 0) < 2;
+
+                const occColor = occPct >= 100
                     ? "var(--status-crit)"
-                    : (ln.current_occupancy_pct > 70 ? "var(--status-warn)" : "var(--status-ok)");
+                    : (occPct >= 85 ? "var(--status-warn)" : "var(--status-ok)");
+                const rowStatusCls = occPct >= 105 ? " critical-crowded" : (occPct >= 95 ? " overcrowded" : "");
+                const unitLabel = ln.network_type === "bus_articulado" ? "BRT" : "trenes";
+                const dispatchBtnHtml = isConst
+                    ? `<span class="construction-pill">🚧 En Construcción · Demanda latente ${ln.latent_annual_ridership_millions || 160}M/año</span>`
+                    : `
+                        <div style="display:flex; gap:5px; align-items:center;">
+                            ${recExtra > 0 ? `
+                                <button type="button" class="btn-primary btn-xs js-dispatch-line-trains" data-line-code="${escapeHtml(ln.code)}" data-extra-trains="${recExtra}">
+                                    🚆 Enviar +${recExtra} ${unitLabel}
+                                </button>
+                            ` : `
+                                <button type="button" class="btn-secondary btn-xs js-dispatch-line-trains" data-line-code="${escapeHtml(ln.code)}" data-extra-trains="1" title="Enviar 1 unidad de refuerzo adicional">
+                                    +1 Refuerzo
+                                </button>
+                            `}
+                            ${extraCount > 0 ? `
+                                <button type="button" class="btn-secondary btn-xs js-recall-line-trains" data-line-code="${escapeHtml(ln.code)}" title="Retirar trenes de refuerzo a cocheras">
+                                    ↩ Retirar (${extraCount})
+                                </button>
+                            ` : ""}
+                        </div>
+                    `;
+
                 html += `
-                    <div class="metric-line-row">
-                        <div style="display:flex; justify-content:space-between; align-items:center;">
-                            <div style="display:flex; align-items:center; gap:7px;">
+                    <div class="metric-line-row${rowStatusCls}">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                            <div style="display:flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap;">
                                 <span class="line-badge-sm" style="background:${ln.color}; color:${ln.text_color};">${escapeHtml(ln.code)}</span>
                                 <strong>${escapeHtml(ln.name)}</strong>
+                                ${ln.zone_role ? `<span class="metric-role-tag">${escapeHtml(ln.zone_role)}</span>` : ""}
+                                ${extraCount > 0 ? `<span class="reinforcement-badge">+${extraCount} en vía</span>` : ""}
                             </div>
-                            <button type="button" class="text-link-btn js-jump-edit-line" data-line-code="${ln.code}">Editar</button>
+                            <button type="button" class="text-link-btn js-jump-edit-line" data-line-code="${escapeHtml(ln.code)}">Editar</button>
                         </div>
-                        <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-secondary);" class="tabular">
-                            <span>Ocupación: <strong>${ln.current_occupancy_pct}%</strong> (${ln.annual_ridership_millions}M/año)</span>
-                            <span>Frec: ${ln.frequency_seconds}s · Vel: ${ln.max_speed_kmh} km/h</span>
+                        <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-secondary); gap:6px; flex-wrap:wrap;" class="tabular">
+                            <span>Ocupación: <strong>${occPct}%</strong> · ${ln.annual_ridership_millions}M/año (${Number(dailyPax).toLocaleString("es-MX")}/día)</span>
+                            <span>Frec: ${effFreq}s · ${Number(demandPphpd).toLocaleString("es-MX")}/${Number(effCap).toLocaleString("es-MX")} pax/h</span>
                         </div>
                         <div class="occupancy-bar-track">
-                            <div class="occupancy-bar-fill" style="width:${ln.current_occupancy_pct}%; background:${occColor};"></div>
+                            <div class="occupancy-bar-fill" style="width:${Math.min(100, occPct)}%; background:${occColor};"></div>
                         </div>
-                        <div style="font-size:10.5px; color:var(--text-muted);" class="tabular">
-                            Criterio Geométrico: R mín ${ln.min_curve_radius_m} m · Sobreelevación ${ln.superelevation_mm} mm · Tangente mín ${ln.min_tangent_between_curves_m} m
+                        <div class="metric-dispatch-row tabular">
+                            <span style="font-size:10px; color:var(--text-muted);">${escapeHtml(ln.trip_profile || `R mín ${ln.min_curve_radius_m} m · Vel. ${ln.max_speed_kmh} km/h`)}</span>
+                            ${dispatchBtnHtml}
                         </div>
                     </div>
                 `;
@@ -9778,6 +10044,28 @@
                     return;
                 }
 
+                const dispatchLineBtn = e.target.closest(".js-dispatch-line-trains, .js-dispatch-from-alert");
+                if (dispatchLineBtn) {
+                    e.stopPropagation();
+                    const lCode = dispatchLineBtn.dataset.lineCode;
+                    const extraCnt = Number(dispatchLineBtn.dataset.extraTrains || 2);
+                    const stId = dispatchLineBtn.dataset.stationId ? Number(dispatchLineBtn.dataset.stationId) : null;
+                    if (lCode && typeof DemandAndDispatchEngine !== "undefined") {
+                        await DemandAndDispatchEngine.dispatchForLine(lCode, extraCnt, stId);
+                    }
+                    return;
+                }
+
+                const recallLineBtn = e.target.closest(".js-recall-line-trains");
+                if (recallLineBtn) {
+                    e.stopPropagation();
+                    const lCode = recallLineBtn.dataset.lineCode;
+                    if (lCode && typeof DemandAndDispatchEngine !== "undefined") {
+                        DemandAndDispatchEngine.recallForLine(lCode);
+                    }
+                    return;
+                }
+
                 const openStEdit = e.target.closest(".js-open-station-editor");
                 if (openStEdit) {
                     const stId = Number(openStEdit.dataset.stationId);
@@ -10177,7 +10465,7 @@
 
             // Clic en tarjeta de alerta -> volar a la estación afectada en el mapa
             document.getElementById("pccoAlertsList")?.addEventListener("click", (e) => {
-                if (e.target.closest(".js-toggle-alert")) return;
+                if (e.target.closest(".js-toggle-alert") || e.target.closest(".js-dispatch-from-alert")) return;
                 const card = e.target.closest(".alert-card[data-focus-station-id]");
                 if (!card) return;
                 const stId = Number(card.dataset.focusStationId);
@@ -10186,6 +10474,26 @@
                     const sp = SchematicMapEngine.logicalToSvgCoords(st.x, st.y);
                     SchematicMapEngine.flyToBox(sp.x - 520, sp.y - 360, 1040, 720);
                     this.selectStation(st.id);
+                }
+            });
+
+            // Controles de Demanda Metropolitana 35M y Despacho de Trenes
+            document.getElementById("demandScenarioSelect")?.addEventListener("change", (e) => {
+                if (typeof DemandAndDispatchEngine !== "undefined") {
+                    DemandAndDispatchEngine.setScenario(e.target.value);
+                }
+            });
+            document.getElementById("btnToggleAutoDispatch")?.addEventListener("click", (e) => {
+                if (typeof DemandAndDispatchEngine !== "undefined") {
+                    const on = DemandAndDispatchEngine.toggleAutoDispatch();
+                    e.currentTarget.classList.toggle("active", on);
+                    e.currentTarget.textContent = on ? "🚆 Auto-Refuerzos: ON" : "🚆 Auto-Refuerzos: OFF";
+                    showToast(on ? "Despacho automático de refuerzos activado" : "Despacho automático pausado (solo alertas)");
+                }
+            });
+            document.getElementById("btnDispatchAllOvercrowded")?.addEventListener("click", async () => {
+                if (typeof DemandAndDispatchEngine !== "undefined") {
+                    await DemandAndDispatchEngine.dispatchAllNeeded();
                 }
             });
 
@@ -11189,14 +11497,19 @@
             });
 
             // Accesibilidad por teclado:
-            // '/' enfoca el buscador
+            // '/' enfoca el buscador (y despliega el menú lateral si estaba oculto)
+            // '[' muestra / oculta el menú lateral izquierdo
             // 'Escape' cierra modales y herramientas activas
             // 'Ctrl+Z' / 'Cmd+Z' Deshacer
             // 'Ctrl+Y' / 'Cmd+Y' / 'Ctrl+Shift+Z' Rehacer
             window.addEventListener("keydown", (e) => {
                 if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
                     e.preventDefault();
+                    this.setLeftSidebarCollapsed(false);
                     searchInput?.focus();
+                } else if (e.key === "[" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) {
+                    e.preventDefault();
+                    this.toggleLeftSidebar();
                 } else if (e.key === "Escape") {
                     modalAlert?.classList.add("hidden");
                     dropdown?.classList.add("hidden");
@@ -12170,6 +12483,333 @@
         }
     };
 
+    const DemandAndDispatchEngine = {
+        scenario: "auto",
+        autoDispatchEnabled: true,
+        latestMetricsByLine: new Map(),
+        tickTimer: null,
+
+        getActiveScenarioProfile() {
+            const mx = NetworkStore.getMexicoNowParts();
+            let key = this.scenario || "auto";
+            let mult = 1.0;
+            let label = "Valle Operativo";
+
+            if (key === "auto") {
+                const hr = mx.hour;
+                if (hr >= 6 && hr < 10) {
+                    key = "morning_peak";
+                    mult = 1.24;
+                    label = `Punta Mañana (${mx.timeStr})`;
+                } else if (hr >= 17 && hr < 21) {
+                    key = "evening_peak";
+                    mult = 1.26;
+                    label = `Punta Tarde (${mx.timeStr})`;
+                } else if (hr >= 10 && hr < 17) {
+                    key = "midday";
+                    mult = 0.84;
+                    label = `Valle Mediodía (${mx.timeStr})`;
+                } else {
+                    key = "night";
+                    mult = 0.62;
+                    label = `Nocturno (${mx.timeStr})`;
+                }
+            } else if (key === "morning_peak") {
+                mult = 1.24;
+                label = "Punta Mañana (Periferia → Centro)";
+            } else if (key === "evening_peak") {
+                mult = 1.26;
+                label = "Punta Tarde (Centro → Periferia)";
+            } else if (key === "midday") {
+                mult = 0.80;
+                label = "Valle Mediodía";
+            } else if (key === "surge") {
+                mult = 1.38;
+                label = "Sobredemanda / Evento Masivo";
+            }
+
+            return { key, mult, label };
+        },
+
+        computeLineSnapshot(ln, profile) {
+            const code = String(ln.code);
+            const isConst = ln.status === "construction" || ln.status === "suspended" || (ln.operational_stations_count || 0) < 2;
+            const baseFreq = Math.max(60, Number(ln.frequency_seconds || 180));
+            const opSt = Math.max(2, Number(ln.operational_stations_count || (ln.stops || []).length || 20));
+            const baseFleet = code === "A" ? 24 : Math.max(4, Math.round((opSt * 42) / baseFreq));
+            const extraCount = TrainSimulationEngine.getExtraTrainCount(code);
+            const scaleFactor = (baseFleet + extraCount) / baseFleet;
+            const effectiveFreqSec = Math.max(55, Math.round(baseFreq / scaleFactor));
+
+            const unitCap = ln.unit_capacity || (ln.network_type === "bus_articulado" ? 240 : (code === "A" ? 1650 : 1260));
+            const baseCapPphpd = ln.hourly_capacity_pphpd || Math.round((3600 / baseFreq) * unitCap);
+            const effectiveCapacityPphpd = Math.max(1, Math.round(baseCapPphpd * scaleFactor));
+
+            if (isConst) {
+                return {
+                    lineCode: code,
+                    demandPphpd: 0,
+                    baseCapPphpd,
+                    effectiveCapacityPphpd,
+                    baseOccupancyPct: 0,
+                    liveOccupancyPct: 0,
+                    effectiveFreqSec,
+                    recommendedExtraTrains: 0,
+                    hotspotStation: null
+                };
+            }
+
+            let baseDemandPphpd = Number(ln.peak_hour_pphpd || 0);
+            if (!baseDemandPphpd) {
+                const dailyPax = ((Number(ln.annual_ridership_millions || 120)) * 1_000_000) / 300;
+                const dirSplit = Number(ln.dir_split || 0.58);
+                const mlsRatio = (ln.is_circular || code === "A") ? 0.42 : 0.72;
+                baseDemandPphpd = Math.round(dailyPax * 0.125 * dirSplit * mlsRatio);
+            }
+
+            // Acentuar carga direccional en líneas radiales periferia↔centro durante horas punta
+            let roleBoost = 1.0;
+            const role = String(ln.zone_role || "");
+            if ((profile.key === "morning_peak" || profile.key === "evening_peak") && role.includes("Periferia ↔")) {
+                roleBoost = 1.08;
+            } else if (profile.key === "surge" && (role.includes("Anillo") || role.includes("Núcleo CBD"))) {
+                roleBoost = 1.07;
+            }
+
+            const demandPphpd = Math.round(baseDemandPphpd * profile.mult * roleBoost);
+            const baseOccupancyPct = Math.round((demandPphpd / Math.max(1, baseCapPphpd)) * 100);
+            const liveOccupancyPct = Math.round((demandPphpd / Math.max(1, effectiveCapacityPphpd)) * 100);
+
+            let recommendedExtraTrains = 0;
+            if (liveOccupancyPct >= 95) {
+                const targetCap = effectiveCapacityPphpd * 0.85;
+                const neededRatio = Math.max(0, (demandPphpd / Math.max(1, targetCap)) - 1.0);
+                recommendedExtraTrains = Math.max(1, Math.min(8 - extraCount, Math.ceil((baseFleet + extraCount) * neededRatio)));
+            }
+
+            let hotspotStation = null;
+            for (const sp of (ln.stops || [])) {
+                if (sp.segment_status !== "operational") continue;
+                const st = NetworkStore.stationsById.get(sp.station_id);
+                if (st && (st.is_transfer || !hotspotStation)) {
+                    hotspotStation = st;
+                    if (st.is_transfer) break;
+                }
+            }
+
+            return {
+                lineCode: code,
+                demandPphpd,
+                baseCapPphpd,
+                effectiveCapacityPphpd,
+                baseOccupancyPct,
+                liveOccupancyPct,
+                effectiveFreqSec,
+                recommendedExtraTrains,
+                hotspotStation
+            };
+        },
+
+        evaluateAllLines({ triggerAlerts = true, autoDispatch = true } = {}) {
+            const profile = this.getActiveScenarioProfile();
+            const mx = NetworkStore.getMexicoNowParts();
+            let alertsChanged = false;
+            let totalDispatched = 0;
+            let totalRecalled = 0;
+
+            for (const ln of NetworkStore.lines) {
+                let snap = this.computeLineSnapshot(ln, profile);
+                this.latestMetricsByLine.set(ln.code, snap);
+
+                // Actualizar ocupación visual de trenes en circulación de esa línea
+                for (const tr of TrainSimulationEngine.trains) {
+                    if (tr.lineCode === ln.code && !tr.isReinforcement) {
+                        tr.occupancyPct = Math.min(100, Math.max(20, snap.liveOccupancyPct));
+                    }
+                }
+
+                if (snap.liveOccupancyPct >= 95 && snap.recommendedExtraTrains > 0) {
+                    const existingCrowding = NetworkStore.alerts.find(
+                        a => a.is_active && a.category === "crowding" && a.line_code === ln.code && String(a.id).startsWith("crowd-")
+                    );
+
+                    if (triggerAlerts && !existingCrowding) {
+                        const stObj = snap.hotspotStation;
+                        const stName = stObj ? stObj.name : ln.route_title;
+                        const isCrit = snap.liveOccupancyPct >= 106;
+                        const alertObj = {
+                            id: `crowd-${ln.code}-${Date.now()}`,
+                            title: `Línea ${ln.code} (${stName}): Exceso de pasajeros (${snap.liveOccupancyPct}%)`,
+                            description: `Demanda ${snap.demandPphpd.toLocaleString("es-MX")} pax/h supera capacidad (${snap.effectiveCapacityPphpd.toLocaleString("es-MX")} pax/h). Requiere +${snap.recommendedExtraTrains} unidades.`,
+                            severity: isCrit ? "critical" : "warning",
+                            originalSeverity: isCrit ? "critical" : "warning",
+                            category: "crowding",
+                            category_label: RealtimeAlertEngine.CATEGORY_LABELS.crowding,
+                            line_id: ln.id,
+                            line_code: ln.code,
+                            line_color: ln.color,
+                            station_id: stObj ? stObj.id : null,
+                            station_name: stName,
+                            recommended_extra_trains: snap.recommendedExtraTrains,
+                            speed_factor: isCrit ? 0.80 : 0.90,
+                            delay_seconds: isCrit ? 32 : 16,
+                            is_active: true,
+                            created_at: mx.timeStr,
+                            createdAtMs: Date.now(),
+                            ttlSec: 95,
+                            isRealtimeAuto: true
+                        };
+                        NetworkStore.alerts.unshift(alertObj);
+                        if (NetworkStore.alerts.length > 48) NetworkStore.alerts.length = 48;
+                        alertsChanged = true;
+                        ControlCenterUI.appendTickerEvent(ln.code, ln.color, `Saturación ${snap.liveOccupancyPct}% en ${stName}`);
+                    }
+
+                    if (autoDispatch && this.autoDispatchEnabled) {
+                        const added = TrainSimulationEngine.dispatchExtraTrains(ln.code, snap.recommendedExtraTrains, { rebuildDom: false });
+                        if (added > 0) {
+                            totalDispatched += added;
+                            snap = this.computeLineSnapshot(ln, profile);
+                            this.latestMetricsByLine.set(ln.code, snap);
+                            for (const a of NetworkStore.alerts) {
+                                if (a.is_active && a.category === "crowding" && a.line_code === ln.code) {
+                                    a.is_active = false;
+                                    a.severity = "resolved";
+                                    alertsChanged = true;
+                                }
+                            }
+                            const unitWord = ln.network_type === "bus_articulado" ? "autobuses BRT" : "trenes";
+                            ControlCenterUI.appendTickerEvent(
+                                ln.code,
+                                ln.color,
+                                `Refuerzo enviado: +${added} ${unitWord} (${snap.liveOccupancyPct}% ocupación · cada ${snap.effectiveFreqSec}s)`
+                            );
+                        }
+                    }
+                } else if (snap.liveOccupancyPct < 62 && TrainSimulationEngine.getExtraTrainCount(ln.code) > 0) {
+                    const rem = TrainSimulationEngine.recallExtraTrains(ln.code, 1, { rebuildDom: false });
+                    if (rem > 0) {
+                        totalRecalled += rem;
+                        snap = this.computeLineSnapshot(ln, profile);
+                        this.latestMetricsByLine.set(ln.code, snap);
+                    }
+                }
+            }
+
+            if (totalDispatched > 0 || totalRecalled > 0) {
+                SchematicMapEngine.buildTrainNodes();
+                if (NetworkStore.viewMode === "geo") GeoMapEngine.renderGeoNetwork();
+            }
+            if (alertsChanged) {
+                RealtimeAlertEngine.recomputeLineSpeedFactors();
+                ControlCenterUI.renderAlertsPanel();
+                RealtimeAlertEngine.renderMapBeacons();
+            }
+            ControlCenterUI.renderMetricsTab();
+            return { totalDispatched, totalRecalled };
+        },
+
+        async dispatchForLine(lineCode, count = 2, stationId = null) {
+            const ln = NetworkStore.linesByCode.get(String(lineCode));
+            if (!ln) return;
+            const added = TrainSimulationEngine.dispatchExtraTrains(ln.code, count, { rebuildDom: true });
+            const res = await ApiClient.post(`/api/lines/${encodeURIComponent(ln.code)}/dispatch/`, {
+                extra_trains: Math.max(1, added || count),
+                station_id: stationId,
+                scenario: this.scenario,
+                resolve_crowding: true
+            });
+
+            for (const a of NetworkStore.alerts) {
+                if (a.is_active && a.category === "crowding" && a.line_code === ln.code) {
+                    a.is_active = false;
+                    a.severity = "resolved";
+                }
+            }
+            this.evaluateAllLines({ triggerAlerts: false, autoDispatch: false });
+            RealtimeAlertEngine.recomputeLineSpeedFactors();
+            ControlCenterUI.renderAlertsPanel();
+            RealtimeAlertEngine.renderMapBeacons();
+
+            const snap = this.latestMetricsByLine.get(ln.code);
+            const unitWord = ln.network_type === "bus_articulado" ? "unidades BRT" : "trenes";
+            const msgMode = res.server ? "" : " (local)";
+            showToast(`🚆 +${added || count} ${unitWord} de refuerzo enviados a Línea ${ln.code} · Ocupación ${snap ? snap.liveOccupancyPct : "--"}%${msgMode}`);
+        },
+
+        recallForLine(lineCode) {
+            const removed = TrainSimulationEngine.recallExtraTrains(lineCode, null, { rebuildDom: true });
+            if (removed > 0) {
+                this.evaluateAllLines({ triggerAlerts: false, autoDispatch: false });
+                showToast(`↩ ${removed} unidad(es) de refuerzo de Línea ${lineCode} regresaron a cocheras`);
+            }
+        },
+
+        async dispatchAllNeeded() {
+            let totalSent = 0;
+            let linesBoosted = 0;
+            const profile = this.getActiveScenarioProfile();
+            for (const ln of NetworkStore.lines) {
+                const snap = this.computeLineSnapshot(ln, profile);
+                if (snap.recommendedExtraTrains > 0) {
+                    const added = TrainSimulationEngine.dispatchExtraTrains(ln.code, snap.recommendedExtraTrains, { rebuildDom: false });
+                    if (added > 0) {
+                        totalSent += added;
+                        linesBoosted++;
+                        for (const a of NetworkStore.alerts) {
+                            if (a.is_active && a.category === "crowding" && a.line_code === ln.code) {
+                                a.is_active = false;
+                                a.severity = "resolved";
+                            }
+                        }
+                    }
+                }
+            }
+            await ApiClient.post("/api/demand/auto-dispatch/", {
+                scenario: this.scenario,
+                dispatch: true
+            });
+            if (totalSent > 0) {
+                SchematicMapEngine.buildTrainNodes();
+                if (NetworkStore.viewMode === "geo") GeoMapEngine.renderGeoNetwork();
+                this.evaluateAllLines({ triggerAlerts: false, autoDispatch: false });
+                RealtimeAlertEngine.recomputeLineSpeedFactors();
+                ControlCenterUI.renderAlertsPanel();
+                RealtimeAlertEngine.renderMapBeacons();
+                showToast(`🚆 Despacho masivo PCCO: +${totalSent} unidades enviadas a ${linesBoosted} línea(s) saturadas`);
+            } else {
+                showToast("✓ Todas las líneas operan dentro de capacidad segura (<95%)");
+            }
+        },
+
+        setScenario(nextScenario) {
+            this.scenario = nextScenario || "auto";
+            const { totalDispatched } = this.evaluateAllLines({ triggerAlerts: true, autoDispatch: this.autoDispatchEnabled });
+            const profile = this.getActiveScenarioProfile();
+            showToast(
+                totalDispatched > 0
+                    ? `📊 Escenario ${profile.label}: +${totalDispatched} trenes de refuerzo enviados por demanda`
+                    : `📊 Escenario ${profile.label} aplicado`
+            );
+        },
+
+        toggleAutoDispatch() {
+            this.autoDispatchEnabled = !this.autoDispatchEnabled;
+            if (this.autoDispatchEnabled) {
+                this.evaluateAllLines({ triggerAlerts: true, autoDispatch: true });
+            }
+            return this.autoDispatchEnabled;
+        },
+
+        start() {
+            this.evaluateAllLines({ triggerAlerts: true, autoDispatch: this.autoDispatchEnabled });
+            if (this.tickTimer) clearInterval(this.tickTimer);
+            this.tickTimer = setInterval(() => {
+                this.evaluateAllLines({ triggerAlerts: true, autoDispatch: this.autoDispatchEnabled });
+            }, 8000);
+        }
+    };
+
     async function bootstrap() {
         try {
             ThemeManager.init();
@@ -12184,6 +12824,7 @@
             VisualEditorTools.initActiveLinePicker();
             RealtimeAlertEngine.start();
             WeatherEngine.start();
+            DemandAndDispatchEngine.start();
             requestAnimationFrame((t) => TrainSimulationEngine.step(t));
         } catch (err) {
             console.error("Error inicializando SMyT:", err);

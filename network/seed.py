@@ -52,67 +52,7 @@ def cargar_fuente_cartografica() -> Dict[str, Any]:
     return json.loads(RUTA_RED_JSON.read_text(encoding="utf-8"))
 
 
-DEFAULT_CITY_OUTLINES = [
-    {
-        "code": "zona-meseta-central",
-        "name": "Meseta Central Metropolitana",
-        "zone_type": "urban_core",
-        "color": "#ECEAE2",
-        "opacity": 0.72,
-        "elevation_m": 2248.0,
-        "polygon_points": [
-            [1269.5, 1115.8], [2970.5, 1115.8], [3183.1, 1328.5], [3183.1, 2444.8],
-            [2864.2, 2763.7], [1375.8, 2763.7], [1056.9, 2444.8], [1056.9, 1328.5],
-        ],
-    },
-    {
-        "code": "zona-corredor-industrial-norte",
-        "name": "Corredor Industrial Norte",
-        "zone_type": "industrial",
-        "color": "#E5E9F0",
-        "opacity": 0.78,
-        "elevation_m": 2225.0,
-        "polygon_points": [
-            [1588.5, 796.9], [3874.1, 796.9], [4139.9, 531.1],
-            [4139.9, 212.2], [1694.8, 212.2], [1588.5, 424.8],
-        ],
-    },
-    {
-        "code": "zona-corredor-ecologico-poniente",
-        "name": "Corredor Ecológico Poniente – San Ángel – Greta",
-        "zone_type": "park",
-        "color": "#DCEAD7",
-        "opacity": 0.72,
-        "elevation_m": 2255.0,
-        "polygon_points": [
-            [578.5, 1434.8], [1375.8, 1434.8], [1375.8, 2604.2],
-            [1694.8, 2923.2], [897.4, 2923.2], [578.5, 2604.2],
-        ],
-    },
-    {
-        "code": "zona-terminal-aereo-sur-universidad",
-        "name": "Terminal Aéreo Sur Álvarez Morisot y Ciudad Universitaria",
-        "zone_type": "airport",
-        "color": "#E1ECF7",
-        "opacity": 0.78,
-        "elevation_m": 2242.0,
-        "polygon_points": [
-            [1588.5, 2710.6], [2545.2, 2710.6], [2545.2, 3189.0], [1588.5, 3189.0],
-        ],
-    },
-    {
-        "code": "zona-reserva-bosque-encantado",
-        "name": "Reserva Forestal Bosque Encantado y Sierra Sur",
-        "zone_type": "park",
-        "color": "#DCEAD7",
-        "opacity": 0.75,
-        "elevation_m": 2285.0,
-        "polygon_points": [
-            [1163.2, 3242.1], [3289.4, 3242.1], [3661.5, 3614.2],
-            [3448.9, 3826.8], [1375.8, 3826.8], [1163.2, 3614.2],
-        ],
-    },
-]
+DEFAULT_CITY_OUTLINES = []
 
 MAPA_INFRA_DJANGO = {
     "subterraneo": "subterraneo",

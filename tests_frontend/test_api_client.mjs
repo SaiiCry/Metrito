@@ -1449,4 +1449,168 @@ describe("ApiClient - Persistencia Dual y Modo Offline / GitHub Pages", () => {
         const stuck = [...stallFrames.entries()].filter(([, cnt]) => cnt > 20);
         assert.equal(stuck.length, 0, `Unidades bloqueadas sin moverse: ${stuck.map(x => x[0]).join(", ")}`);
     });
+
+    it("Tramos compartidos Metro + BRT mitad y mitad: automático, colineal y explícito en custom_geometry", async () => {
+        const fs = await import("node:fs");
+        const vm = await import("node:vm");
+        const appCode = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const netData = JSON.parse(fs.readFileSync(new URL("../data/network.json", import.meta.url), "utf8"));
+
+        let domCb = null;
+        const errorsLogged = [];
+        const storage = new Map();
+        const stubClassList = { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false };
+        const makeStubEl = () => ({
+            style: {}, dataset: {}, value: "", innerHTML: "", textContent: "", checked: false,
+            options: [], children: [], classList: stubClassList,
+            addEventListener: () => {}, removeEventListener: () => {},
+            appendChild: () => {}, prepend: () => {}, replaceChildren: () => {}, remove: () => {},
+            setAttribute: () => {}, getAttribute: () => null, removeAttribute: () => {},
+            querySelector: () => null, querySelectorAll: () => [],
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 800 }),
+            closest: () => null
+        });
+        const svgLayers = new Map([
+            ["svgLayerTracks", makeStubEl()],
+            ["svgLayerTrackHits", makeStubEl()],
+            ["svgLayerStations", makeStubEl()],
+            ["svgLayerTerminalBadges", makeStubEl()],
+            ["svgLayerStationTags", makeStubEl()],
+            ["svgLayerLabels", makeStubEl()]
+        ]);
+        const hooks = {};
+        const ctx = {
+            console: { ...console, error: (...args) => errorsLogged.push(args.join(" ")), warn: () => {}, info: () => {}, log: () => {} },
+            Math, Number, String, Array, Object, Map, Set, JSON, Date, Intl, Error, RegExp, performance,
+            __SIMMA_TEST_HOOKS__: hooks,
+            setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+            requestAnimationFrame: () => 0,
+            encodeURIComponent, decodeURIComponent,
+            localStorage: {
+                getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+                setItem: (k, v) => storage.set(k, String(v)),
+                removeItem: (k) => storage.delete(k)
+            },
+            fetch: async () => ({ ok: true, json: async () => JSON.parse(JSON.stringify(netData)) }),
+            document: {
+                documentElement: { getAttribute: () => "light", setAttribute: () => {}, classList: stubClassList },
+                body: { classList: stubClassList, appendChild: () => {} },
+                createElement: makeStubEl, createElementNS: makeStubEl,
+                addEventListener: (ev, fn) => { if (ev === "DOMContentLoaded") domCb = fn; },
+                getElementById: (id) => svgLayers.get(id) || makeStubEl(),
+                querySelector: makeStubEl,
+                querySelectorAll: () => []
+            },
+            window: {
+                location: { hostname: "saiicry.github.io", protocol: "https:", href: "https://saiicry.github.io/Metrito/" },
+                matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+                addEventListener: () => {}
+            }
+        };
+        ctx.globalThis = ctx;
+        vm.runInNewContext(appCode, ctx);
+        await domCb();
+        assert.equal(errorsLogged.length, 0);
+
+        const { NetworkStore, ApiClient, SchematicMapEngine } = hooks;
+        const parsePointsAttr = (str) => str.trim().split(/\s+/).map(p => p.split(",").map(Number));
+
+        // 1. Tramo compartido automático Metro (L1) + BRT (S1) entre dos estaciones en sentido opuesto y con waypoint coincidente
+        const st1 = { id: 99001, code: "st-99001", name: "Split Norte", x: 1000, y: 1000, lat: 19.43, lng: -99.15, lines: ["1", "S1"], is_transfer: true, operational_status: "operational" };
+        const st2 = { id: 99002, code: "st-99002", name: "Split Sur", x: 1200, y: 1000, lat: 19.42, lng: -99.14, lines: ["1", "S1"], is_transfer: true, operational_status: "operational" };
+        const st3 = { id: 99003, code: "st-99003", name: "Split Este", x: 1400, y: 1200, lat: 19.41, lng: -99.13, lines: ["1"], is_transfer: false, operational_status: "operational" };
+        const stMid = { id: 99004, code: "st-99004", name: "Colineal Medio", x: 1300, y: 1100, lat: 19.415, lng: -99.135, lines: ["S1"], is_transfer: false, operational_status: "operational" };
+
+        const testMetro = {
+            id: 901, code: "T1", name: "Metro Prueba", color: "#1144AA", network_type: "metro",
+            line_subtype: "radial", is_circular: false, status: "operational", custom_geometry: {},
+            stops: [
+                { id: 95001, station_id: st1.id, station_code: st1.code, station_name: st1.name, sequence: 0, branch: "main", segment_infrastructure: "subterraneo", segment_status: "operational", waypoints: [[1100, 1040]] },
+                { id: 95002, station_id: st2.id, station_code: st2.code, station_name: st2.name, sequence: 1, branch: "main", segment_infrastructure: "subterraneo", segment_status: "operational", waypoints: [] },
+                { id: 95003, station_id: st3.id, station_code: st3.code, station_name: st3.name, sequence: 2, branch: "main", segment_infrastructure: "subterraneo", segment_status: "operational", waypoints: [] }
+            ]
+        };
+        const testBrt = {
+            id: 902, code: "TS1", name: "BRT Prueba", color: "#CC2222", network_type: "bus_articulado",
+            line_subtype: "alimentadora", is_circular: false, status: "operational", custom_geometry: {},
+            stops: [
+                // Sentido opuesto st2 -> st1 con el mismo waypoint [1100, 1040]
+                { id: 95011, station_id: st2.id, station_code: st2.code, station_name: st2.name, sequence: 0, branch: "main", segment_infrastructure: "superficial", segment_status: "operational", waypoints: [[1100, 1040]] },
+                { id: 95012, station_id: st1.id, station_code: st1.code, station_name: st1.name, sequence: 1, branch: "main", segment_infrastructure: "superficial", segment_status: "operational", waypoints: [] }
+            ]
+        };
+
+        NetworkStore.stations = [st1, st2, st3, stMid];
+        NetworkStore.lines = [testMetro, testBrt];
+        NetworkStore.linesByCode = new Map([[testMetro.code, testMetro], [testBrt.code, testBrt]]);
+        NetworkStore.stationsById = new Map(NetworkStore.stations.map(s => [s.id, s]));
+
+        const sharedMap = SchematicMapEngine.computeSharedEdgeMap();
+        const edgeK = SchematicMapEngine.canonicalEdgeKey(st1.id, st2.id);
+        const mLayout = SchematicMapEngine.resolveSharedEdgeLayout(sharedMap, edgeK, testMetro, "main", 0, testMetro.stops[0], testMetro.stops[1], [[1100, 1040]], 1.0, 15.2);
+        const bLayout = SchematicMapEngine.resolveSharedEdgeLayout(sharedMap, edgeK, testBrt, "main", 0, testBrt.stops[0], testBrt.stops[1], [[1100, 1040]], 1.0, 13.4);
+        assert.equal(mLayout.isMetroBrtSplit, true);
+        assert.equal(bLayout.isMetroBrtSplit, true);
+        assert.equal(mLayout.offset, -4, "Metro se desplaza exactamente -halfW/2 (-4 px)");
+        assert.equal(bLayout.offset, -4, "En sentido opuesto el offset local también es -4 px para quedar al lado contrario del Metro");
+
+        SchematicMapEngine.renderTracksAndStations();
+        let tracksSvg = svgLayers.get("svgLayerTracks").innerHTML;
+        assert.ok(tracksSvg.includes('stroke="#1144AA"'), "Debe dibujar la mitad de color Metro");
+        assert.ok(tracksSvg.includes('stroke="#CC2222"'), "Debe dibujar la mitad de color BRT");
+        assert.ok(tracksSvg.includes('stroke="#FFFFFF"') && tracksSvg.includes('stroke-dasharray="7 5"'), "La mitad BRT debe conservar su raya blanca discontinua");
+
+        // 2. Solapamiento colineal geométrico: Metro st2 -> st3 solapado por BRT st2 -> stMid
+        testBrt.stops.push({
+            id: 95013, station_id: stMid.id, station_code: stMid.code, station_name: stMid.name,
+            sequence: 2, branch: "main", segment_infrastructure: "superficial", segment_status: "operational", waypoints: []
+        });
+        // Reordenar testBrt para ir st1 -> st2 -> stMid (colineal sobre st2 -> st3 en [0, 0.5])
+        testBrt.stops = [
+            { id: 95012, station_id: st1.id, station_code: st1.code, station_name: st1.name, sequence: 0, branch: "main", segment_infrastructure: "superficial", segment_status: "operational", waypoints: [[1100, 1040]] },
+            { id: 95011, station_id: st2.id, station_code: st2.code, station_name: st2.name, sequence: 1, branch: "main", segment_infrastructure: "superficial", segment_status: "operational", waypoints: [] },
+            { id: 95013, station_id: stMid.id, station_code: stMid.code, station_name: stMid.name, sequence: 2, branch: "main", segment_infrastructure: "superficial", segment_status: "operational", waypoints: [] }
+        ];
+        const ovMap = SchematicMapEngine.computeCollinearMetroBrtOverlaps(SchematicMapEngine.computeSharedEdgeMap(), 1.0);
+        const ovMetro = ovMap.get("T1|main|1");
+        const ovBrt = ovMap.get("TS1|main|1");
+        assert.ok(ovMetro && ovMetro.intervals.length === 1);
+        assert.ok(Math.abs(ovMetro.intervals[0][0] - 0) < 0.01 && Math.abs(ovMetro.intervals[0][1] - 0.5) < 0.01);
+        assert.ok(ovBrt && ovBrt.intervals.length === 1);
+
+        // 3. Emparejamiento explícito en custom_geometry.metro_brt_split_segments (aplicar, invertir lados y quitar) + persistencia offline
+        const splitKey = `main|${SchematicMapEngine.canonicalEdgeKey(st2.id, st3.id)}`;
+        const explicitGeom = {
+            metro_brt_split_segments: {
+                [splitKey]: { partner_line_code: "TS1", swap_sides: false }
+            }
+        };
+        const updRes = await ApiClient.post(`/api/lines/${testMetro.code}/update/`, { custom_geometry: explicitGeom });
+        assert.equal(updRes.ok, true);
+        const savedEdits = ApiClient.getStoredEdits();
+        assert.equal(savedEdits.lines.T1.custom_geometry.metro_brt_split_segments[splitKey].partner_line_code, "TS1");
+
+        // Verificar que se dibujan dos mitades desplazadas en lados opuestos y al invertir lados se intercambian
+        testBrt.stops = testBrt.stops.slice(0, 2); // quitar tramo colineal st2->stMid para aislar el explícito en st2->st3
+        SchematicMapEngine.renderTracksAndStations();
+        tracksSvg = svgLayers.get("svgLayerTracks").innerHTML;
+        const matchesBefore = [...tracksSvg.matchAll(/<polyline points="([^"]+)" fill="none" stroke="(#[0-9A-F]{6})" stroke-width="8\.3"/g)];
+        const metroSegBefore = matchesBefore.find(m => m[2] === "#1144AA" && parsePointsAttr(m[1])[1][0] > 1350);
+        const brtSegBefore = matchesBefore.find(m => m[2] === "#CC2222" && parsePointsAttr(m[1])[1][0] > 1350);
+        assert.ok(metroSegBefore && brtSegBefore, "Debe emitir ambas mitades Metro y BRT para el tramo explícito");
+        const metroPtsBefore = parsePointsAttr(metroSegBefore[1]);
+        const brtPtsBefore = parsePointsAttr(brtSegBefore[1]);
+        assert.notDeepEqual(metroPtsBefore, brtPtsBefore, "Las mitades Metro y BRT deben quedar desplazadas a lados opuestos");
+
+        // Invertir lados
+        explicitGeom.metro_brt_split_segments[splitKey].swap_sides = true;
+        await ApiClient.post(`/api/lines/${testMetro.code}/update/`, { custom_geometry: explicitGeom });
+        SchematicMapEngine.renderTracksAndStations();
+        const tracksSwapped = svgLayers.get("svgLayerTracks").innerHTML;
+        const matchesAfter = [...tracksSwapped.matchAll(/<polyline points="([^"]+)" fill="none" stroke="(#[0-9A-F]{6})" stroke-width="8\.3"/g)];
+        const metroSegAfter = matchesAfter.find(m => m[2] === "#1144AA" && parsePointsAttr(m[1])[1][0] > 1350);
+        const brtSegAfter = matchesAfter.find(m => m[2] === "#CC2222" && parsePointsAttr(m[1])[1][0] > 1350);
+        assert.deepEqual(parsePointsAttr(metroSegAfter[1]), brtPtsBefore, "Al invertir lados, el Metro toma exactamente la posición previa del BRT");
+        assert.deepEqual(parsePointsAttr(brtSegAfter[1]), metroPtsBefore, "Al invertir lados, el BRT toma exactamente la posición previa del Metro");
+    });
 });

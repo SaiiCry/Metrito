@@ -1119,56 +1119,42 @@ describe("Autoalineado de Estaciones a Nivel Perfecto y Snap Estricto (0°, 45°
 });
 
 
-describe("Cartografía del Mapa - Ocultamiento por Defecto y Renderizado Condicional", () => {
-    it("NetworkStore inicia con showCityOutlines desactivado por defecto (false)", () => {
-        const store = createNetworkStore();
-        assert.equal(store.showCityOutlines, false, "La cartografía de fondo debe estar deshabilitada por defecto");
+describe("Eliminación de Editar Ciudad y Zonas Urbanas + Controles Mitad y Mitad Metro/BRT", () => {
+    it("HTML, JS y data/network.json ya no contienen Editar Ciudad ni Meseta Central / Corredor Ecológico", async () => {
+        const fs = await import("node:fs");
+        const html = fs.readFileSync(new URL("../network/templates/network/index.html", import.meta.url), "utf8");
+        const appJs = fs.readFileSync(new URL("../network/static/network/js/app.js", import.meta.url), "utf8");
+        const netRaw = fs.readFileSync(new URL("../data/network.json", import.meta.url), "utf8");
+        const netData = JSON.parse(netRaw);
+
+        assert.equal(html.includes('data-edtab="city"'), false, "No debe existir la pestaña Editar Ciudad");
+        assert.equal(html.includes("formEditCity"), false, "No debe existir el formulario formEditCity");
+        assert.equal(html.includes("btnToggleCityZones"), false, "No debe existir el botón Cartografía/zonas");
+        assert.equal(html.includes("svgLayerCityOutlines"), false, "No debe existir la capa svgLayerCityOutlines");
+
+        assert.equal(appJs.includes("renderCityOutlines"), false, "No debe existir renderCityOutlines en app.js");
+        assert.equal(appJs.includes("formEditCity"), false, "No debe existir formEditCity en app.js");
+        assert.equal(appJs.includes("Meseta Central Metropolitana"), false);
+        assert.equal(appJs.includes("Corredor Ecológico Poniente"), false);
+
+        assert.deepEqual(netData.city_outlines || [], [], "data/network.json debe exportar city_outlines vacío");
+        assert.equal(netRaw.includes("Meseta Central Metropolitana"), false);
+        assert.equal(netRaw.includes("Corredor Ecológico Poniente"), false);
     });
 
-    it("renderCityOutlines no genera elementos en el SVG si showCityOutlines es false", () => {
-        const store = createNetworkStore();
-        store.showCityOutlines = false;
-        store.cityOutlines = [
-            { id: 1, name: "Meseta Central Metropolitana", polygon_points: [[100, 100], [200, 100], [200, 200]] },
-            { id: 2, name: "Terminal Aéreo Sur Álvarez Morisot y Ciudad Universitaria", polygon_points: [[300, 300], [400, 300], [400, 400]] }
-        ];
+    it("HTML y CSS incluyen los controles de tramo compartido mitad y mitad Metro + BRT y su leyenda", async () => {
+        const fs = await import("node:fs");
+        const html = fs.readFileSync(new URL("../network/templates/network/index.html", import.meta.url), "utf8");
+        const css = fs.readFileSync(new URL("../network/static/network/css/styles.css", import.meta.url), "utf8");
 
-        const mockLayer = { innerHTML: "previous-content" };
-        function renderOutlines(g, storeRef) {
-            if (!g) return;
-            if (!storeRef.showCityOutlines) {
-                g.innerHTML = "";
-                return;
-            }
-            g.innerHTML = storeRef.cityOutlines.map(z => `<polygon data-zone-id="${z.id}" />`).join("");
-        }
-
-        renderOutlines(mockLayer, store);
-        assert.equal(mockLayer.innerHTML, "", "La capa SVG de zonas cartográficas debe limpiarse a vacío");
-
-        store.showCityOutlines = true;
-        renderOutlines(mockLayer, store);
-        assert.ok(mockLayer.innerHTML.includes('data-zone-id="1"'), "Debe renderizar la zona 1 al activarse");
-        assert.ok(mockLayer.innerHTML.includes('data-zone-id="2"'), "Debe renderizar la zona 2 al activarse");
-    });
-
-    it("la edición de una zona en subtab city activa automáticamente la cartografía si estaba oculta", () => {
-        const store = createNetworkStore();
-        store.showCityOutlines = false;
-
-        function onSubtabSwitch(tab, storeRef) {
-            if (tab === "city") {
-                if (!storeRef.showCityOutlines) {
-                    storeRef.showCityOutlines = true;
-                }
-            }
-        }
-
-        onSubtabSwitch("station", store);
-        assert.equal(store.showCityOutlines, false);
-
-        onSubtabSwitch("city", store);
-        assert.equal(store.showCityOutlines, true, "Al entrar al editor de ciudad debe activar la visibilidad de cartografía");
+        assert.ok(html.includes('id="splitPartnerLineSelect"'));
+        assert.ok(html.includes('id="btnApplyMetroBrtSplit"'));
+        assert.ok(html.includes('id="btnSwapMetroBrtSides"'));
+        assert.ok(html.includes('id="btnClearMetroBrtSplit"'));
+        assert.ok(html.includes('id="metroBrtSplitStatus"'));
+        assert.ok(html.includes("sample-metro-brt-split"));
+        assert.ok(css.includes(".sample-metro-brt-split"));
+        assert.ok(css.includes(".metro-brt-split-section"));
     });
 });
 

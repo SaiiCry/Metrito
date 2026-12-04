@@ -2,14 +2,14 @@
  * SMyT · Sistema de Metro y Transporte — Arquitectura Frontend y Motor de Tiempo Real
  *
  * Estructura modular:
- * 1. NetworkStore: Estado centralizado de datos (estaciones, líneas, horarios, polígonos, alertas)
+ * 1. NetworkStore: Estado centralizado de datos (estaciones, líneas, horarios, alertas)
  *    estrictamente desacoplado de la capa de visualización.
  * 2. TrainSimulationEngine: Simulación física cinemática a 60 fps de trenes de Metro y
  *    autobuses articulados, incluyendo inversión en terminales, circuito cerrado en Línea A
  *    (Ordinario 150 s en 124 estaciones + Premium 300 s en 20 estaciones clave) y respeto
  *    de tramos clausurados (Línea C: 21 operativas / 13 cerradas permanentemente).
  * 3. SchematicMapEngine: Renderizador vectorial SVG interactivo (13020 x 4700) con zoom/pan,
- *    simbología de ingeniería civil y edición cartográfica arrastrando nodos y polígonos.
+ *    simbología de ingeniería civil y edición cartográfica arrastrando nodos y trazos.
  * 4. GeoMapEngine: Vista geográfica alternativa sobre Leaflet con coordenadas (lat, lng).
  * 5. BlueprintRenderer: Generador de corte transversal arquitectónico/ingenieril en SVG.
  */
@@ -21,7 +21,6 @@
     // 1. ESTADO DE DATOS DE LA RED (Separado de la lógica de visualización)
     // =========================================================================
     const NetworkStore = {
-        cityOutlines: [],
         lines: [],
         linesByCode: new Map(),
         stations: [],
@@ -38,7 +37,6 @@
         infraFilter: "all",          // 'all' | 'subterraneo' | 'tunel_profundo' | 'superficial' | 'elevado' | 'closed_permanent' | 'construction'
         isolatedLineCode: null,      // Código de línea aislada o null
         showLabels: true,
-        showCityOutlines: false,
         editMode: false,
         trackWidthScale: 1.0,
         distanceScale: 1.0,
@@ -155,7 +153,6 @@
         },
 
         hydrate(data) {
-            this.cityOutlines = data.city_outlines || [];
             this.lines = data.lines || [];
             this.stations = data.stations || [];
             const prevById = new Map((this.alerts || []).map(a => [String(a.id), a]));
@@ -809,12 +806,11 @@
                     lines: obj?.lines || {},
                     createdStations: Array.isArray(obj?.createdStations) ? obj.createdStations : [],
                     createdLines: Array.isArray(obj?.createdLines) ? obj.createdLines : [],
-                    cityOutlines: obj?.cityOutlines || {},
                     deletedStations: Array.isArray(obj?.deletedStations) ? obj.deletedStations : [],
                     transferCorridors: Array.isArray(obj?.transferCorridors) ? obj.transferCorridors : []
                 };
             } catch (e) {
-                return { stations: {}, lines: {}, createdStations: [], createdLines: [], cityOutlines: {}, deletedStations: [], transferCorridors: [] };
+                return { stations: {}, lines: {}, createdStations: [], createdLines: [], deletedStations: [], transferCorridors: [] };
             }
         },
 
@@ -998,19 +994,7 @@
                 }
             }
 
-            // 5. Polígonos urbanos
-            if (edits.cityOutlines && typeof edits.cityOutlines === "object") {
-                for (const [idStr, patch] of Object.entries(edits.cityOutlines)) {
-                    const id = Number(idStr);
-                    const outline = (NetworkStore.cityOutlines || []).find(o => o.id === id);
-                    if (outline) {
-                        Object.assign(outline, patch);
-                        applied = true;
-                    }
-                }
-            }
-
-            // 6. Pasillos de correspondencia peatonal
+            // 5. Pasillos de correspondencia peatonal
             if (Array.isArray(edits.transferCorridors) && edits.transferCorridors.length > 0) {
                 for (const corr of edits.transferCorridors) {
                     NetworkStore.addTransferCorridor(corr);
@@ -3028,22 +3012,7 @@
                 }
             }
 
-            // K) Actualizar polígono urbano
-            if (endpoint.includes("/city-outlines/") && endpoint.includes("/update/")) {
-                const match = endpoint.match(/\/city-outlines\/(\d+)\/update\//);
-                const outId = match ? Number(match[1]) : 0;
-                const outline = (NetworkStore.cityOutlines || []).find(o => o.id === outId);
-                if (outline) {
-                    if (payload.polygon_points) outline.polygon_points = payload.polygon_points;
-                    if (updateStorage) {
-                        edits.cityOutlines[outId] = { polygon_points: outline.polygon_points };
-                        this.saveStoredEdits(edits);
-                    }
-                    return { ok: true, server: false, id: outId };
-                }
-            }
-
-            // L) Guardar capa
+            // K) Guardar capa
             if (endpoint.includes("/editor/save/") || endpoint.includes("/user-edits/save/")) {
                 this.saveStoredEdits(edits);
                 return {
@@ -4927,27 +4896,40 @@
             let offX = 0;
             let offY = 0;
             let usedSharedOffset = false;
+            let sharedLayout = null;
 
-            if (!concentricPts && visible && matchesInfra && wps.length === 0 && sharedEdgeMap && hasMap) {
+            if (!concentricPts && visible && matchesInfra && hasMap) {
                 const edgeKey = typeof SchematicMapEngine.canonicalEdgeKey === "function"
                     ? SchematicMapEngine.canonicalEdgeKey(fromId, toId)
                     : `${String(fromId) <= String(toId) ? fromId : toId}:${String(fromId) <= String(toId) ? toId : fromId}`;
-                const edgeList = sharedEdgeMap.get(edgeKey);
-                if (edgeList && edgeList.length > 1) {
-                    const segTag = `${line.code}|${branchName}|${origIndex}`;
-                    const idxInEdge = edgeList.indexOf(segTag);
-                    if (idxInEdge >= 0) {
-                        usedSharedOffset = true;
-                        const dirSign = String(fromId) <= String(toId) ? 1 : -1;
-                        const dx = x2 - x1;
-                        const dy = y2 - y1;
-                        const len = Math.hypot(dx, dy) || 1;
-                        const nx = (-dy / len) * dirSign;
-                        const ny = (dx / len) * dirSign;
-                        const latOffLogical = ((idxInEdge - (edgeList.length - 1) / 2) * (baseWidth * 0.52)) / dScale;
-                        offX = nx * latOffLogical;
-                        offY = ny * latOffLogical;
+                if (sharedEdgeMap && typeof SchematicMapEngine.resolveSharedEdgeLayout === "function") {
+                    sharedLayout = SchematicMapEngine.resolveSharedEdgeLayout(
+                        sharedEdgeMap, edgeKey, line, branchName, origIndex, s1, s2, wps, widthScale, baseWidth
+                    );
+                }
+                if (!sharedLayout && typeof SchematicMapEngine.getExplicitMetroBrtSplit === "function") {
+                    const expSplit = SchematicMapEngine.getExplicitMetroBrtSplit(line, branchName, s1, s2);
+                    if (expSplit) {
+                        const combinedWidth = (expSplit.metroLine.code === "A" ? 21.0 : 16.0) * widthScale;
+                        const halfW = combinedWidth / 2;
+                        const metroSide = expSplit.swapSides ? 1 : -1;
+                        const mySide = isBrt ? -metroSide : metroSide;
+                        const signedOff = mySide * (halfW / 2);
+                        sharedLayout = {
+                            isMetroBrtSplit: true,
+                            offset: signedOff,
+                            radialOffset: signedOff
+                        };
                     }
+                }
+                if (sharedLayout) {
+                    usedSharedOffset = true;
+                    const latOffLogical = sharedLayout.offset / dScale;
+                    const dx = x2 - x1;
+                    const dy = y2 - y1;
+                    const len = Math.hypot(dx, dy) || 1;
+                    offX = (-dy / len) * latOffLogical;
+                    offY = (dx / len) * latOffLogical;
                 }
             }
 
@@ -4962,7 +4944,7 @@
                 usedSharedOffset
             };
 
-            if (circularRingGeom && wps.length === 0 && !usedSharedOffset && !concentricPts) {
+            if (circularRingGeom && wps.length === 0 && !concentricPts && (!usedSharedOffset || sharedLayout?.isMetroBrtSplit)) {
                 const chordLen = Math.hypot(x2 - x1, y2 - y1);
                 if (chordLen > 0.5 && chordLen <= circularRingGeom.R * 1.999) {
                     const ang1 = Math.atan2(y1 - circularRingGeom.cy, x1 - circularRingGeom.cx);
@@ -4972,27 +4954,37 @@
                         : ((ang1 - ang2 + Math.PI * 2) % (Math.PI * 2));
                     if (delta > 0.001 && delta < Math.PI * 1.95) {
                         const dAng = circularRingGeom.sweep === 1 ? delta : -delta;
-                        const r1 = Math.hypot(x1 - circularRingGeom.cx, y1 - circularRingGeom.cy);
-                        const r2 = Math.hypot(x2 - circularRingGeom.cx, y2 - circularRingGeom.cy);
+                        const radialShift = sharedLayout?.isMetroBrtSplit ? (sharedLayout.radialOffset / dScale) : 0;
+                        const effectiveR = Math.max(10, circularRingGeom.R + radialShift);
+                        const r1 = Math.hypot(x1 - circularRingGeom.cx, y1 - circularRingGeom.cy) + radialShift;
+                        const r2 = Math.hypot(x2 - circularRingGeom.cx, y2 - circularRingGeom.cy) + radialShift;
                         return {
                             ...baseSeg,
                             kind: "arc",
                             cx: circularRingGeom.cx,
                             cy: circularRingGeom.cy,
-                            R: circularRingGeom.R,
+                            R: effectiveR,
                             a1: ang1,
                             dAng,
                             r1,
                             r2,
-                            lengthPx: Math.max(1.0, Math.abs(dAng) * circularRingGeom.R)
+                            lengthPx: Math.max(1.0, Math.abs(dAng) * effectiveR)
                         };
                     }
                 }
             }
 
-            const rawPts = concentricPts
-                ? concentricPts.map(pt => [pt[0], pt[1]])
-                : [[x1 + offX, y1 + offY], ...wps.map(wp => [wp[0] + offX, wp[1] + offY]), [x2 + offX, y2 + offY]];
+            let rawPts;
+            if (concentricPts) {
+                rawPts = concentricPts.map(pt => [pt[0], pt[1]]);
+            } else {
+                const basePts = [[x1, y1], ...wps.map(wp => [wp[0], wp[1]]), [x2, y2]];
+                if (sharedLayout && typeof SchematicMapEngine.offsetPolylinePoints === "function") {
+                    rawPts = SchematicMapEngine.offsetPolylinePoints(basePts, sharedLayout.offset / dScale);
+                } else {
+                    rawPts = basePts.map(pt => [pt[0] + offX, pt[1] + offY]);
+                }
+            }
 
             const pts = [rawPts[0]];
             for (let k = 1; k < rawPts.length; k++) {
@@ -6242,10 +6234,7 @@
             this.dragRafId = raf(() => {
                 this.dragRafId = null;
                 if (!this.dragTarget) return;
-                if (this.dragTarget.type === "polygon") {
-                    this.renderCityOutlines();
-                    this.renderEditHandles();
-                } else if (this.dragTarget.type === "corridor_waypoint") {
+                if (this.dragTarget.type === "corridor_waypoint") {
                     this.renderCorridors();
                     this.renderEditHandles();
                 } else {
@@ -6426,56 +6415,10 @@
 
         renderAll() {
             this.renderGrid();
-            this.renderCityOutlines();
             this.renderTracksAndStations();
             this.renderCorridors();
             this.buildTrainNodes();
             this.renderEditHandles();
-        },
-
-        renderCityOutlines() {
-            const g = document.getElementById("svgLayerCityOutlines");
-            if (!g) return;
-            if (!NetworkStore.showCityOutlines) {
-                g.innerHTML = "";
-                return;
-            }
-            let html = "";
-            for (const zone of NetworkStore.cityOutlines) {
-                if (!zone.polygon_points || zone.polygon_points.length < 3) continue;
-                const pts = zone.polygon_points.map(p => {
-                    const sp = this.logicalToSvgCoords(p[0], p[1]);
-                    return `${sp.x.toFixed(1)},${sp.y.toFixed(1)}`;
-                }).join(" ");
-                const rawCx = zone.polygon_points.reduce((acc, p) => acc + p[0], 0) / zone.polygon_points.length;
-                const rawCy = zone.polygon_points.reduce((acc, p) => acc + p[1], 0) / zone.polygon_points.length;
-                const spCenter = this.logicalToSvgCoords(rawCx, rawCy);
-                const cx = spCenter.x;
-                const cy = spCenter.y;
-                const isWater = zone.zone_type === "water";
-                const waterClass = isWater ? " city-zone-water" : "";
-                const polyFill = isWater ? "#DCEEFA" : zone.color;
-                const polyOpacity = isWater ? 0.95 : zone.opacity;
-                const polyStroke = isWater ? "#BAE6FD" : "#94A3B8";
-                const polyStrokeWidth = isWater ? 2.4 : 1.8;
-                const polyDash = isWater ? "none" : (zone.zone_type === 'metropolitan' ? '12 8' : '8 6');
-                html += `
-                    <g class="city-zone-group${waterClass}" data-zone-id="${zone.id}">
-                        <polygon points="${pts}"
-                            fill="${polyFill}"
-                            fill-opacity="${polyOpacity}"
-                            stroke="${polyStroke}"
-                            stroke-width="${polyStrokeWidth}"
-                            stroke-opacity="${isWater ? 1.0 : 0.45}"
-                            stroke-dasharray="${polyDash}" />
-                        <text x="${cx.toFixed(0)}" y="${cy.toFixed(0)}"
-                            fill="${isWater ? '#0284C7' : '#475569'}" fill-opacity="0.75"
-                            font-size="16" font-weight="700" letter-spacing="0.08em" text-anchor="middle"
-                            pointer-events="none">${escapeHtml(zone.name)}</text>
-                    </g>
-                `;
-            }
-            g.innerHTML = html;
         },
 
         computeTerminalBadgeVector(st, line) {
@@ -7161,6 +7104,106 @@
             return this.computeConcentricParallelArcPoints(st1, st2, ringA, radialOffsetLogical, -1);
         },
 
+        canonicalWaypoints(s1Id, s2Id, wps) {
+            const clean = sanitizeWaypoints(wps);
+            if (clean.length === 0) return [];
+            const id1 = String(normStationId(s1Id));
+            const id2 = String(normStationId(s2Id));
+            return id1 <= id2 ? clean : [...clean].reverse();
+        },
+
+        waypointsMatchCanonical(wpsA, wpsB, tol = 4.0) {
+            const a = Array.isArray(wpsA) ? wpsA : [];
+            const b = Array.isArray(wpsB) ? wpsB : [];
+            if (a.length !== b.length) return false;
+            for (let k = 0; k < a.length; k++) {
+                if (Math.hypot(a[k][0] - b[k][0], a[k][1] - b[k][1]) > tol) return false;
+            }
+            return true;
+        },
+
+        offsetPolylinePoints(pts, offsetDist) {
+            if (!Array.isArray(pts) || pts.length < 2 || Math.abs(offsetDist) < 1e-4) {
+                return Array.isArray(pts) ? pts.map(p => [p[0], p[1]]) : [];
+            }
+            const clean = [pts[0]];
+            for (let k = 1; k < pts.length; k++) {
+                const prev = clean[clean.length - 1];
+                if (Math.hypot(pts[k][0] - prev[0], pts[k][1] - prev[1]) >= 1e-3 || k === pts.length - 1) {
+                    clean.push(pts[k]);
+                }
+            }
+            const m = clean.length;
+            if (m < 2) return pts.map(p => [p[0], p[1]]);
+            const normals = [];
+            for (let i = 0; i < m - 1; i++) {
+                const dx = clean[i + 1][0] - clean[i][0];
+                const dy = clean[i + 1][1] - clean[i][1];
+                const len = Math.hypot(dx, dy) || 1;
+                normals.push([-dy / len, dx / len]);
+            }
+            const out = [];
+            out.push([
+                clean[0][0] + normals[0][0] * offsetDist,
+                clean[0][1] + normals[0][1] * offsetDist
+            ]);
+            const maxMiter = 2.2 * Math.abs(offsetDist);
+            for (let i = 1; i < m - 1; i++) {
+                const n1 = normals[i - 1];
+                const n2 = normals[i];
+                const dot = n1[0] * n2[0] + n1[1] * n2[1];
+                const denom = 1 + dot;
+                if (denom > 0.25) {
+                    let mx = ((n1[0] + n2[0]) * offsetDist) / denom;
+                    let my = ((n1[1] + n2[1]) * offsetDist) / denom;
+                    const mLen = Math.hypot(mx, my);
+                    if (mLen > maxMiter && mLen > 1e-6) {
+                        mx = (mx / mLen) * maxMiter;
+                        my = (my / mLen) * maxMiter;
+                    }
+                    out.push([clean[i][0] + mx, clean[i][1] + my]);
+                } else {
+                    const ax = n1[0] + n2[0];
+                    const ay = n1[1] + n2[1];
+                    const alen = Math.hypot(ax, ay) || 1;
+                    out.push([
+                        clean[i][0] + (ax / alen) * offsetDist,
+                        clean[i][1] + (ay / alen) * offsetDist
+                    ]);
+                }
+            }
+            out.push([
+                clean[m - 1][0] + normals[m - 2][0] * offsetDist,
+                clean[m - 1][1] + normals[m - 2][1] * offsetDist
+            ]);
+            return out;
+        },
+
+        offsetCircularArcPath(p1, p2, circularRingGeom, radialOffset = 0) {
+            if (!circularRingGeom) return null;
+            const chordLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+            const rEff = Math.max(10, circularRingGeom.svgR + (radialOffset || 0));
+            if (chordLen <= 0.5 || chordLen > circularRingGeom.svgR * 1.999) return null;
+            const ang1 = Math.atan2(p1.y - circularRingGeom.svgCy, p1.x - circularRingGeom.svgCx);
+            const ang2 = Math.atan2(p2.y - circularRingGeom.svgCy, p2.x - circularRingGeom.svgCx);
+            const delta = circularRingGeom.sweep === 1
+                ? ((ang2 - ang1 + Math.PI * 2) % (Math.PI * 2))
+                : ((ang1 - ang2 + Math.PI * 2) % (Math.PI * 2));
+            if (delta <= 0.001 || delta >= Math.PI * 1.95) return null;
+            const largeArc = delta > Math.PI ? 1 : 0;
+            const sp1x = circularRingGeom.svgCx + rEff * Math.cos(ang1);
+            const sp1y = circularRingGeom.svgCy + rEff * Math.sin(ang1);
+            const sp2x = circularRingGeom.svgCx + rEff * Math.cos(ang2);
+            const sp2y = circularRingGeom.svgCy + rEff * Math.sin(ang2);
+            const rStr = rEff.toFixed(1);
+            return {
+                d: `M ${sp1x.toFixed(1)} ${sp1y.toFixed(1)} A ${rStr} ${rStr} 0 ${largeArc} ${circularRingGeom.sweep} ${sp2x.toFixed(1)} ${sp2y.toFixed(1)}`,
+                ang1,
+                delta,
+                rEff
+            };
+        },
+
         computeSharedEdgeMap() {
             const sharedEdgeMap = new Map();
             for (const line of NetworkStore.lines) {
@@ -7179,14 +7222,221 @@
                         const s1 = stops[i];
                         const s2 = stops[(i + 1) % n];
                         if (!this.isSegmentMatchingInfraFilter(s1)) continue;
-                        if (sanitizeWaypoints(s1.waypoints).length > 0) continue;
-                        const edgeKey = this.canonicalEdgeKey(s1.station_id, s2.station_id);
+                        const wps = sanitizeWaypoints(s1.waypoints);
+                        const fromId = normStationId(s1.station_id);
+                        const toId = normStationId(s2.station_id);
+                        const edgeKey = this.canonicalEdgeKey(fromId, toId);
                         if (!sharedEdgeMap.has(edgeKey)) sharedEdgeMap.set(edgeKey, []);
-                        sharedEdgeMap.get(edgeKey).push(`${line.code}|${branchName}|${i}`);
+                        sharedEdgeMap.get(edgeKey).push({
+                            tag: `${line.code}|${branchName}|${i}`,
+                            lineCode: String(line.code),
+                            branchName,
+                            segIdx: i,
+                            networkType: line.network_type || "metro",
+                            isBrt: line.network_type === "bus_articulado",
+                            fromStationId: fromId,
+                            toStationId: toId,
+                            canonicalWps: this.canonicalWaypoints(fromId, toId, wps),
+                            hasWaypoints: wps.length > 0
+                        });
                     }
                 }
             }
             return sharedEdgeMap;
+        },
+
+        resolveSharedEdgeLayout(sharedEdgeMap, edgeKey, line, branchName, segIdx, s1, s2, wps, widthScale = 1.0, baseWidth = 15.2) {
+            if (!sharedEdgeMap || !edgeKey) return null;
+            const rawList = sharedEdgeMap.get(edgeKey);
+            if (!rawList || rawList.length < 2) return null;
+            const myCanonWps = this.canonicalWaypoints(s1.station_id, s2.station_id, wps);
+            const group = rawList.filter(e => this.waypointsMatchCanonical(e.canonicalWps, myCanonWps, 4.0));
+            if (group.length < 2) return null;
+
+            const segTag = `${line.code}|${branchName}|${segIdx}`;
+            const idxInGroup = group.findIndex(e => e.tag === segTag);
+            if (idxInGroup < 0) return null;
+
+            const metroEntries = group.filter(e => !e.isBrt);
+            const brtEntries = group.filter(e => e.isBrt);
+
+            if (metroEntries.length >= 1 && brtEntries.length >= 1) {
+                const refEntry = metroEntries[0];
+                const fromId = normStationId(s1.station_id);
+                const toId = normStationId(s2.station_id);
+                const dirFactor = (fromId === refEntry.fromStationId && toId === refEntry.toStationId) ? 1 : -1;
+                const hasLineA = metroEntries.some(e => e.lineCode === "A");
+                const combinedWidth = (hasLineA ? 21.0 : 16.0) * widthScale;
+                const halfW = combinedWidth / 2;
+                const isBrt = line.network_type === "bus_articulado";
+
+                let refOffset;
+                let laneWidth;
+                if (metroEntries.length === 1 && brtEntries.length === 1) {
+                    refOffset = isBrt ? (halfW / 2) : (-halfW / 2);
+                    laneWidth = halfW + 0.3 * widthScale;
+                } else {
+                    const subList = isBrt ? brtEntries : metroEntries;
+                    const subIdx = Math.max(0, subList.findIndex(e => e.tag === segTag));
+                    const subCount = subList.length;
+                    laneWidth = Math.max(4.5 * widthScale, (halfW / subCount) + 0.25 * widthScale);
+                    const distFromCenter = ((subIdx + 0.5) / subCount) * halfW;
+                    refOffset = (isBrt ? 1 : -1) * distFromCenter;
+                }
+
+                return {
+                    isMetroBrtSplit: true,
+                    offset: refOffset * dirFactor,
+                    radialOffset: isBrt ? Math.abs(refOffset) : -Math.abs(refOffset),
+                    laneWidth,
+                    combinedWidth,
+                    halfW,
+                    brtStripeWidth: Math.max(1.8, Math.min(2.6, laneWidth * 0.28)) * widthScale,
+                    emitCasing: idxInGroup === 0
+                };
+            }
+
+            if (myCanonWps.length > 0) return null;
+            const dirSign = String(normStationId(s1.station_id)) <= String(normStationId(s2.station_id)) ? 1 : -1;
+            const offset = dirSign * (idxInGroup - (group.length - 1) / 2) * (baseWidth * 0.52);
+            return {
+                isMetroBrtSplit: false,
+                offset,
+                radialOffset: 0,
+                laneWidth: baseWidth,
+                combinedWidth: baseWidth,
+                halfW: baseWidth / 2,
+                brtStripeWidth: 3.8 * widthScale,
+                emitCasing: true
+            };
+        },
+
+        getExplicitMetroBrtSplit(line, branchName, s1, s2) {
+            const map = line?.custom_geometry?.metro_brt_split_segments;
+            if (!map || typeof map !== "object") return null;
+            const edgeKey = this.canonicalEdgeKey(s1.station_id, s2.station_id);
+            const specificKey = `${branchName || "main"}|${edgeKey}`;
+            const entry = map[specificKey] || map[edgeKey];
+            if (!entry || !entry.partner_line_code) return null;
+            const partnerLine = NetworkStore.linesByCode.get(String(entry.partner_line_code));
+            if (!partnerLine) return null;
+            const lineIsBrt = line.network_type === "bus_articulado";
+            const partnerIsBrt = partnerLine.network_type === "bus_articulado";
+            if (lineIsBrt === partnerIsBrt) return null;
+            if (!this.isLineVisible(partnerLine)) return null;
+            return {
+                partnerLine,
+                metroLine: lineIsBrt ? partnerLine : line,
+                brtLine: lineIsBrt ? line : partnerLine,
+                swapSides: Boolean(entry.swap_sides)
+            };
+        },
+
+        computeCollinearMetroBrtOverlaps(sharedEdgeMap, widthScale = 1.0) {
+            const overlapMap = new Map();
+            const metroSegs = [];
+            const brtSegs = [];
+            const ringAGeom = this.getLineARingGeometry();
+
+            for (const line of NetworkStore.lines) {
+                if (!this.isLineVisible(line)) continue;
+                const isBrt = line.network_type === "bus_articulado";
+                const branches = new Map();
+                for (const stop of (line.stops || [])) {
+                    const bKey = stop.branch || "main";
+                    if (!branches.has(bKey)) branches.set(bKey, []);
+                    branches.get(bKey).push(stop);
+                }
+                for (const [branchName, stops] of branches.entries()) {
+                    const n = stops.length;
+                    if (n < 2) continue;
+                    const limit = (line.is_circular && branchName === "main") ? n : n - 1;
+                    if (line.is_circular && branchName === "main" && this.detectCircularRingGeometry(line, stops)) continue;
+                    for (let i = 0; i < limit; i++) {
+                        const s1 = stops[i];
+                        const s2 = stops[(i + 1) % n];
+                        if (!this.isSegmentMatchingInfraFilter(s1)) continue;
+                        if (sanitizeWaypoints(s1.waypoints).length > 0) continue;
+                        if (this.getSegmentConcentricArcPoints(line, branchName, stops, i, ringAGeom)) continue;
+                        const edgeKey = this.canonicalEdgeKey(s1.station_id, s2.station_id);
+                        if (sharedEdgeMap && this.resolveSharedEdgeLayout(sharedEdgeMap, edgeKey, line, branchName, i, s1, s2, [], widthScale)?.isMetroBrtSplit) {
+                            continue;
+                        }
+                        if (this.getExplicitMetroBrtSplit(line, branchName, s1, s2)) continue;
+                        const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id)) || s1;
+                        const st2 = NetworkStore.stationsById.get(normStationId(s2.station_id)) || s2;
+                        const p1 = this.logicalToSvgCoords(st1.x, st1.y);
+                        const p2 = this.logicalToSvgCoords(st2.x, st2.y);
+                        const dx = p2.x - p1.x;
+                        const dy = p2.y - p1.y;
+                        const len = Math.hypot(dx, dy);
+                        if (len < 10) continue;
+                        const segObj = {
+                            tag: `${line.code}|${branchName}|${i}`,
+                            lineCode: String(line.code),
+                            isBrt,
+                            x1: p1.x, y1: p1.y,
+                            x2: p2.x, y2: p2.y,
+                            dx, dy, len,
+                            ux: dx / len, uy: dy / len,
+                            nx: -dy / len, ny: dx / len
+                        };
+                        if (isBrt) brtSegs.push(segObj);
+                        else metroSegs.push(segObj);
+                    }
+                }
+            }
+
+            if (metroSegs.length === 0 || brtSegs.length === 0) return overlapMap;
+            const maxPerp = 6.5 * widthScale;
+
+            const addInterval = (tag, lo, hi, refNx, refNy, combinedWidth, isBrt) => {
+                if (hi - lo <= 0.005) return;
+                if (!overlapMap.has(tag)) {
+                    overlapMap.set(tag, { isBrt, refNx, refNy, combinedWidth, halfW: combinedWidth / 2, intervals: [] });
+                }
+                const rec = overlapMap.get(tag);
+                rec.intervals.push([lo, hi]);
+            };
+
+            for (const m of metroSegs) {
+                for (const b of brtSegs) {
+                    const cosA = Math.abs(m.ux * b.ux + m.uy * b.uy);
+                    if (cosA < 0.996) continue;
+                    const d1 = Math.abs((b.x1 - m.x1) * m.nx + (b.y1 - m.y1) * m.ny);
+                    const d2 = Math.abs((b.x2 - m.x1) * m.nx + (b.y2 - m.y1) * m.ny);
+                    if (d1 > maxPerp || d2 > maxPerp) continue;
+                    const tm1 = ((b.x1 - m.x1) * m.ux + (b.y1 - m.y1) * m.uy) / m.len;
+                    const tm2 = ((b.x2 - m.x1) * m.ux + (b.y2 - m.y1) * m.uy) / m.len;
+                    const loM = Math.max(0, Math.min(tm1, tm2));
+                    const hiM = Math.min(1, Math.max(tm1, tm2));
+                    if ((hiM - loM) * m.len < 10.0) continue;
+
+                    const tb1 = ((m.x1 - b.x1) * b.ux + (m.y1 - b.y1) * b.uy) / b.len;
+                    const tb2 = ((m.x2 - b.x1) * b.ux + (m.y2 - b.y1) * b.uy) / b.len;
+                    const loB = Math.max(0, Math.min(tb1, tb2));
+                    const hiB = Math.min(1, Math.max(tb1, tb2));
+                    if ((hiB - loB) * b.len < 10.0) continue;
+
+                    const combinedWidth = (m.lineCode === "A" ? 21.0 : 16.0) * widthScale;
+                    addInterval(m.tag, loM, hiM, m.nx, m.ny, combinedWidth, false);
+                    addInterval(b.tag, loB, hiB, m.nx, m.ny, combinedWidth, true);
+                }
+            }
+
+            for (const rec of overlapMap.values()) {
+                rec.intervals.sort((a, b) => a[0] - b[0]);
+                const merged = [];
+                for (const iv of rec.intervals) {
+                    if (merged.length === 0 || iv[0] > merged[merged.length - 1][1] + 0.005) {
+                        merged.push([iv[0], iv[1]]);
+                    } else {
+                        merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], iv[1]);
+                    }
+                }
+                rec.intervals = merged;
+            }
+            return overlapMap;
         },
 
         renderTracksAndStations() {
@@ -7205,12 +7455,105 @@
             const widthScale = NetworkStore.trackWidthScale || 1.0;
             const visibleTrackSegs = [];
 
-            // Pre-calcular tramos compartidos por 2+ líneas y geometría de Línea A para arcos concéntricos
+            // Pre-calcular tramos compartidos por 2+ líneas, solapamientos colineales Metro+BRT y Línea A
             const sharedEdgeMap = this.computeSharedEdgeMap();
             this._lastSharedEdgeMap = sharedEdgeMap;
+            const collinearOverlapMap = this.computeCollinearMetroBrtOverlaps(sharedEdgeMap, widthScale);
             const ringAGeom = this.getLineARingGeometry();
 
-            // 1. Renderizar trazados por línea y segmento con uniones limpias y paralelismo en tramos compartidos
+            const emitHalfLaneTrack = (geomFn, {
+                color,
+                laneWidth,
+                segOpacity,
+                isBrtLane,
+                isClosed,
+                isConst,
+                infra,
+                brtStripeWidth
+            }) => {
+                if (isClosed) {
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="#F5D0D0" stroke-width="${(laneWidth + 1.4).toFixed(1)}" stroke-opacity="${segOpacity * 0.9}" stroke-linecap="butt" stroke-linejoin="round"`
+                    );
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="#9B2C2C" stroke-width="${(laneWidth * 0.66).toFixed(1)}" stroke-opacity="${segOpacity * 0.85}" stroke-dasharray="11 8" stroke-linecap="butt" stroke-linejoin="round"`
+                    );
+                } else if (isConst) {
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="${color}" stroke-width="${laneWidth.toFixed(1)}" stroke-opacity="${segOpacity * 0.88}" stroke-dasharray="16 10" stroke-linecap="butt" stroke-linejoin="round"`
+                    );
+                } else if (isBrtLane) {
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="${color}" stroke-width="${laneWidth.toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="butt" stroke-linejoin="round"`
+                    );
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="#FFFFFF" stroke-width="${brtStripeWidth.toFixed(1)}" stroke-opacity="${segOpacity * 0.95}" stroke-dasharray="7 5" stroke-linecap="butt" stroke-linejoin="round"`
+                    );
+                } else {
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="${color}" stroke-width="${laneWidth.toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="butt" stroke-linejoin="round"`
+                    );
+                    if (infra === "superficial") {
+                        tracksHtml += geomFn(
+                            `fill="none" stroke="#FFFFFF" stroke-width="${(2.0 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.80}" stroke-dasharray="3.5 7.5" stroke-linejoin="round"`
+                        );
+                    }
+                }
+            };
+
+            const emitFullTrack = (geomFn, {
+                color,
+                baseWidth,
+                segOpacity,
+                isBrtLane,
+                isClosed,
+                isConst,
+                infra,
+                cap = "round"
+            }) => {
+                if (isClosed) {
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="#F5D0D0" stroke-width="${(baseWidth + 4.4).toFixed(1)}" stroke-opacity="${segOpacity * 0.9}" stroke-linecap="${cap}" stroke-linejoin="round"`
+                    );
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="#9B2C2C" stroke-width="${(baseWidth * 0.66).toFixed(1)}" stroke-opacity="${segOpacity * 0.85}" stroke-dasharray="11 8" stroke-linecap="${cap}" stroke-linejoin="round"`
+                    );
+                } else if (isConst) {
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="${color}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity * 0.88}" stroke-dasharray="16 10" stroke-linecap="${cap}" stroke-linejoin="round"`
+                    );
+                } else if (isBrtLane) {
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="${color}" stroke-width="${(baseWidth + 1.8).toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="${cap}" stroke-linejoin="round"`
+                    );
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="#FFFFFF" stroke-width="${(3.8 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.95}" stroke-dasharray="9 6" stroke-linecap="${cap}" stroke-linejoin="round"`
+                    );
+                } else {
+                    if (infra === "elevado") {
+                        tracksHtml += geomFn(
+                            `fill="none" stroke="#182026" stroke-width="${(baseWidth + 4.8).toFixed(1)}" stroke-opacity="${segOpacity * 0.36}" stroke-linecap="butt" stroke-linejoin="round"`
+                        );
+                        tracksHtml += geomFn(
+                            `fill="none" stroke="#FFFFFF" stroke-width="${(baseWidth + 2.2).toFixed(1)}" stroke-opacity="${segOpacity * 0.94}" stroke-linecap="butt" stroke-linejoin="round"`
+                        );
+                    } else if (infra === "tunel_profundo") {
+                        tracksHtml += geomFn(
+                            `fill="none" stroke="#182026" stroke-width="${(baseWidth + 4.0).toFixed(1)}" stroke-opacity="${segOpacity * 0.38}" stroke-dasharray="7 5" stroke-linejoin="round"`
+                        );
+                    }
+                    tracksHtml += geomFn(
+                        `fill="none" stroke="${color}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="${cap}" stroke-linejoin="round"`
+                    );
+                    if (infra === "superficial") {
+                        tracksHtml += geomFn(
+                            `fill="none" stroke="#FFFFFF" stroke-width="${(3.0 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.80}" stroke-dasharray="3.5 7.5" stroke-linejoin="round"`
+                        );
+                    }
+                }
+            };
+
+            // 1. Renderizar trazados por línea y segmento con uniones limpias y paralelismo / mitad y mitad
             for (const line of NetworkStore.lines) {
                 const visible = this.isLineVisible(line);
                 const lineOpacity = visible ? 1.0 : 0.08;
@@ -7268,58 +7611,54 @@
                                 const spWp = this.logicalToSvgCoords(wp[0], wp[1]);
                                 return [spWp.x, spWp.y];
                             });
-                        let rawPts = [[p1.x, p1.y], ...scaledWps, [p2.x, p2.y]];
-                        let usedSharedOffset = false;
+                        const centerPts = [[p1.x, p1.y], ...scaledWps, [p2.x, p2.y]];
 
-                        // Desplazamiento paralelo en tramos compartidos rectos
-                        if (!concentricArcPts && visible && matchesInfra && wps.length === 0) {
+                        let sharedLayout = null;
+                        if (!concentricArcPts && visible && matchesInfra) {
                             const edgeKey = this.canonicalEdgeKey(s1.station_id, s2.station_id);
-                            const edgeList = sharedEdgeMap.get(edgeKey);
-                            if (edgeList && edgeList.length > 1) {
-                                const segTag = `${line.code}|${branchName}|${i}`;
-                                const idxInEdge = edgeList.indexOf(segTag);
-                                if (idxInEdge >= 0) {
-                                    usedSharedOffset = true;
-                                    const dirSign = String(normStationId(s1.station_id)) <= String(normStationId(s2.station_id)) ? 1 : -1;
-                                    const dx = p2.x - p1.x;
-                                    const dy = p2.y - p1.y;
-                                    const len = Math.hypot(dx, dy) || 1;
-                                    const nx = (-dy / len) * dirSign;
-                                    const ny = (dx / len) * dirSign;
-                                    const latOff = (idxInEdge - (edgeList.length - 1) / 2) * (baseWidth * 0.52);
-                                    rawPts = rawPts.map(pt => [pt[0] + nx * latOff, pt[1] + ny * latOff]);
-                                }
-                            }
+                            sharedLayout = this.resolveSharedEdgeLayout(
+                                sharedEdgeMap, edgeKey, line, branchName, i, s1, s2, wps, widthScale, baseWidth
+                            );
+                        }
+
+                        const explicitSplit = (!concentricArcPts && visible && matchesInfra && (!sharedLayout || !sharedLayout.isMetroBrtSplit))
+                            ? this.getExplicitMetroBrtSplit(line, branchName, s1, s2)
+                            : null;
+
+                        const segTag = `${line.code}|${branchName}|${i}`;
+                        const collinearOv = (!concentricArcPts && visible && matchesInfra && !sharedLayout && !explicitSplit && !circularRingGeom && wps.length === 0)
+                            ? collinearOverlapMap.get(segTag)
+                            : null;
+
+                        let rawPts = centerPts;
+                        if (sharedLayout && !circularRingGeom) {
+                            rawPts = this.offsetPolylinePoints(centerPts, sharedLayout.offset);
                         }
 
                         // Arco circular verdadero estilo Metro de Moscú (Koltsevaya) cuando todas las estaciones forman circunferencia
                         let arcPathD = null;
-                        if (circularRingGeom && wps.length === 0 && !usedSharedOffset) {
-                            const chordLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-                            if (chordLen > 0.5 && chordLen <= circularRingGeom.svgR * 1.999) {
-                                const ang1 = Math.atan2(p1.y - circularRingGeom.svgCy, p1.x - circularRingGeom.svgCx);
-                                const ang2 = Math.atan2(p2.y - circularRingGeom.svgCy, p2.x - circularRingGeom.svgCx);
-                                const delta = circularRingGeom.sweep === 1
-                                    ? ((ang2 - ang1 + Math.PI * 2) % (Math.PI * 2))
-                                    : ((ang1 - ang2 + Math.PI * 2) % (Math.PI * 2));
-                                if (delta > 0.001 && delta < Math.PI * 1.95) {
-                                    const largeArc = delta > Math.PI ? 1 : 0;
-                                    const rStr = circularRingGeom.svgR.toFixed(1);
-                                    arcPathD = `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} A ${rStr} ${rStr} 0 ${largeArc} ${circularRingGeom.sweep} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
-                                    if (visible && matchesInfra) {
-                                        const midAng = ang1 + (circularRingGeom.sweep === 1 ? 1 : -1) * (delta * 0.5);
-                                        const midX = circularRingGeom.svgCx + circularRingGeom.svgR * Math.cos(midAng);
-                                        const midY = circularRingGeom.svgCy + circularRingGeom.svgR * Math.sin(midAng);
-                                        const segPts = [[p1.x, p1.y], [midX, midY], [p2.x, p2.y]];
-                                        for (let k = 0; k < 2; k++) {
-                                            const ax = segPts[k][0], ay = segPts[k][1];
-                                            const bx = segPts[k + 1][0], by = segPts[k + 1][1];
-                                            visibleTrackSegs.push({
-                                                x1: ax, y1: ay, x2: bx, y2: by,
-                                                minX: Math.min(ax, bx) - 10, maxX: Math.max(ax, bx) + 10,
-                                                minY: Math.min(ay, by) - 10, maxY: Math.max(ay, by) + 10
-                                            });
-                                        }
+                        let centerArcPathD = null;
+                        if (circularRingGeom && wps.length === 0 && (!sharedLayout || sharedLayout.isMetroBrtSplit)) {
+                            const centerArc = this.offsetCircularArcPath(p1, p2, circularRingGeom, 0);
+                            if (centerArc) {
+                                centerArcPathD = centerArc.d;
+                                const shiftArc = sharedLayout?.isMetroBrtSplit
+                                    ? this.offsetCircularArcPath(p1, p2, circularRingGeom, sharedLayout.radialOffset)
+                                    : centerArc;
+                                arcPathD = shiftArc ? shiftArc.d : centerArc.d;
+                                if (visible && matchesInfra) {
+                                    const midAng = centerArc.ang1 + (circularRingGeom.sweep === 1 ? 1 : -1) * (centerArc.delta * 0.5);
+                                    const midX = circularRingGeom.svgCx + circularRingGeom.svgR * Math.cos(midAng);
+                                    const midY = circularRingGeom.svgCy + circularRingGeom.svgR * Math.sin(midAng);
+                                    const segPts = [[p1.x, p1.y], [midX, midY], [p2.x, p2.y]];
+                                    for (let k = 0; k < 2; k++) {
+                                        const ax = segPts[k][0], ay = segPts[k][1];
+                                        const bx = segPts[k + 1][0], by = segPts[k + 1][1];
+                                        visibleTrackSegs.push({
+                                            x1: ax, y1: ay, x2: bx, y2: by,
+                                            minX: Math.min(ax, bx) - 10, maxX: Math.max(ax, bx) + 10,
+                                            minY: Math.min(ay, by) - 10, maxY: Math.max(ay, by) + 10
+                                        });
                                     }
                                 }
                             }
@@ -7338,66 +7677,179 @@
                         }
 
                         const polyPts = rawPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+                        const centerPolyPts = centerPts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
                         const renderTrackGeom = (attrs) => arcPathD
                             ? `<path d="${arcPathD}" ${attrs} />`
                             : `<polyline points="${polyPts}" ${attrs} />`;
+                        const renderCenterGeom = (attrs) => centerArcPathD
+                            ? `<path d="${centerArcPathD}" ${attrs} />`
+                            : `<polyline points="${centerPolyPts}" ${attrs} />`;
 
                         if (NetworkStore.editMode && visible && matchesInfra) {
-                            trackHitsHtml += renderTrackGeom(
+                            trackHitsHtml += renderCenterGeom(
                                 `class="svg-track-hit" data-line-code="${escapeHtml(line.code)}" data-ls-id="${s1.id}" data-s1-id="${s1.station_id}" data-s2-id="${s2.station_id}" fill="none" stroke="transparent" stroke-width="${(Math.max(26, baseWidth + 12)).toFixed(1)}" stroke-linecap="round" stroke-linejoin="round"`
                             );
                         }
 
-                        // Halo separador en cruces de líneas para que las uniones e intersecciones se vean nítidas
+                        // Caso A: Emparejamiento automático Metro + BRT en el mismo par de estaciones (mitad y mitad)
+                        if (sharedLayout && sharedLayout.isMetroBrtSplit) {
+                            if (sharedLayout.emitCasing && !isClosed) {
+                                tracksCasingHtml += renderCenterGeom(
+                                    `fill="none" stroke="var(--bg-canvas)" stroke-width="${(sharedLayout.combinedWidth + 3.4).toFixed(1)}" stroke-opacity="0.88" stroke-linecap="round" stroke-linejoin="round"`
+                                );
+                            }
+                            emitHalfLaneTrack(renderTrackGeom, {
+                                color: strokeColor,
+                                laneWidth: sharedLayout.laneWidth,
+                                segOpacity,
+                                isBrtLane: isBrt,
+                                isClosed,
+                                isConst,
+                                infra: s1.segment_infrastructure,
+                                brtStripeWidth: sharedLayout.brtStripeWidth
+                            });
+                            continue;
+                        }
+
+                        // Caso B: Emparejamiento explícito Metro + BRT configurado en custom_geometry.metro_brt_split_segments
+                        if (explicitSplit) {
+                            const hasLineA = explicitSplit.metroLine.code === "A";
+                            const combinedWidth = (hasLineA ? 21.0 : 16.0) * widthScale;
+                            const halfW = combinedWidth / 2;
+                            const laneWidth = halfW + 0.3 * widthScale;
+                            const metroSide = explicitSplit.swapSides ? 1 : -1;
+                            const brtSide = -metroSide;
+                            const brtStripeWidth = Math.max(1.8, Math.min(2.6, laneWidth * 0.28)) * widthScale;
+                            const metroColor = NetworkStore.colorMode === "infra"
+                                ? (INFRA_COLORS[s1.segment_infrastructure] || explicitSplit.metroLine.color)
+                                : explicitSplit.metroLine.color;
+                            const brtColor = NetworkStore.colorMode === "infra"
+                                ? (INFRA_COLORS[s1.segment_infrastructure] || explicitSplit.brtLine.color)
+                                : explicitSplit.brtLine.color;
+
+                            if (!isClosed) {
+                                tracksCasingHtml += renderCenterGeom(
+                                    `fill="none" stroke="var(--bg-canvas)" stroke-width="${(combinedWidth + 3.4).toFixed(1)}" stroke-opacity="0.88" stroke-linecap="round" stroke-linejoin="round"`
+                                );
+                            }
+
+                            let renderMetroGeom;
+                            let renderBrtGeom;
+                            if (centerArcPathD && circularRingGeom) {
+                                const mArc = this.offsetCircularArcPath(p1, p2, circularRingGeom, metroSide * (halfW / 2));
+                                const bArc = this.offsetCircularArcPath(p1, p2, circularRingGeom, brtSide * (halfW / 2));
+                                const mD = mArc ? mArc.d : centerArcPathD;
+                                const bD = bArc ? bArc.d : centerArcPathD;
+                                renderMetroGeom = (attrs) => `<path d="${mD}" ${attrs} />`;
+                                renderBrtGeom = (attrs) => `<path d="${bD}" ${attrs} />`;
+                            } else {
+                                const mPts = this.offsetPolylinePoints(centerPts, metroSide * (halfW / 2))
+                                    .map(pt => `${pt[0].toFixed(1)},${pt[1].toFixed(1)}`).join(" ");
+                                const bPts = this.offsetPolylinePoints(centerPts, brtSide * (halfW / 2))
+                                    .map(pt => `${pt[0].toFixed(1)},${pt[1].toFixed(1)}`).join(" ");
+                                renderMetroGeom = (attrs) => `<polyline points="${mPts}" ${attrs} />`;
+                                renderBrtGeom = (attrs) => `<polyline points="${bPts}" ${attrs} />`;
+                            }
+
+                            emitHalfLaneTrack(renderMetroGeom, {
+                                color: metroColor,
+                                laneWidth,
+                                segOpacity,
+                                isBrtLane: false,
+                                isClosed,
+                                isConst,
+                                infra: s1.segment_infrastructure,
+                                brtStripeWidth
+                            });
+                            emitHalfLaneTrack(renderBrtGeom, {
+                                color: brtColor,
+                                laneWidth,
+                                segOpacity,
+                                isBrtLane: true,
+                                isClosed,
+                                isConst,
+                                infra: s1.segment_infrastructure,
+                                brtStripeWidth
+                            });
+                            continue;
+                        }
+
+                        // Caso C: Solapamiento colineal geométrico (ej. tramo largo Metro compartido con sub-tramos BRT)
+                        if (collinearOv && collinearOv.intervals.length > 0) {
+                            const dx = p2.x - p1.x;
+                            const dy = p2.y - p1.y;
+                            const laneWidth = collinearOv.halfW + 0.3 * widthScale;
+                            const brtStripeWidth = Math.max(1.8, Math.min(2.6, laneWidth * 0.28)) * widthScale;
+                            const sideShift = collinearOv.isBrt ? (collinearOv.halfW / 2) : (-collinearOv.halfW / 2);
+                            const ox = collinearOv.refNx * sideShift;
+                            const oy = collinearOv.refNy * sideShift;
+
+                            let cursor = 0;
+                            for (const [lo, hi] of collinearOv.intervals) {
+                                if (lo - cursor > 0.005) {
+                                    const ax = p1.x + dx * cursor, ay = p1.y + dy * cursor;
+                                    const bx = p1.x + dx * lo, by = p1.y + dy * lo;
+                                    const subStr = `${ax.toFixed(1)},${ay.toFixed(1)} ${bx.toFixed(1)},${by.toFixed(1)}`;
+                                    const subFn = (attrs) => `<polyline points="${subStr}" ${attrs} />`;
+                                    if (!isClosed) {
+                                        tracksCasingHtml += subFn(
+                                            `fill="none" stroke="var(--bg-canvas)" stroke-width="${(baseWidth + 3.4).toFixed(1)}" stroke-opacity="0.88" stroke-linecap="butt" stroke-linejoin="round"`
+                                        );
+                                    }
+                                    emitFullTrack(subFn, {
+                                        color: strokeColor, baseWidth, segOpacity, isBrtLane: isBrt,
+                                        isClosed, isConst, infra: s1.segment_infrastructure, cap: "butt"
+                                    });
+                                }
+
+                                const sx1 = p1.x + dx * lo, sy1 = p1.y + dy * lo;
+                                const sx2 = p1.x + dx * hi, sy2 = p1.y + dy * hi;
+                                if (!collinearOv.isBrt && !isClosed) {
+                                    const cStr = `${sx1.toFixed(1)},${sy1.toFixed(1)} ${sx2.toFixed(1)},${sy2.toFixed(1)}`;
+                                    tracksCasingHtml += `<polyline points="${cStr}" fill="none" stroke="var(--bg-canvas)" stroke-width="${(collinearOv.combinedWidth + 3.4).toFixed(1)}" stroke-opacity="0.88" stroke-linecap="butt" stroke-linejoin="round" />`;
+                                }
+                                const hStr = `${(sx1 + ox).toFixed(1)},${(sy1 + oy).toFixed(1)} ${(sx2 + ox).toFixed(1)},${(sy2 + oy).toFixed(1)}`;
+                                const halfFn = (attrs) => `<polyline points="${hStr}" ${attrs} />`;
+                                emitHalfLaneTrack(halfFn, {
+                                    color: strokeColor, laneWidth, segOpacity, isBrtLane: collinearOv.isBrt,
+                                    isClosed, isConst, infra: s1.segment_infrastructure, brtStripeWidth
+                                });
+                                cursor = Math.max(cursor, hi);
+                            }
+                            if (1 - cursor > 0.005) {
+                                const ax = p1.x + dx * cursor, ay = p1.y + dy * cursor;
+                                const subStr = `${ax.toFixed(1)},${ay.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`;
+                                const subFn = (attrs) => `<polyline points="${subStr}" ${attrs} />`;
+                                if (!isClosed) {
+                                    tracksCasingHtml += subFn(
+                                        `fill="none" stroke="var(--bg-canvas)" stroke-width="${(baseWidth + 3.4).toFixed(1)}" stroke-opacity="0.88" stroke-linecap="butt" stroke-linejoin="round"`
+                                    );
+                                }
+                                emitFullTrack(subFn, {
+                                    color: strokeColor, baseWidth, segOpacity, isBrtLane: isBrt,
+                                    isClosed, isConst, infra: s1.segment_infrastructure, cap: "butt"
+                                });
+                            }
+                            continue;
+                        }
+
+                        // Caso D: Tramo normal o paralelo del mismo modo (Metro+Metro / BRT+BRT)
                         if (visible && matchesInfra && !isClosed) {
                             tracksCasingHtml += renderTrackGeom(
                                 `fill="none" stroke="var(--bg-canvas)" stroke-width="${(baseWidth + 3.4).toFixed(1)}" stroke-opacity="0.88" stroke-linecap="round" stroke-linejoin="round"`
                             );
                         }
 
-                        // Simbología de ingeniería constructiva y tipología de red
-                        if (isClosed) {
-                            tracksHtml += renderTrackGeom(
-                                `fill="none" stroke="#F5D0D0" stroke-width="${(baseWidth + 4.4).toFixed(1)}" stroke-opacity="${segOpacity * 0.9}" stroke-linecap="round" stroke-linejoin="round"`
-                            );
-                            tracksHtml += renderTrackGeom(
-                                `fill="none" stroke="#9B2C2C" stroke-width="${(baseWidth * 0.66).toFixed(1)}" stroke-opacity="${segOpacity * 0.85}" stroke-dasharray="11 8" stroke-linecap="round" stroke-linejoin="round"`
-                            );
-                        } else if (isConst) {
-                            tracksHtml += renderTrackGeom(
-                                `fill="none" stroke="${strokeColor}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity * 0.88}" stroke-dasharray="16 10" stroke-linecap="round" stroke-linejoin="round"`
-                            );
-                        } else if (isBrt) {
-                            tracksHtml += renderTrackGeom(
-                                `fill="none" stroke="${strokeColor}" stroke-width="${(baseWidth + 1.8).toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="round" stroke-linejoin="round"`
-                            );
-                            tracksHtml += renderTrackGeom(
-                                `fill="none" stroke="#FFFFFF" stroke-width="${(3.8 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.95}" stroke-dasharray="9 6" stroke-linecap="round" stroke-linejoin="round"`
-                            );
-                        } else {
-                            if (s1.segment_infrastructure === "elevado") {
-                                tracksHtml += renderTrackGeom(
-                                    `fill="none" stroke="#182026" stroke-width="${(baseWidth + 4.8).toFixed(1)}" stroke-opacity="${segOpacity * 0.36}" stroke-linecap="butt" stroke-linejoin="round"`
-                                );
-                                tracksHtml += renderTrackGeom(
-                                    `fill="none" stroke="#FFFFFF" stroke-width="${(baseWidth + 2.2).toFixed(1)}" stroke-opacity="${segOpacity * 0.94}" stroke-linecap="butt" stroke-linejoin="round"`
-                                );
-                            } else if (s1.segment_infrastructure === "tunel_profundo") {
-                                tracksHtml += renderTrackGeom(
-                                    `fill="none" stroke="#182026" stroke-width="${(baseWidth + 4.0).toFixed(1)}" stroke-opacity="${segOpacity * 0.38}" stroke-dasharray="7 5" stroke-linejoin="round"`
-                                );
-                            }
-
-                            tracksHtml += renderTrackGeom(
-                                `fill="none" stroke="${strokeColor}" stroke-width="${baseWidth.toFixed(1)}" stroke-opacity="${segOpacity}" stroke-linecap="round" stroke-linejoin="round"`
-                            );
-
-                            if (s1.segment_infrastructure === "superficial") {
-                                tracksHtml += renderTrackGeom(
-                                    `fill="none" stroke="#FFFFFF" stroke-width="${(3.0 * widthScale).toFixed(1)}" stroke-opacity="${segOpacity * 0.80}" stroke-dasharray="3.5 7.5" stroke-linejoin="round"`
-                                );
-                            }
-                        }
+                        emitFullTrack(renderTrackGeom, {
+                            color: strokeColor,
+                            baseWidth,
+                            segOpacity,
+                            isBrtLane: isBrt,
+                            isClosed,
+                            isConst,
+                            infra: s1.segment_infrastructure,
+                            cap: "round"
+                        });
                     }
                 }
             }
@@ -8405,23 +8857,7 @@
                 return;
             }
             let html = "";
-            // 1. Vértices cuadrados de polígonos urbanos (solo si la capa de cartografía está activa)
-            if (NetworkStore.showCityOutlines) {
-                for (const zone of NetworkStore.cityOutlines) {
-                    if (!zone.polygon_points) continue;
-                    zone.polygon_points.forEach((pt, idx) => {
-                        const sp = this.logicalToSvgCoords(pt[0], pt[1]);
-                        html += `
-                            <rect class="svg-city-handle"
-                                data-zone-id="${zone.id}" data-vertex-idx="${idx}"
-                                x="${(sp.x - 8).toFixed(1)}" y="${(sp.y - 8).toFixed(1)}" width="16" height="16" rx="3"
-                                fill="#0055A4" stroke="#FFFFFF" stroke-width="2.2" />
-                        `;
-                    });
-                }
-            }
-
-            // 2. Vértices de los trazos (waypoints): Visibles en Modo Edición para manipular a conveniencia
+            // Vértices de los trazos (waypoints): Visibles en Modo Edición para manipular a conveniencia
             const activeLineCode = VisualEditorTools.getActiveLineCode();
             for (const line of NetworkStore.lines) {
                 if (!this.isLineVisible(line)) continue;
@@ -8599,7 +9035,6 @@
                 const stEl = e.target.closest(".svg-station-node");
                 const termBadgeEl = e.target.closest(".svg-terminal-badge");
                 const tagEl = e.target.closest(".svg-station-tag");
-                const handleEl = e.target.closest(".svg-city-handle");
                 const trackHitEl = e.target.closest(".svg-track-hit");
                 const trainEl = e.target.closest(".svg-train-group");
 
@@ -8732,17 +9167,6 @@
                         startX: st ? st.x : 0,
                         startY: st ? st.y : 0,
                         moved: false
-                    };
-                    this.viewport.setPointerCapture(e.pointerId);
-                    return;
-                }
-
-                if (NetworkStore.editMode && handleEl && e.button === 0) {
-                    e.stopPropagation();
-                    this.dragTarget = {
-                        type: "polygon",
-                        id: Number(handleEl.dataset.zoneId),
-                        vertexIdx: Number(handleEl.dataset.vertexIdx)
                     };
                     this.viewport.setPointerCapture(e.pointerId);
                     return;
@@ -8970,15 +9394,6 @@
                             this.dragTarget.moved = true;
                             this.scheduleDragRender();
                         }
-                    } else if (this.dragTarget.type === "polygon") {
-                        const zone = NetworkStore.cityOutlines.find(z => z.id === this.dragTarget.id);
-                        if (zone && zone.polygon_points[this.dragTarget.vertexIdx]) {
-                            zone.polygon_points[this.dragTarget.vertexIdx] = [
-                                Math.round(logicalPt.x),
-                                Math.round(logicalPt.y)
-                            ];
-                            this.scheduleDragRender();
-                        }
                     }
                     return;
                 }
@@ -9058,14 +9473,6 @@
                             });
                             showToast(`Pasillo de correspondencia moldeado y auto-alineado`);
                         }
-                    } else if (target.type === "polygon") {
-                        const zone = NetworkStore.cityOutlines.find(z => z.id === target.id);
-                        if (zone) {
-                            this.renderCityOutlines();
-                            this.renderEditHandles();
-                            await ApiClient.post(`/api/city-outlines/${zone.id}/update/`, { polygon_points: zone.polygon_points });
-                            showToast(`Polígono urbano "${zone.name}" actualizado`);
-                        }
                     }
                 }
                 this.isPanning = false;
@@ -9128,26 +9535,20 @@
             this.trainLayerGroup.clearLayers();
             TrainSimulationEngine.geoTrainMarkers.clear();
 
-            // 1. Polígonos geográficos de la ciudad ficticia (Proyección Equirectangular Tangente Local 54 u/km)
-            if (NetworkStore.showCityOutlines) {
-                for (const zone of NetworkStore.cityOutlines) {
-                    const latlngs = zone.polygon_points.map(pt => [
-                        19.420000 + ((1860.0 - pt[1]) / 54.0) / 111.195080,
-                        -99.140000 + ((pt[0] - 2120.0) / 54.0) / 104.868820
-                    ]);
-                    L.polygon(latlngs, {
-                        color: "#64748B",
-                        weight: 1.5,
-                        fillColor: zone.color,
-                        fillOpacity: 0.45
-                    }).bindTooltip(`${zone.name} (${zone.elevation_m} m s.n.m.)`).addTo(this.layerGroup);
-                }
-            }
-
-            // 2. Líneas y estaciones en coordenadas (lat, lng)
+            // Líneas y estaciones en coordenadas (lat, lng)
             const ringAGeo = SchematicMapEngine.getLineARingGeometry();
+            const sharedGeoMap = SchematicMapEngine.computeSharedEdgeMap();
+            const geoScale = NetworkStore.trackWidthScale || 1.0;
+            const toGeoLatLng = (lx, ly) => [
+                19.420000 + ((1860.0 - ly) / 54.0) / 111.195080,
+                -99.140000 + ((lx - 2120.0) / 54.0) / 104.868820
+            ];
+            const offsetLogicalPts = (pts, offsetPx) => SchematicMapEngine.offsetPolylinePoints(pts, offsetPx);
+
             for (const line of NetworkStore.lines) {
                 if (!SchematicMapEngine.isLineVisible(line)) continue;
+                const isBrtLine = line.network_type === "bus_articulado";
+                const gBase = line.code === "A" ? 9.5 : (line.line_subtype === "alimentadora" ? 6.2 : 7.4);
                 const branches = new Map();
                 for (const stop of line.stops) {
                     const bKey = stop.branch || "main";
@@ -9155,40 +9556,68 @@
                     branches.get(bKey).push(stop);
                 }
                 for (const [bName, stops] of branches.entries()) {
-                    const pts = [];
                     const n = stops.length;
+                    if (n < 2) continue;
                     const limit = (line.is_circular && bName === "main") ? n : n - 1;
                     for (let i = 0; i < limit; i++) {
                         const s1 = stops[i];
+                        const s2 = stops[(i + 1) % n];
+                        if (!SchematicMapEngine.isSegmentMatchingInfraFilter(s1)) continue;
                         const st1 = NetworkStore.stationsById.get(normStationId(s1.station_id)) || s1;
-                        pts.push([st1.lat, st1.lng]);
+                        const st2 = NetworkStore.stationsById.get(normStationId(s2.station_id)) || s2;
                         const concPts = SchematicMapEngine.getSegmentConcentricArcPoints(line, bName, stops, i, ringAGeo);
-                        const midPts = concPts ? concPts.slice(1, -1) : sanitizeWaypoints(s1.waypoints);
-                        for (const wp of midPts) {
-                            pts.push([
-                                19.420000 + ((1860.0 - wp[1]) / 54.0) / 111.195080,
-                                -99.140000 + ((wp[0] - 2120.0) / 54.0) / 104.868820
-                            ]);
+                        const wps = concPts ? [] : sanitizeWaypoints(s1.waypoints);
+                        const midPts = concPts ? concPts.slice(1, -1) : wps;
+                        const logicalSegPts = [[st1.x, st1.y], ...midPts, [st2.x, st2.y]];
+
+                        const edgeKey = SchematicMapEngine.canonicalEdgeKey(s1.station_id, s2.station_id);
+                        const sharedLayout = !concPts
+                            ? SchematicMapEngine.resolveSharedEdgeLayout(sharedGeoMap, edgeKey, line, bName, i, s1, s2, wps, geoScale)
+                            : null;
+                        const explicitSplit = (!concPts && (!sharedLayout || !sharedLayout.isMetroBrtSplit))
+                            ? SchematicMapEngine.getExplicitMetroBrtSplit(line, bName, s1, s2)
+                            : null;
+                        const isConstSeg = s1.segment_status === "construction" || s2.segment_status === "construction";
+
+                        if (sharedLayout && sharedLayout.isMetroBrtSplit) {
+                            const halfPts = offsetLogicalPts(logicalSegPts, sharedLayout.offset * 0.9);
+                            L.polyline(halfPts.map(p => toGeoLatLng(p[0], p[1])), {
+                                color: line.color,
+                                weight: Math.max(3.5, gBase * 0.58 * geoScale),
+                                opacity: isConstSeg ? 0.78 : 0.96,
+                                dashArray: (isBrtLine || isConstSeg) ? "6, 5" : null
+                            }).addTo(this.layerGroup);
+                        } else if (explicitSplit) {
+                            const metroSide = explicitSplit.swapSides ? 1 : -1;
+                            const brtSide = -metroSide;
+                            const shift = 4.2 * geoScale;
+                            const mPts = offsetLogicalPts(logicalSegPts, metroSide * shift);
+                            const bPts = offsetLogicalPts(logicalSegPts, brtSide * shift);
+                            const halfWeight = Math.max(3.5, gBase * 0.58 * geoScale);
+                            L.polyline(mPts.map(p => toGeoLatLng(p[0], p[1])), {
+                                color: explicitSplit.metroLine.color,
+                                weight: halfWeight,
+                                opacity: isConstSeg ? 0.78 : 0.96,
+                                dashArray: isConstSeg ? "6, 5" : null
+                            }).addTo(this.layerGroup);
+                            L.polyline(bPts.map(p => toGeoLatLng(p[0], p[1])), {
+                                color: explicitSplit.brtLine.color,
+                                weight: halfWeight,
+                                opacity: isConstSeg ? 0.78 : 0.96,
+                                dashArray: "6, 5"
+                            }).addTo(this.layerGroup);
+                        } else {
+                            const segPts = (sharedLayout && !sharedLayout.isMetroBrtSplit)
+                                ? offsetLogicalPts(logicalSegPts, sharedLayout.offset)
+                                : logicalSegPts;
+                            L.polyline(segPts.map(p => toGeoLatLng(p[0], p[1])), {
+                                color: line.color,
+                                weight: gBase * geoScale,
+                                opacity: isConstSeg ? 0.78 : 0.94,
+                                dashArray: (isBrtLine || isConstSeg) ? "8, 6" : null
+                            }).addTo(this.layerGroup);
                         }
                     }
-                    if (!(line.is_circular && bName === "main") && n > 0) {
-                        const lastS = stops[n - 1];
-                        const lastSt = NetworkStore.stationsById.get(lastS.station_id) || lastS;
-                        pts.push([lastSt.lat, lastSt.lng]);
-                    } else if (line.is_circular && bName === "main" && pts.length > 2) {
-                        const firstS = stops[0];
-                        const firstSt = NetworkStore.stationsById.get(firstS.station_id) || firstS;
-                        pts.push([firstSt.lat, firstSt.lng]);
-                    }
-                    const gScale = NetworkStore.trackWidthScale || 1.0;
-                    const gBase = line.code === "A" ? 9.5 : (line.line_subtype === "alimentadora" ? 6.2 : 7.4);
-                    const hasConstSeg = stops.some(s => s.segment_status === "construction");
-                    L.polyline(pts, {
-                        color: line.color,
-                        weight: gBase * gScale,
-                        opacity: hasConstSeg ? 0.78 : 0.94,
-                        dashArray: (line.network_type === "bus_articulado" || hasConstSeg) ? "8, 6" : null
-                    }).addTo(this.layerGroup);
                 }
             }
 
@@ -11182,16 +11611,6 @@
             if (NetworkStore.stations[0] && !document.getElementById("editStationId")?.value) {
                 this.loadStationIntoEditor(NetworkStore.stations[0].id);
             }
-
-            const citySel = document.getElementById("editCitySelect");
-            if (citySel) {
-                citySel.innerHTML = NetworkStore.cityOutlines.map(
-                    c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`
-                ).join("");
-                if (NetworkStore.cityOutlines[0]) {
-                    this.loadCityIntoEditor(NetworkStore.cityOutlines[0].id);
-                }
-            }
             this.populateInfraEditorLines();
         },
 
@@ -11230,6 +11649,15 @@
                 document.getElementById("btnColorByLine")?.classList.toggle("active", nextMode === "line");
                 SchematicMapEngine.renderTracksAndStations();
                 showToast(nextMode === "infra" ? "Modo Ingeniería de Tramo activado" : "Modo Color de Línea activado");
+            });
+            document.getElementById("btnApplyMetroBrtSplit")?.addEventListener("click", () => {
+                this.applyMetroBrtSplitRange({ action: "apply" });
+            });
+            document.getElementById("btnSwapMetroBrtSides")?.addEventListener("click", () => {
+                this.applyMetroBrtSplitRange({ action: "swap" });
+            });
+            document.getElementById("btnClearMetroBrtSplit")?.addEventListener("click", () => {
+                this.applyMetroBrtSplitRange({ action: "clear" });
             });
             document.getElementById("infraSegStretchesList")?.addEventListener("click", (ev) => {
                 const item = ev.target.closest(".infra-stretch-item");
@@ -11423,6 +11851,170 @@
                     : `Vista previa: quedarían ${nextTransitions} / ${MAX_INFRA_TRANSITIONS_PER_LINE} cambios de método en Línea ${ln.code}.`;
             }
             if (applyBtn) applyBtn.disabled = exceeds;
+            this.renderMetroBrtSplitControls(ln, branchName, lo, hi);
+        },
+
+        renderMetroBrtSplitControls(ln, branchName, lo, hi) {
+            const partnerSel = document.getElementById("splitPartnerLineSelect");
+            const partnerLabel = document.getElementById("splitPartnerLineLabel");
+            const statusEl = document.getElementById("metroBrtSplitStatus");
+            const applyBtn = document.getElementById("btnApplyMetroBrtSplit");
+            const swapBtn = document.getElementById("btnSwapMetroBrtSides");
+            const clearBtn = document.getElementById("btnClearMetroBrtSplit");
+            if (!partnerSel || !ln) return;
+
+            const isBrt = ln.network_type === "bus_articulado";
+            if (partnerLabel) {
+                partnerLabel.textContent = isBrt
+                    ? "Línea de Metro acompañante (mitad y mitad)"
+                    : "Línea BRT acompañante (mitad y mitad)";
+            }
+            const candidates = NetworkStore.lines.filter(l => (l.network_type === "bus_articulado") !== isBrt);
+            const prevVal = partnerSel.value;
+            partnerSel.innerHTML = candidates.map(
+                l => `<option value="${escapeHtml(l.code)}">${escapeHtml(l.code)} · ${escapeHtml(l.name)}</option>`
+            ).join("");
+            if (candidates.some(l => String(l.code) === String(prevVal))) {
+                partnerSel.value = prevVal;
+            }
+
+            const bStops = (ln.stops || []).filter(s => (s.branch || "main") === branchName);
+            const segCount = Math.max(0, hi - lo);
+            const hasValidRange = segCount > 0 && candidates.length > 0;
+            if (applyBtn) applyBtn.disabled = !hasValidRange;
+
+            const splitMap = ln.custom_geometry?.metro_brt_split_segments || {};
+            const sharedMap = SchematicMapEngine._lastSharedEdgeMap || SchematicMapEngine.computeSharedEdgeMap();
+            let manualCount = 0;
+            let autoCount = 0;
+            const partnersFound = new Set();
+
+            for (let idx = lo; idx < hi; idx++) {
+                const s1 = bStops[idx];
+                const s2 = bStops[idx + 1];
+                if (!s1 || !s2) continue;
+                const edgeKey = SchematicMapEngine.canonicalEdgeKey(s1.station_id, s2.station_id);
+                const specKey = `${branchName}|${edgeKey}`;
+                const exp = splitMap[specKey] || splitMap[edgeKey];
+                if (exp && exp.partner_line_code) {
+                    manualCount += 1;
+                    partnersFound.add(String(exp.partner_line_code));
+                    if (manualCount === 1 && candidates.some(l => String(l.code) === String(exp.partner_line_code))) {
+                        partnerSel.value = String(exp.partner_line_code);
+                    }
+                }
+                const layout = SchematicMapEngine.resolveSharedEdgeLayout(sharedMap, edgeKey, ln, branchName, idx, s1, s2, sanitizeWaypoints(s1.waypoints));
+                if (layout && layout.isMetroBrtSplit) {
+                    autoCount += 1;
+                }
+            }
+
+            if (swapBtn) swapBtn.disabled = manualCount === 0;
+            if (clearBtn) clearBtn.disabled = manualCount === 0;
+
+            if (statusEl) {
+                if (segCount <= 0) {
+                    statusEl.textContent = "Selecciona dos estaciones distintas para asignar tramos mitad y mitad.";
+                } else if (manualCount > 0 || autoCount > 0) {
+                    const parts = [];
+                    if (manualCount > 0) parts.push(`${manualCount} tramo(s) mitad y mitad con Línea ${Array.from(partnersFound).join(", ")}`);
+                    if (autoCount > 0) parts.push(`${autoCount} compartido(s) automáticamente`);
+                    statusEl.textContent = `Activos en rango: ${parts.join(" · ")}.`;
+                } else {
+                    statusEl.textContent = "Sin tramos compartidos mitad y mitad en este rango.";
+                }
+            }
+        },
+
+        async applyMetroBrtSplitRange({ action = "apply" } = {}) {
+            const lineCode = document.getElementById("infraSegLineSelect")?.value;
+            const branchName = document.getElementById("infraSegBranchSelect")?.value || "main";
+            const i1 = Number(document.getElementById("infraSegFromSelect")?.value);
+            const i2 = Number(document.getElementById("infraSegToSelect")?.value);
+            const partnerCode = document.getElementById("splitPartnerLineSelect")?.value;
+            if (!lineCode) return false;
+
+            const ln = NetworkStore.linesByCode.get(String(lineCode));
+            if (!ln) return false;
+            const bStops = (ln.stops || []).filter(s => (s.branch || "main") === branchName);
+            const lo = Math.min(i1, i2);
+            const hi = Math.max(i1, i2);
+            if (hi <= lo || hi >= bStops.length) {
+                showToast("Selecciona un rango de al menos 1 tramo para editar.");
+                return false;
+            }
+            if (action === "apply" && !partnerCode) {
+                showToast("Selecciona una línea acompañante.");
+                return false;
+            }
+
+            const prevGeom = (ln.custom_geometry && typeof ln.custom_geometry === "object")
+                ? JSON.parse(JSON.stringify(ln.custom_geometry))
+                : {};
+            const splitMap = (prevGeom.metro_brt_split_segments && typeof prevGeom.metro_brt_split_segments === "object")
+                ? { ...prevGeom.metro_brt_split_segments }
+                : {};
+
+            let touched = 0;
+            for (let idx = lo; idx < hi; idx++) {
+                const s1 = bStops[idx];
+                const s2 = bStops[idx + 1];
+                if (!s1 || !s2) continue;
+                const edgeKey = SchematicMapEngine.canonicalEdgeKey(s1.station_id, s2.station_id);
+                const specKey = `${branchName}|${edgeKey}`;
+                if (action === "clear") {
+                    if (splitMap[specKey] || splitMap[edgeKey]) {
+                        delete splitMap[specKey];
+                        delete splitMap[edgeKey];
+                        touched += 1;
+                    }
+                } else if (action === "swap") {
+                    const cur = splitMap[specKey] || splitMap[edgeKey];
+                    if (cur) {
+                        splitMap[specKey] = { ...cur, swap_sides: !cur.swap_sides };
+                        delete splitMap[edgeKey];
+                        touched += 1;
+                    }
+                } else {
+                    const prev = splitMap[specKey] || splitMap[edgeKey];
+                    splitMap[specKey] = {
+                        partner_line_code: String(partnerCode),
+                        swap_sides: Boolean(prev?.swap_sides)
+                    };
+                    delete splitMap[edgeKey];
+                    touched += 1;
+                }
+            }
+
+            if (Object.keys(splitMap).length === 0) {
+                delete prevGeom.metro_brt_split_segments;
+            } else {
+                prevGeom.metro_brt_split_segments = splitMap;
+            }
+            ln.custom_geometry = prevGeom;
+
+            const res = await ApiClient.post(`/api/lines/${encodeURIComponent(ln.code)}/update/`, {
+                custom_geometry: prevGeom
+            });
+            if (!res || res.ok === false) {
+                showToast(res?.error || "No se pudo guardar el tramo compartido mitad y mitad.");
+                return false;
+            }
+
+            SchematicMapEngine.renderTracksAndStations();
+            if (NetworkStore.viewMode === "geo" && typeof GeoMapEngine !== "undefined") {
+                GeoMapEngine.renderGeoNetwork();
+            }
+            this.renderMetroBrtSplitControls(ln, branchName, lo, hi);
+
+            if (action === "clear") {
+                showToast(`Tramo(s) mitad y mitad eliminados en Línea ${ln.code} (${touched}).`);
+            } else if (action === "swap") {
+                showToast(`Lados Metro / BRT invertidos en ${touched} tramo(s) de Línea ${ln.code}.`);
+            } else {
+                showToast(`Tramo compartido mitad y mitad (Línea ${ln.code} + ${partnerCode}) aplicado en ${touched} tramo(s).`);
+            }
+            return true;
         },
 
         async applyInfraSegmentEditorChange({ wholeLine = false } = {}) {
@@ -11996,17 +12588,6 @@
             showToast(`⚡ ${count} pasillo(s) auto-alineado(s) a 0° / 45° / 90°`);
         },
 
-        loadCityIntoEditor(outlineId) {
-            const zone = NetworkStore.cityOutlines.find(z => z.id === Number(outlineId));
-            if (!zone) return;
-            const sel = document.getElementById("editCitySelect");
-            if (sel) sel.value = String(zone.id);
-            document.getElementById("editCityName").value = zone.name;
-            document.getElementById("editCityColor").value = zone.color;
-            document.getElementById("editCityOpacity").value = zone.opacity;
-            document.getElementById("editCityElevation").value = zone.elevation_m;
-        },
-
         isDisconnectingCorr: false,
 
         async disconnectStationFromLine(stationId, lineCode) {
@@ -12231,20 +12812,6 @@
                     document.getElementById("formEditStation")?.classList.toggle("hidden", tab !== "station");
                     document.getElementById("formEditCorrespondence")?.classList.toggle("hidden", tab !== "correspondence");
                     document.getElementById("sectionEditCorrespondence")?.classList.toggle("hidden", tab !== "correspondence");
-                    document.getElementById("formEditCity")?.classList.toggle("hidden", tab !== "city");
-                    if (tab === "city") {
-                        if (!NetworkStore.showCityOutlines) {
-                            NetworkStore.showCityOutlines = true;
-                            const btnCity = document.getElementById("btnToggleCityZones") || document.getElementById("btnEditCityZones");
-                            btnCity?.setAttribute("aria-pressed", "true");
-                            if (NetworkStore.viewMode === "schematic") {
-                                SchematicMapEngine.renderCityOutlines();
-                                SchematicMapEngine.renderEditHandles();
-                            } else if (NetworkStore.viewMode === "geo") {
-                                GeoMapEngine.renderGeoNetwork();
-                            }
-                        }
-                    }
                     if (tab === "correspondence") {
                         this.populateCorrespondenceSubtab();
                     }
@@ -12320,7 +12887,6 @@
                 const badge = document.getElementById("distanceScaleVal");
                 if (badge) badge.textContent = `${val.toFixed(2)}×`;
                 SchematicMapEngine.renderTracksAndStations();
-                SchematicMapEngine.renderCityOutlines();
                 SchematicMapEngine.renderCorridors();
                 SchematicMapEngine.renderEditHandles();
                 SchematicMapEngine.syncTrainsDOM();
@@ -12366,19 +12932,6 @@
                 NetworkStore.showLabels = !NetworkStore.showLabels;
                 btnLabels.setAttribute("aria-pressed", String(NetworkStore.showLabels));
                 SchematicMapEngine.renderTracksAndStations();
-            });
-
-            const btnCity = document.getElementById("btnToggleCityZones") || document.getElementById("btnEditCityZones");
-            btnCity?.addEventListener("click", () => {
-                NetworkStore.showCityOutlines = !NetworkStore.showCityOutlines;
-                btnCity.setAttribute("aria-pressed", String(NetworkStore.showCityOutlines));
-                if (NetworkStore.viewMode === "schematic") {
-                    SchematicMapEngine.renderCityOutlines();
-                    SchematicMapEngine.renderEditHandles();
-                } else if (NetworkStore.viewMode === "geo") {
-                    GeoMapEngine.renderGeoNetwork();
-                }
-                showToast(NetworkStore.showCityOutlines ? "Cartografía de la ciudad visible" : "Cartografía de la ciudad oculta");
             });
 
             // Minimizar / expandir leyenda
@@ -13178,10 +13731,6 @@
                 if (code) await this.updateLineColor(code, e.target.value, { persist: true });
             });
 
-            document.getElementById("editCitySelect")?.addEventListener("change", (e) => {
-                this.loadCityIntoEditor(e.target.value);
-            });
-
             // Guardar edición de Línea
             document.getElementById("formEditLine")?.addEventListener("submit", async (e) => {
                 e.preventDefault();
@@ -13603,22 +14152,6 @@
                 } else {
                     showToast("Selecciona una estación para auto-alinearla");
                 }
-            });
-
-            // Guardar edición de Polígono de la Ciudad
-            document.getElementById("formEditCity")?.addEventListener("submit", async (e) => {
-                e.preventDefault();
-                const outlineId = document.getElementById("editCitySelect").value;
-                const payload = {
-                    name: document.getElementById("editCityName").value,
-                    color: document.getElementById("editCityColor").value,
-                    opacity: parseFloat(document.getElementById("editCityOpacity").value),
-                    elevation_m: parseFloat(document.getElementById("editCityElevation").value)
-                };
-                const res = await ApiClient.post(`/api/city-outlines/${outlineId}/update/`, payload);
-                await refreshNetworkDataAndRender(false);
-                const msgMode = res.server ? "" : " (guardado localmente)";
-                showToast(`✓ Polígono geográfico de la ciudad actualizado${msgMode}`);
             });
 
             // Botón Restaurar Plan Maestro original

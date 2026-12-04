@@ -1008,6 +1008,20 @@ textarea:focus-visible,
     border-top: 1px solid #f97316;
     border-bottom: 1px solid #f97316;
 }
+.sample-metro-brt-split {
+    height: 6px;
+    background: linear-gradient(180deg, #0055A4 0%, #0055A4 48%, #C0392B 52%, #C0392B 100%);
+    position: relative;
+}
+.sample-metro-brt-split::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 1px;
+    height: 1.5px;
+    background: repeating-linear-gradient(90deg, #ffffff 0, #ffffff 4px, transparent 4px, transparent 7px);
+}
 .sample-subterraneo { background-color: #3b82f6; }
 .sample-profundo {
     background: repeating-linear-gradient(90deg, #8b5cf6 0, #8b5cf6 7px, #1e1b4b 7px, #1e1b4b 11px);
@@ -1186,10 +1200,6 @@ textarea:focus-visible,
 
 .svg-train-group {
     cursor: pointer;
-}
-
-.svg-city-handle {
-    cursor: move;
 }
 
 .track-width-control {
@@ -2261,14 +2271,6 @@ body.tool-active-add_correspondence #metroSchematicSvg {
     font-weight: 600;
     letter-spacing: 0.06em;
     color: var(--text-secondary);
-}
-
-/* Estilo para masas de agua y zonas estilo Seoul Metro (Río Han) */
-.city-zone-water polygon {
-    fill: var(--water-fill) !important;
-    stroke: var(--water-stroke) !important;
-    stroke-width: 2.2px !important;
-    stroke-dasharray: none !important;
 }
 
 .corr-station-chip {
@@ -4088,6 +4090,14 @@ body.tool-active-add_corridor #schematicViewport {
 .infra-ed-actions button:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+}
+
+.metro-brt-split-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--border-hairline);
 }
 
 .infra-comp-section {

@@ -75,7 +75,7 @@
                 </button>
             </div>
 
-            <button type="button" class="action-pill" id="btnToggleEditMode" aria-pressed="false" title="Activar edición cartográfica interactiva (arrastrar estaciones y polígonos de la ciudad)">
+            <button type="button" class="action-pill" id="btnToggleEditMode" aria-pressed="false" title="Activar edición cartográfica interactiva (arrastrar estaciones y moldear trazos)">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
                 <span>Editar Cartografía</span>
             </button>
@@ -223,9 +223,6 @@
                 </button>
                 <button type="button" class="map-tool-btn" id="btnToggleLabels" aria-pressed="true" title="Mostrar / ocultar nombres de estaciones">
                     Etiquetas
-                </button>
-                <button type="button" class="map-tool-btn" id="btnToggleCityZones" aria-pressed="false" title="Mostrar / ocultar zonas cartográficas (mesetas, aeropuerto, reservas)">
-                    Cartografía
                 </button>
                 <button type="button" class="map-tool-btn" id="btnQuickAddStation" title="Crear y colocar una nueva estación en la red" style="color:var(--accent-blue); font-weight:600;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>
@@ -377,8 +374,6 @@
                     <g id="svgLayerReferenceImage" class="hidden" opacity="0.45">
                         <image href="cartografia/red_metro.svg" x="0" y="0" width="5520" height="3980" preserveAspectRatio="none" />
                     </g>
-                    <!-- Capa 1: Polígonos geográficos editables de la ciudad ficticia -->
-                    <g id="svgLayerCityOutlines"></g>
                     <!-- Capa 2: Cuadrícula técnica y cotas del terreno -->
                     <g id="svgLayerGrid"></g>
                     <!-- Capa 3: Trazados de las 34 líneas con simbología por tipo de infraestructura y red -->
@@ -399,7 +394,7 @@
                     <g id="svgLayerAlertBeacons"></g>
                     <!-- Capa 6: Trenes de Metro y Autobuses Articulados en tiempo real (60 fps) -->
                     <g id="svgLayerTrains"></g>
-                    <!-- Capa 7: Vértices de edición de trazos de líneas y polígonos urbanos -->
+                    <!-- Capa 7: Vértices de edición de trazos de líneas -->
                     <!-- Capa 6B: Previsualización de trazo en vivo y banda elástica estilo MetroMapMaker -->
                     <g id="svgLayerRubberBand"></g>
                     <g id="svgLayerEditHandles"></g>
@@ -448,6 +443,10 @@
                         <div class="legend-item">
                             <span class="legend-line-sample sample-brt"></span>
                             <span><strong>Autobuses Articulados (S1-S5):</strong> Carril confinado BRT</span>
+                        </div>
+                        <div class="legend-item">
+                            <span class="legend-line-sample sample-metro-brt-split"></span>
+                            <span><strong>Tramo Compartido Metro + BRT:</strong> Mitad color Metro / mitad carril BRT</span>
                         </div>
                         <div class="legend-item">
                             <span class="legend-node-sample sample-premium"></span>
@@ -756,6 +755,30 @@
                         </button>
                     </div>
 
+                    <div class="metro-brt-split-section" id="metroBrtSplitSection">
+                        <div class="infra-comp-header">
+                            <span class="section-eyebrow">TRAMO COMPARTIDO METRO + BRT (MITAD Y MITAD)</span>
+                        </div>
+                        <div class="form-group">
+                            <label for="splitPartnerLineSelect" id="splitPartnerLineLabel">Línea acompañante (BRT / Metro)</label>
+                            <select id="splitPartnerLineSelect" class="form-control"></select>
+                        </div>
+                        <div class="infra-ed-actions">
+                            <button type="button" class="btn-primary btn-xs" id="btnApplyMetroBrtSplit">
+                                Aplicar Mitad y Mitad
+                            </button>
+                            <button type="button" class="btn-secondary btn-xs" id="btnSwapMetroBrtSides" title="Intercambiar qué mitad lleva el Metro y cuál el BRT">
+                                ⇄ Invertir lados
+                            </button>
+                            <button type="button" class="btn-secondary btn-xs" id="btnClearMetroBrtSplit">
+                                Quitar
+                            </button>
+                        </div>
+                        <div id="metroBrtSplitStatus" class="infra-preview-box">
+                            Sin tramos compartidos mitad y mitad en este rango.
+                        </div>
+                    </div>
+
                     <div class="infra-comp-section">
                         <div class="infra-comp-header">
                             <span class="section-eyebrow">COMPOSICIÓN Y TRAMOS ACTUALES</span>
@@ -798,13 +821,12 @@
                 </div>
             </div>
 
-            <!-- TAB 4: Editor Integral de Datos (Líneas, Estaciones, Horarios, Frecuencias y Polígonos) -->
+            <!-- TAB 4: Editor Integral de Datos (Líneas, Estaciones, Horarios y Frecuencias) -->
             <div class="rtab-panel hidden" id="panelEditor" role="tabpanel">
                 <div class="editor-subtabs">
                     <button type="button" class="ed-subtab active" data-edtab="line">Editar Línea / Horarios</button>
                     <button type="button" class="ed-subtab" data-edtab="station">Editar Estación</button>
                     <button type="button" class="ed-subtab" data-edtab="correspondence">Correspondencias</button>
-                    <button type="button" class="ed-subtab" data-edtab="city">Editar Ciudad</button>
                 </div>
 
                 <!-- Formulario Editor de Línea -->
@@ -1043,34 +1065,6 @@
                         </label>
                     </div>
                     <button type="submit" class="btn-primary btn-block">Guardar Cambios en Estación</button>
-                </form>
-
-                <!-- Formulario Editor de Polígonos de la Ciudad -->
-                <form id="formEditCity" class="editor-form hidden">
-                    <div class="form-group">
-                        <label for="editCitySelect">Polígono / Zona Geográfica</label>
-                        <select id="editCitySelect" class="form-control"></select>
-                    </div>
-                    <div class="form-group">
-                        <label for="editCityName">Nombre del Sector Urbano / Geográfico</label>
-                        <input type="text" id="editCityName" class="form-control" required>
-                    </div>
-                    <div class="form-row-3">
-                        <div class="form-group">
-                            <label for="editCityColor">Color</label>
-                            <input type="color" id="editCityColor" class="form-control color-Swatch">
-                        </div>
-                        <div class="form-group">
-                            <label for="editCityOpacity">Opacidad</label>
-                            <input type="number" id="editCityOpacity" class="form-control tabular" min="0.02" max="0.8" step="0.02">
-                        </div>
-                        <div class="form-group">
-                            <label for="editCityElevation">Altitud (m s.n.m.)</label>
-                            <input type="number" id="editCityElevation" class="form-control tabular" step="1">
-                        </div>
-                    </div>
-                    <p class="form-hint">También puedes remodelar los vértices directamente en el mapa activando el botón <strong>Editar Cartografía</strong> en la barra superior.</p>
-                    <button type="submit" class="btn-primary btn-block">Actualizar Polígono Urbano</button>
                 </form>
 
                 <!-- Sub-panel Editor de Correspondencias y Transbordos -->
